@@ -7,6 +7,8 @@ Never prints provisioning files or their contents.
 import hashlib
 from pathlib import Path
 import stat
+import subprocess
+import tempfile
 import sys
 
 archive, staging = Path(sys.argv[1]), Path(sys.argv[2])
@@ -32,6 +34,29 @@ while offset + 110 <= len(data):
     offset = (start + size + 3) & ~3
 else:
     raise AssertionError("missing archive trailer")
+
+# Program files may be stored inside the RAM image's SquashFS payload.
+if "system.sqfs" in entries:
+    with tempfile.TemporaryDirectory(prefix="gpio-image-check-") as directory:
+        root = Path(directory)
+        image = root / "system.sqfs"
+        image.write_bytes(entries["system.sqfs"][3])
+        subprocess.run(["unsquashfs", "-no-progress", "-d", str(root / "programs"),
+                        str(image)], check=True, stdout=subprocess.DEVNULL)
+        for file in (root / "programs").rglob("*"):
+            if file.is_symlink():
+                body = str(file.readlink()).encode()
+            elif file.is_file():
+                body = file.read_bytes()
+            else:
+                continue
+            name = str(file.relative_to(root / "programs"))
+            # Extraction uses the caller's UID. Check SquashFS ownership separately.
+            entries[name] = file.lstat().st_mode, 0, 0, body
+        listing = subprocess.check_output(["unsquashfs", "-lln", str(image)], text=True)
+        for line in listing.splitlines():
+            if line and line[0] in "-ld" and len(line.split()) > 1:
+                assert line.split()[1] == "0/0", "non-root program ownership"
 
 required = ["usr/sbin/gpio-daemon", "usr/sbin/gpioctl", "usr/sbin/gpio-lease-notify",
             "etc/phoebus/gpio.conf", "etc/s6/source/gpio-daemon/run",

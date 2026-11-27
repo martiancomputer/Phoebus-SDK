@@ -1,0 +1,10 @@
+RPK RAM-boot configuration
+
+The base image must provision its signed trust authorization and identity here.
+No development keys, private keys, credentials, or device identifiers are shipped
+in this source tree. Missing trust or identity disables package mutation; base
+networking and recovery remain independent of RPK and /data.
+
+RAM state is bounded to /run/rpk. Persistent packages, module packages, NAND
+writes, partition changes, firmware installation, and saved boot environment
+updates are unavailable in this RAM-boot implementation.

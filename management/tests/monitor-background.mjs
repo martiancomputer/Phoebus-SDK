@@ -1,0 +1,22 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import vm from 'node:vm';
+const handlers=new Map(), elements=new Map(), paths=[];
+let now=0;
+const context={setTransform(){},clearRect(){},setLineDash(){},beginPath(){this.points=[];},moveTo(x,y){this.points.push([x,y]);},lineTo(x,y){this.points.push([x,y]);},stroke(){paths.push(this.points);},fillRect(){}};
+function element(id){if(!elements.has(id))elements.set(id,{hidden:false,style:{setProperty(){}},dataset:{},classList:{add(){},remove(){},toggle(){}},children:[],addEventListener(){},replaceChildren(){},appendChild(){},getBoundingClientRect(){return{width:400,height:200};},getContext(){return context;},focus(){},scrollIntoView(){}});return elements.get(id);}
+const document={hidden:true,getElementById:element,createElement:()=>element('new'),querySelectorAll:()=>[],addEventListener(){},body:element('body')};
+const window={devicePixelRatio:1,management:{setPaused(){}},addEventListener(name,fn){handlers.set(name,fn);}};
+vm.runInNewContext(fs.readFileSync(new URL('../ui/monitor.js',import.meta.url),'utf8'),{document,window,ResizeObserver:class{observe(){}},getComputedStyle:()=>({getPropertyValue:x=>x}),performance:{now:()=>now},clearInterval(){},Date,Number,Math,Array,Map});
+const sample=t=>({sample_boottime_ms:t,uptime_seconds:t/1000,cpus:[{usage_percent:10},{usage_percent:20},{usage_percent:30},{usage_percent:40}],cpu_usage_percent:25,soc_temperature_millicelsius:60000,memory_total_bytes:256e6,memory_available_bytes:100e6,memory_cached_bytes:10e6,memory_active_bytes:1e6,memory_slab_bytes:1e6,load_averages:[1,1,1],interfaces:[]});
+for(const t of [1000,1250,1500])handlers.get('router:snapshot')({detail:sample(t)});
+assert.equal(paths.length,0,'background samples must not redraw');
+document.hidden=false;now=2000;handlers.get('router:visible')();
+assert.ok(paths.some(p=>p.length===3),'hidden browser samples must remain in history');
+paths.length=0;element('dashboardView').hidden=true;
+for(const t of [1750,2000,2250])handlers.get('router:snapshot')({detail:sample(t)});
+assert.equal(paths.length,0,'other administration sections must not redraw dashboard');
+element('dashboardView').hidden=false;handlers.get('router:dashboard')();
+assert.ok(paths.some(p=>p.length===6),'samples while dashboard is hidden must remain');
+assert.ok(element('temperatureChart').getContext());
+console.log('PASS browser background and internal navigation retain samples with deferred rendering');

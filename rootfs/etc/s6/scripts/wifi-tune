@@ -42,13 +42,7 @@ IF=wlan0
 # an attenuated PA would look exactly like our symptom.
 tune "$IF" powerpercent 100
 
-# OFDMA off. Stock force-disables it on AX with this comment:
-#   参考MR60Xv2，先强制关闭OFDMA，以规避开启OFDMA引发的多个问题
-#   ("force disable OFDMA to avoid the multiple problems it causes")
-# We enabled 802.11ax without that guard. Downstream was already broken before
-# AX went on, so this is not the root cause -- but shipping AX while ignoring
-# the vendor's own warning about it is asking for a second bug on top of the
-# first.
-tune "$IF" ofdma_enable 0
+# The driver defaults to dynamic DL/UL OFDMA and consumes that setting
+# on the first interface open. Leave its MIB value intact here.
 
 exit 0

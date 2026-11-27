@@ -1,0 +1,10 @@
+#!/bin/sh
+if [ -e /run/router-mgmt/disabled ]; then exec sleep 2147483647; fi
+# Keep the IPC preflight local to management, independent of network startup.
+if ! /usr/sbin/mgmtd --boot-check; then
+    mkdir -p /run/router-mgmt
+    : > /run/router-mgmt/disabled
+    echo 'management IPC/preparation failed; RAM trial management disabled' >&2
+    exec sleep 2147483647
+fi
+exec /usr/sbin/mgmtd --notify-fd=3

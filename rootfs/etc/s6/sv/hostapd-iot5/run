@@ -1,0 +1,2 @@
+#!/bin/sh
+exec /sbin/hostapd /etc/hostapd-iot5.conf

@@ -1,0 +1,10 @@
+#!/bin/sh
+umask 077
+mkdir -p /run/tailscale
+# Upstream CLI defaults to /var/run; this RAM rootfs keeps it separate.
+mkdir -p /var/run
+if [ ! -e /var/run/tailscale ] && [ ! -L /var/run/tailscale ]; then
+    ln -s /run/tailscale /var/run/tailscale
+fi
+export GOMEMLIMIT=32MiB
+exec /usr/sbin/tailscaled --state=/run/tailscale/state --socket=/run/tailscale/tailscaled.sock --tun=tailscale0 --port=41641

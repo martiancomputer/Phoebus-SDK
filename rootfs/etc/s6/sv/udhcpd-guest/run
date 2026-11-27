@@ -1,0 +1,2 @@
+#!/bin/sh
+exec /usr/sbin/udhcpd -f /etc/udhcpd-guest.conf

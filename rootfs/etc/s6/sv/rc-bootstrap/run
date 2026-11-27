@@ -18,5 +18,12 @@ else
 	echo "s6-rc: no compiled DB at $COMPILED (skipping)"
 fi
 
+# RPK is a one-shot verifier/integration command, never a resident daemon.
+# Missing or invalid RAM state leaves all base services running. No /data or
+# flash setup is performed by the RAM-boot integration.
+if [ -x /usr/bin/rpk ]; then
+	/usr/bin/rpk boot-services || echo "rpk: add-on services unavailable; base services continue"
+fi
+
 # one-shot: stop respawning
 s6-svc -d /run/service/rc-bootstrap 2>/dev/null

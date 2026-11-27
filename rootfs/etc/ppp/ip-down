@@ -1,0 +1,4 @@
+#!/bin/sh
+[ "$1" = ppp0 ] || exit 0
+/usr/sbin/gpioctl event internet lost || :
+exit 0

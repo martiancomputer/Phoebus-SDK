@@ -15,9 +15,15 @@ case "$1" in
 			ip route del default 2>/dev/null
 			for r in $router; do ip route add default via "$r" dev "$interface"; done
 		fi
-		: > /etc/resolv.conf
-		[ -n "$domain" ] && echo "search $domain" >> /etc/resolv.conf
-		for d in $dns; do echo "nameserver $d" >> /etc/resolv.conf; done
+		: > /etc/resolv.wan
+		for d in $dns; do echo "nameserver $d" >> /etc/resolv.wan; done
+		if [ -s /etc/resolv.manual ]; then
+			cp /etc/resolv.manual /etc/resolv.conf
+		else
+			: > /etc/resolv.conf
+			[ -n "$domain" ] && echo "search $domain" >> /etc/resolv.conf
+			for d in $dns; do echo "nameserver $d" >> /etc/resolv.conf; done
+		fi
 		echo "wan: $interface $ip/${mask:-24} gw ${router:-none}"
 		/usr/sbin/gpioctl event internet bound || :
 		;;

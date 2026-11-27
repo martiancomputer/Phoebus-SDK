@@ -1605,7 +1605,8 @@ static struct iwpriv_arg mib_table[] = {
 
 	// struct Dot11OperationEntry
 #ifdef RTK_NL80211
-	{"use_driver_acs",	BYTE_T,	_OFFSET(dot11OperationEntry.use_driver_acs), _SIZE(dot11OperationEntry.use_driver_acs), 1},
+	/* Keep cfg80211 channel selection under hostapd control; OBSS scans are not ACS. */
+	{"use_driver_acs",	BYTE_T,	_OFFSET(dot11OperationEntry.use_driver_acs), _SIZE(dot11OperationEntry.use_driver_acs), 0},
 #endif
 	{"opmode",		INT_T,		_OFFSET(dot11OperationEntry.opmode), _SIZE(dot11OperationEntry.opmode), 0x10},
 	{"hiddenAP",	INT_T,		_OFFSET(dot11OperationEntry.hiddenAP), _SIZE(dot11OperationEntry.hiddenAP), 0},

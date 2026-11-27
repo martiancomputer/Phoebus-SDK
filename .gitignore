@@ -25,3 +25,13 @@ tools/lan.env
 rootfs/var/lib/misc/udhcpd.leases
 net/.work/
 net/staging/
+# Local RPK signing material and generated trial repository.
+secrets/rpk/
+rpk/out/
+rpk/__pycache__/
+
+# Private local kernel mirror selection.
+secrets/kernel-mirror.url
+
+# Device-specific RAM radio calibration input.
+secrets/radio-calibration.json

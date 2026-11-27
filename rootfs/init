@@ -9,15 +9,27 @@
 # Kept intentionally minimal and defensive: if s6-svscan can't start we drop
 # to a rescue shell rather than leaving the board with a dead PID 1.
 # --------------------------------------------------------------------------
-PATH=/bin:/sbin:/usr/bin:/usr/sbin
+PATH=/run/rpk/bin:/run/rpk/sbin:/usr/local/bin:/bin:/sbin:/usr/bin:/usr/sbin
 export PATH
 
 # --- essential virtual filesystems ---
 mount -t proc     proc     /proc            2>/dev/null
 mount -t sysfs    sysfs    /sys             2>/dev/null
+mkdir -p /sys/fs/cgroup
+mount -t cgroup2 none /sys/fs/cgroup 2>/dev/null
+if [ -w /sys/fs/cgroup/cgroup.subtree_control ]; then
+	printf '+memory +pids\n' > /sys/fs/cgroup/cgroup.subtree_control 2>/dev/null || :
+fi
+mkdir -p /sys/fs/cgroup/management-config 2>/dev/null
+mkdir -p /sys/fs/cgroup/management-terminal 2>/dev/null
 mount -t devtmpfs devtmpfs /dev             2>/dev/null
 mount -t tmpfs    tmpfs    /run             2>/dev/null
 mount -t tmpfs    tmpfs    /tmp             2>/dev/null
+
+# Reserve the bounded, volatile RPK workspace; failure never blocks base boot.
+if [ -x /usr/bin/rpk ]; then
+	/usr/bin/rpk --prepare-ram || echo "init: RPK RAM workspace unavailable; base boot continues"
+fi
 mkdir -p /dev/pts /run/service /run/s6-rc /var/log
 mount -t devpts   devpts   /dev/pts         2>/dev/null
 

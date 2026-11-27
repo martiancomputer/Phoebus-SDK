@@ -90,6 +90,12 @@ static int effect_value(const char *v)
 static int apply(struct gpio_config *c, int section, const char *key, const char *v)
 {
 	if (section == -1) {
+		if (!strcmp(key, "mode")) {
+			static const char *const modes[] = {"normal", "dark", "identify", "breathing"};
+			for (unsigned i = 0; i < sizeof(modes)/sizeof(modes[0]); i++)
+				if (!strcmp(v, modes[i])) { c->display_mode = (enum display_mode)i; return 0; }
+			return -1;
+		}
 		if (!strcmp(key, "brightness")) return number(v, 0, 255, &c->brightness);
 		if (!strcmp(key, "restore_on_reload")) {
 			if (strcmp(v, "true") && strcmp(v, "false")) return -1;

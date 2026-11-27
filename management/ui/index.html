@@ -1,0 +1,106 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>Phoebus | Router Console · VLAN / Power User</title>
+<link rel="stylesheet" href="/style.css"><link rel="stylesheet" href="/login.css">
+</head>
+<body><section id="loginView" class="login-shell"><div class="login-box"><div class="panel-tab"><span class="num">0</span> authentication ┐</div><h1>ROUTER / CONSOLE</h1><p class="trial-badge">RAM-ONLY CONSOLE · HTTPS · API v1</p><p>Verify the certificate fingerprint over SSH or the console before entering a password.</p><form id="loginForm"><label for="password">admin authentication</label><input id="password" type="password" autocomplete="current-password" required aria-describedby="loginMessage"><button id="loginButton" type="submit">[ enter ] authenticate</button></form><p id="loginMessage" class="login-error" role="status" aria-live="polite"></p><div class="login-note"><p>Initial setup, as root: <code>mgmtctl password</code><br>Verify certificate: <code>mgmtctl fingerprint</code></p><p>Argon2id · 19 MiB · t=2 · p=1<br>900-second absolute sessions. Reboot discards credentials.</p></div></div></section>
+<div id="app" hidden>
+  <div class="topline" role="navigation" aria-label="Monitor shortcuts">
+    <span class="brand">phoebus</span><span class="soft">┃</span>
+    <button class="command" data-focus="cpu"><span class="hot">1</span>cpu<span class="square">┐</span></button>
+    <button class="command" data-focus="memory"><span class="hot">2</span>mem<span class="square">┐</span></button>
+    <button class="command" data-focus="load"><span class="hot">3</span>load<span class="square">┐</span></button>
+    <button class="command" data-focus="network"><span class="hot">4</span>net<span class="square">┐</span></button>
+    <button id="menuButton" class="command"><span class="hot">m</span>enu<span class="square">┐</span></button>
+    <span class="top-clock" id="clock">--:--:--</span>
+    <span class="top-right"><span id="liveStatus" class="demo">● CONNECTING</span><span class="soft">│</span><span class="sig">RTL9607C</span><span class="soft">│</span><span id="uptime" class="timer">—</span></span>
+  </div>
+  <nav class="navline" aria-label="Phoebus sections">
+    <button data-ui-nav="dashboard" class="nav-link active"><span class="navkey">d</span> Dashboard</button>
+    <button data-ui-nav="wifi" class="nav-link"><span class="navkey">w</span> Wi-Fi</button>
+    <button data-ui-nav="devices" class="nav-link"><span class="navkey">c</span> Devices</button>
+    <button data-ui-nav="network" class="nav-link"><span class="navkey">n</span> Network</button>
+    <button data-ui-nav="administration" class="nav-link"><span class="navkey">a</span> Administration</button>
+    <button data-ui-nav="diagnostics" class="nav-link"><span class="navkey">x</span> Diagnostics</button>
+    <span class="nav-status">[ <span id="pageName" class="teal">DASHBOARD</span> ]</span>
+  </nav>
+  <main id="dashboardView" class="dashboard">
+    <section class="panel cpu-panel focused" id="panel-cpu" aria-label="CPU utilization and individual cores">
+      <div class="panel-tab"><span class="num">1</span>cpu<span class="square"> ┐</span></div>
+      <div class="meta-top"><span class="tlabel">sample</span> <span id="sampleMs">2000ms</span> <span class="soft">│</span> <span id="cpuTop">—</span></div>
+      <div class="cpu-wrap">
+        <div class="cpu-plotwrap">
+          <div class="phead"><div><span class="strong">CPU history</span><span class="dim">  · four logical cores</span></div><span class="data-caption" id="cpuPeak">—</span></div>
+          <div class="cpu-trace"><canvas id="cpuChart" class="graph" aria-label="Four logical CPU utilization histories from 0 to 100 percent"></canvas><div class="graph-label">100%</div><div class="graph-label graph-floor">0%</div></div>
+          <div class="plot-footer cpu-legend"><span><span class="teal">●</span> C0</span><span><span class="cyan">●</span> C1</span><span style="color:var(--purple)">● C2</span><span><span class="yellow">●</span> C3</span><span>120 second history</span><span>now</span></div>
+        </div>
+        <div class="cpu-summary">
+          <div class="mini-tab">RTL9607C <span class="dim">/ <span id="cpuVpes">VPEs</span></span></div>
+          <div class="cpu-aggregate"><span>CPU</span><div class="meter" id="cpuTotalMeter" style="--v:0%;--fill:var(--teal)"></div><span id="cpuTotalPct" class="teal stat-value">—</span><span id="cpuFreq" class="dim">—</span></div>
+          <div id="coreRows"></div>
+          <div class="temperature-history"><span class="dim">Temperature · 0–100 °C</span><canvas id="temperatureChart" aria-label="SoC temperature history, 0 to 100 degrees Celsius"></canvas></div><div class="cpu-line"></div>
+          <div class="summary-bottom"><span>Load avg: <b id="smallLoad">—</b></span><span>Temp: <b id="temp">—</b></span></div>
+        </div>
+      </div>
+    </section>
+    <div class="midrow">
+      <section class="panel memory-panel" id="panel-memory" aria-label="Memory statistics and history">
+        <div class="panel-tab"><span class="num">2</span>mem<span class="square"> ┐</span></div>
+        <div class="meta-top">Total <span class="strong stat-value" id="memTotal">—</span> <span class="soft">│</span> <span id="memHeadline" class="teal">—</span></div>
+        <div class="memory-layout">
+          <div class="memory-numbers">
+            <div class="memory-row"><span class="name">Used</span><div class="memory-progress"><span id="memUsedBar" class="segment" style="--c:var(--rose);width:56%;left:0"></span></div><span class="value" id="memUsed">—</span></div>
+            <div class="memory-row"><span class="name">Cached</span><div class="memory-progress"><span id="memCacheBar" class="segment" style="--c:var(--blue);width:20%;left:0"></span></div><span class="value" id="memCached">—</span></div>
+            <div class="memory-row"><span class="name">Available</span><div class="memory-progress"><span id="memAvailBar" class="segment" style="--c:var(--blue);width:40%;left:0"></span></div><span class="value" id="memAvailable">—</span></div>
+            <div class="memory-info"><div>Physical <span class="yellow">RAM</span></div><div id="memPages">—</div><div>Swap <span class="teal">disabled</span></div></div>
+          </div>
+          <div class="mem-chartwrap">
+            <div class="small-caption"><span class="dim">RAM usage over time</span><span id="memPlotLabel" class="rose">—</span></div>
+            <div class="mem-plot"><canvas id="memChart" class="graph" aria-label="Memory used over time graph"></canvas></div>
+            <div class="mem-legend"><span><span class="legend-dot" style="background:var(--rose)"></span>used</span><span><span class="legend-dot" style="background:var(--blue)"></span>available</span></div>
+          </div>
+        </div>
+      </section>
+      <section class="panel load-panel" id="panel-load" aria-label="System load averages plotted over time">
+        <div class="panel-tab"><span class="num">3</span>load<span class="square"> ┐</span></div>
+        <div class="meta-top"><span id="vpeCount">VPEs</span> <span class="soft">│</span> <span id="loadState" class="teal">—</span></div>
+        <div class="load-top"><div class="load-values"><span>1m <b id="load1">—</b></span><span>5m <b id="load5">—</b></span><span>15m <b id="load15">—</b></span></div><span class="load-cap" id="loadScale">scale unavailable</span></div>
+        <div class="load-graph"><canvas id="loadChart" class="graph" aria-label="System load average history graph"></canvas></div>
+        <div class="load-foot"><span>history: 120s</span><span>now ▸</span></div>
+      </section>
+    </div>
+    <div class="bottomrow">
+      <section class="panel network-panel" id="panel-network" aria-label="Network traffic graph">
+        <div class="panel-tab"><span class="num">4</span>net<span class="square"> ┐</span> <span id="netPanelName" class="dim">eth0.8</span></div>
+        <div class="meta-top"><button class="command" id="unitsButton"><span class="hot">b</span>its/bytes</button> <span class="soft">│</span> sync <span class="teal">auto</span></div>
+        <div class="net-work">
+          <div class="net-head"><div class="iface-identity"><span class="dot"></span><b id="netSelected" class="strong">eth0.8</b> <span id="netDesc" class="dim">· WAN / 1GbE demo</span></div><div class="net-rates"><span><span class="cyan">▼ RX</span> <b id="netRX">—</b></span><span><span class="tx-accent">▲ TX</span> <b id="netTX">—</b></span></div></div>
+          <div class="net-plot"><canvas id="netChart" class="graph" aria-label="Download and upload network traffic history"></canvas></div>
+          <div class="net-foot"><span><span class="cyan">▼</span> receive <span class="soft">·</span> <span class="tx-accent">▲</span> transmit</span><span id="netTotal">—</span><span>120s history</span></div>
+        </div>
+      </section>
+      <section class="panel interfaces-panel" id="panel-interfaces" aria-label="Available network interfaces">
+        <div class="panel-tab">interfaces<span class="square"> ┐</span></div>
+        <div class="meta-top"><span id="linkCount" class="teal">—</span> <span class="soft">│</span> <span class="dim">select to inspect</span></div>
+        <div class="net-work">
+          <div class="table-head"><span>NAME / LINK</span><span>STATE</span><span>RX</span><span>TX</span></div>
+          <div id="ifaceList" class="iface-list"></div>
+          <div class="iface-detail"><span>Address <strong id="ifaceAddress">—</strong></span><span>MTU <strong id="ifaceMTU">—</strong></span><span>Speed <strong id="ifaceSpeed">—</strong></span></div>
+        </div>
+      </section>
+    </div>
+  </main>
+  <main id="adminPage" class="admin-page" hidden aria-live="off"></main>
+  <footer class="footer"><div id="footerShortcuts" class="keys"><span><strong>1-4</strong> focus</span><span><strong>m</strong> menu</span><span><strong>p</strong> pause</span><span><strong>b</strong> bits/bytes</span><span><strong>↑ ↓</strong> interface</span><span><strong>?</strong> help</span></div><span class="right"><button id="backToTop" class="command" title="Scroll to top" aria-label="Back to top">↑ top</button> <span class="soft">│</span> <button id="monitorOptions" class="command"><span class="hot">o</span>ptions</button> <span class="soft">│</span> <span id="managementStatus" class="yellow">RAM / LIVE</span> <span class="soft">│</span> <span id="sessionCountdown" class="timer">15:00</span></span></footer>
+</div>
+<div class="overlay" id="overlay" hidden><div class="dialog" role="dialog" aria-modal="true" aria-labelledby="dialogHeading"><div class="dialog-title" id="dialogTitle">OPTIONS</div><button id="closeDialog" class="dialog-close" aria-label="Close">[ esc ]</button><h2 id="dialogHeading">OPTIONS</h2><div id="dialogBody"></div></div></div>
+<div class="overlay" id="adminOverlay" hidden><div class="dialog" role="dialog" aria-modal="true" aria-labelledby="adminDialogTitle" style="width:min(700px,96vw);max-height:90vh;overflow-y:auto"><div class="dialog-title" id="adminDialogTitle">ROUTER MENU</div><button id="adminDialogClose" class="dialog-close" aria-label="Close">[ esc ]</button><div id="adminDialogBody" style="padding-top:10px"></div></div></div>
+<div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+
+
+<script src="/app.js" defer></script><script src="/monitor.js" defer></script><script src="/admin.js" defer></script></body>
+</html>

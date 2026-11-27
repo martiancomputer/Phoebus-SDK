@@ -81,6 +81,7 @@ struct daemon {
 	unsigned lan_mask, selected, failed_probes, failure_mask, wan_index, dump_seq, dump_type;
 	unsigned state[TARGETS];
 	uint16_t ping_id, ping_seq;
+	uint64_t display_next;
 	uint64_t nonce, handoff_until, handoff_next, probe_next, probe_deadline, ack_at;
 	char prefix[PATH_MAX], wan[IFNAMSIZ];
 	struct gpio_config config;
@@ -177,6 +178,14 @@ static void render(struct daemon *d, unsigned t, uint64_t now)
 	bool on = a->on;
 	if (a->identify_until > now) on = true;
 	unsigned brightness = on ? d->config.brightness : 0;
+	if (d->config.display_mode == DISPLAY_DARK && t != POWER) brightness = 0;
+	if (d->config.display_mode == DISPLAY_IDENTIFY)
+		brightness = (now / 200) % 2 ? d->config.brightness : 0;
+	if (d->config.display_mode == DISPLAY_BREATHING) {
+		unsigned phase = (unsigned)(now % 2000);
+		unsigned level = phase <= 1000 ? phase : 2000 - phase;
+		brightness = d->config.brightness * level / 1000;
+	}
 	if (t == INTERNET) {
 		/* Carrier absence ALWAYS wins, including unprivileged identification. */
 		if (!d->wan_carrier) brightness = 0;
@@ -374,7 +383,7 @@ static void radio_attach(struct daemon *d, unsigned r, uint64_t now)
 	char fixed[80];
 	snprintf(fixed, sizeof(fixed), "/run/phoebus/hostapd-%u", r);
 	path_of(d, local.sun_path, sizeof(local.sun_path), fixed);
-	snprintf(fixed, sizeof(fixed), "/run/hostapd/wlan%u", r);
+	snprintf(fixed, sizeof(fixed), "/var/run/hostapd/wlan%u", r);
 	path_of(d, remote.sun_path, sizeof(remote.sun_path), fixed);
 	unlink(local.sun_path);
 	if (bind(fd, (struct sockaddr *)&local, sizeof(local)) ||
@@ -416,7 +425,11 @@ static void radio_read(struct daemon *d, unsigned r, uint64_t now)
 static void watch_refresh(struct daemon *d)
 {
 	char path[PATH_MAX];
-	path_of(d, path, sizeof(path), "/run/hostapd");
+	/* hostapd's configured control directory; /var/run is not a /run symlink
+	 * in the RAM rootfs. Watch the parent too, since the AP creates it later. */
+	path_of(d, path, sizeof(path), "/var/run");
+	(void)inotify_add_watch(d->watch, path, IN_CREATE | IN_MOVED_TO);
+	path_of(d, path, sizeof(path), "/var/run/hostapd");
 	(void)inotify_add_watch(d->watch, path, IN_CREATE | IN_DELETE | IN_MOVED_TO | IN_DELETE_SELF);
 }
 static void watch_read(struct daemon *d, uint64_t now)
@@ -560,6 +573,10 @@ static void probe_read(struct daemon *d, uint64_t now)
 }
 static void tick(struct daemon *d, uint64_t now)
 {
+	if (d->config.display_mode >= DISPLAY_IDENTIFY && now >= d->display_next) {
+		d->display_next = now + (d->config.display_mode == DISPLAY_BREATHING ? 40 : 200);
+		for (unsigned target = 0; target < TARGETS; target++) render(d, target, now);
+	}
 	if (!d->handoff && now >= d->handoff_next) {
 		char buf[24];
 		if (read_fixed(d, "/sys/bus/platform/devices/boot-leds/phase", buf, sizeof(buf)) < 0 ||
@@ -604,6 +621,7 @@ static void timer_arm(struct daemon *d, uint64_t now)
 	uint64_t next = NEVER;
 #define SOON(x) do { if ((x) < next) next = (x); } while (0)
 	if (!d->handoff) SOON(d->handoff_next);
+	if (d->config.display_mode >= DISPLAY_IDENTIFY) SOON(d->display_next);
 	for (unsigned t = 0; t < TARGETS; ++t) {
 		SOON(d->anim[t].next);
 		if (d->anim[t].identify_until) SOON(d->anim[t].identify_until);
@@ -687,6 +705,7 @@ static int handle_request(struct daemon *d, struct client *c, const struct gpio_
 	case GPIO_RELOAD:
 		if (c->uid) return EPERM;
 		if (load_config(d)) return EINVAL;
+		d->display_next = now;
 		for (unsigned t = 0; t < TARGETS; ++t) {
 			if (d->config.restore) start_rule(d, t, d->state[t], now);
 			else render(d, t, now);

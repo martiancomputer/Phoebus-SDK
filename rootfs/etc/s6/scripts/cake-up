@@ -19,6 +19,13 @@ set -e
 CONF=/etc/cake.conf
 [ -r "$CONF" ] && . "$CONF"
 
+# Tool availability is not authorization to change the forwarding dataplane.
+# In particular, adding tc to a firmware image must preserve existing QoS.
+if [ "${CAKE_ENABLED:-0}" != 1 ]; then
+	echo 'cake: disabled (explicit opt-in required)'
+	exit 0
+fi
+
 : "${CAKE_DOWN_KBIT:=0}"
 : "${CAKE_UP_KBIT:=0}"
 : "${CAKE_OVERHEAD:=ethernet}"

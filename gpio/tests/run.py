@@ -78,7 +78,7 @@ with tempfile.TemporaryDirectory(prefix="gpio-") as temp:
     subprocess.run([str(root/"unit-asan")], check=True)
     subprocess.run(common+[str(SRC/"daemon.c"), str(SRC/"config.c"), "-o", str(root/"daemon")], check=True)
     subprocess.run(common+[str(SRC/"gpioctl.c"), "-o", str(root/"gpioctl")], check=True)
-    for directory in ("etc/phoebus", "run/phoebus", "run/hostapd"):
+    for directory in ("etc/phoebus", "run/phoebus", "var/run/hostapd"):
         (root/directory).mkdir(parents=True, exist_ok=True)
     conf = root/"etc/phoebus/gpio.conf"
     defaults = (SRC.parent/"rootfs/etc/phoebus/gpio.conf").read_text()
@@ -93,7 +93,7 @@ with tempfile.TemporaryDirectory(prefix="gpio-") as temp:
     def brightness(name):
         return int((root/"sys/class/leds"/name/"brightness").read_text().splitlines()[0])
 
-    aps = [AP(root/"run/hostapd"/f"wlan{r}") for r in range(2)]
+    aps = [AP(root/"var/run/hostapd"/f"wlan{r}") for r in range(2)]
     log = (root/"stderr").open("w+")
     daemon = subprocess.Popen([str(root/"daemon"), "--test-root", str(root)], stderr=log)
     sockpath = str(root/"run/phoebus/gpio.sock")
@@ -185,6 +185,21 @@ with tempfile.TemporaryDirectory(prefix="gpio-") as temp:
         os.kill(daemon.pid, signal.SIGHUP)
         aps[0].event("AP-ENABLED")
         aps[1].event("AP-ENABLED")
+        conf.write_text(defaults.replace("[general]", "[general]\nmode = dark"))
+        os.kill(daemon.pid, signal.SIGHUP)
+        wait_for(lambda: brightness("wlan2g") == brightness("wlan5g") == 0)
+        assert brightness("power") == 255
+        conf.write_text(defaults.replace("[general]", "[general]\nmode = breathing"))
+        os.kill(daemon.pid, signal.SIGHUP)
+        levels = set()
+        for _ in range(30):
+            levels.add(brightness("power"))
+            time.sleep(.04)
+        assert len(levels) > 10, f"breathing did not update PWM brightness: {levels}"
+        assert any(0 < level < 255 for level in levels)
+        conf.write_text(defaults)
+        os.kill(daemon.pid, signal.SIGHUP)
+        wait_for(lambda: brightness("power") == brightness("wlan2g") == brightness("wlan5g") == 255)
         rng = random.Random(1)
         for _ in range(200):
             request(rng.randbytes(rng.randint(1, 256)))

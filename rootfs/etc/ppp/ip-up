@@ -1,0 +1,16 @@
+#!/bin/sh
+# pppd supplies the fixed point-to-point interface and parsed DNS addresses.
+[ "$1" = ppp0 ] || exit 0
+umask 022
+: > /etc/resolv.wan
+for address in ${DNS1:-} ${DNS2:-}; do
+    case "$address" in *[!0-9.]*|'') continue ;; esac
+    printf 'nameserver %s\n' "$address" >> /etc/resolv.wan
+done
+if [ -s /etc/resolv.manual ]; then
+    cat /etc/resolv.manual > /etc/resolv.conf
+else
+    cat /etc/resolv.wan > /etc/resolv.conf
+fi
+/usr/sbin/gpioctl event internet bound || :
+exit 0

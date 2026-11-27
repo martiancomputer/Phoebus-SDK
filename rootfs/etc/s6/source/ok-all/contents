@@ -13,3 +13,4 @@ cake
 wifi-tune
 wifi-acs
 gpio-daemon
+logging

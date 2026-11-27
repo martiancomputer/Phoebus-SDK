@@ -1,4 +1,7 @@
 #!/bin/sh
 # 5GHz AP on the RTL8832BR. Swap to hostapd-open.conf for un-encrypted debugging.
 /usr/sbin/gpioctl event wifi_5g starting || :
+read -r uptime _ < /proc/uptime
+printf '[boot %ss] wifi: opening wlan0\n' "$uptime"
+ip link set dev wlan0 up || exit 1
 exec hostapd /etc/hostapd.conf

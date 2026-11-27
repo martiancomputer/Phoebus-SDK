@@ -6661,6 +6661,10 @@ PHYSetOFDMTxPower88XX_N(
 		if (HAL_VAR_use_ext_pa)
 			defValue = HP_OFDM_POWER_DEFAULT ;
 #endif
+#if CFG_HAL_POWER_PERCENT_ADJUSTMENT
+		/* Apply the configured attenuation to the fallback baseline too. */
+		defValue = HAL_POWER_RANGE_CHECK((int)defValue + pwrdiff_percent);
+#endif
 #if  (!CFG_HAL_ADD_TX_POWER_BY_CMD)
 		writeVal = (defValue << 24) | (defValue << 16) | (defValue << 8) | (defValue);
 		HAL_RTL_W32(REG_BB_TXAGC_A_RATE18_06_N, writeVal);
@@ -7007,6 +7011,10 @@ byte = 0x32; //def power
 			byte = 0x24;
 
 
+#if CFG_HAL_POWER_PERCENT_ADJUSTMENT
+		/* Apply the configured attenuation to the fallback baseline too. */
+		byte = HAL_POWER_RANGE_CHECK((int)byte + pwrdiff_percent);
+#endif
 #if (!CFG_HAL_ADD_TX_POWER_BY_CMD)
 		// use default value
 		writeVal = byte;
