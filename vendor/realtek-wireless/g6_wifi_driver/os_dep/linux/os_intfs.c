@@ -332,6 +332,20 @@ void rtw_ndev_uninit(struct net_device *dev)
 }
 
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(2, 6, 29))
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 15, 0)
+/* Modern netdev private ioctl dispatch no longer falls back to ndo_do_ioctl.
+ * Expose the capability-checked RAM MIB operations used by management. */
+static int rtw_private_ioctl(struct net_device *dev, struct ifreq *ifr,
+                                      void __user *data, int cmd)
+{
+    if (!capable(CAP_NET_ADMIN))
+        return -EPERM;
+    if (cmd != SIOCDEVPRIVATE + 2 || (((struct iwreq *)ifr)->u.data.flags != SIOCDEVPRIVATE + 1 && ((struct iwreq *)ifr)->u.data.flags != SIOCDEVPRIVATE + 2))
+        return -EOPNOTSUPP;
+    return rtw_ioctl(dev, ifr, cmd);
+}
+#endif
+
 static const struct net_device_ops rtw_netdev_ops = {
 	.ndo_init = rtw_ndev_init,
 	.ndo_uninit = rtw_ndev_uninit,
@@ -344,6 +358,9 @@ static const struct net_device_ops rtw_netdev_ops = {
 	.ndo_set_mac_address = rtw_net_set_mac_address,
 	.ndo_get_stats = rtw_net_get_stats,
 	.ndo_do_ioctl = rtw_ioctl,
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 15, 0)
+	.ndo_siocdevprivate = rtw_private_ioctl,
+#endif
 };
 #endif
 
@@ -664,7 +681,13 @@ int rtw_os_ndev_register(_adapter *adapter, const char *name)
 	if (rtnl_lock_needed)
 		ret = (register_netdev(ndev) == 0) ? _SUCCESS : _FAIL;
 	else
+#if defined(CONFIG_IOCTL_CFG80211) && (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 15, 0))
+		/* add_virtual_intf holds both RTNL and the wiphy mutex. The raw
+		 * registration notifier would recursively acquire the wiphy mutex. */
+		ret = (cfg80211_register_netdevice(ndev) == 0) ? _SUCCESS : _FAIL;
+#else
 		ret = (register_netdevice(ndev) == 0) ? _SUCCESS : _FAIL;
+#endif
 
 	if (ret == _SUCCESS)
 		adapter->registered = 1;
@@ -726,7 +749,11 @@ void rtw_os_ndev_unregister(_adapter *adapter)
 		if (rtnl_lock_needed)
 			unregister_netdev(netdev);
 		else
+#if defined(CONFIG_IOCTL_CFG80211) && (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 15, 0))
+			cfg80211_unregister_netdevice(netdev);
+#else
 			unregister_netdevice(netdev);
+#endif
 	}
 
 #ifdef CONFIG_RTW_NAPI
@@ -1869,6 +1896,9 @@ static const struct net_device_ops rtw_netdev_vir_if_ops = {
 	.ndo_set_mac_address = rtw_net_set_mac_address,
 	.ndo_get_stats = rtw_net_get_stats,
 	.ndo_do_ioctl = rtw_ioctl,
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 15, 0)
+	.ndo_siocdevprivate = rtw_private_ioctl,
+#endif
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(2, 6, 35))
 	.ndo_select_queue	= rtw_select_queue,
 #endif

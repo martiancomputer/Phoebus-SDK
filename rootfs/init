@@ -15,13 +15,35 @@ export PATH
 # --- essential virtual filesystems ---
 mount -t proc     proc     /proc            2>/dev/null
 mount -t sysfs    sysfs    /sys             2>/dev/null
+mkdir -p /sys/fs/cgroup
+mount -t cgroup2 none /sys/fs/cgroup 2>/dev/null
+if [ -w /sys/fs/cgroup/cgroup.subtree_control ]; then
+	printf '+memory +pids\n' > /sys/fs/cgroup/cgroup.subtree_control 2>/dev/null || :
+fi
+mkdir -p /sys/fs/cgroup/management-config 2>/dev/null
+mkdir -p /sys/fs/cgroup/management-terminal 2>/dev/null
 mount -t devtmpfs devtmpfs /dev             2>/dev/null
 mount -t tmpfs    tmpfs    /run             2>/dev/null
 mount -t tmpfs    tmpfs    /tmp             2>/dev/null
 mkdir -p /dev/pts /run/service /run/s6-rc /var/log
 mount -t devpts   devpts   /dev/pts         2>/dev/null
 
+# Relinquish the kernel boot indicator once /init has reached userspace.
+if [ -w /sys/bus/platform/devices/boot-leds/userspace_ready ]; then
+	echo 1 > /sys/bus/platform/devices/boot-leds/userspace_ready
+fi
+
 hostname rtl9607c
+
+# Trial management IPC preparation happens before any network configuration.
+# Failure disables management, never the router's normal networking.
+if [ -x /usr/sbin/mgmtd ]; then
+	if ! /usr/sbin/mgmtd --boot-check; then
+		mkdir -p /run/router-mgmt
+		: > /run/router-mgmt/disabled
+		echo 'init: management IPC/preparation failed; RAM trial management disabled'
+	fi
+fi
 
 # --- quiet the serial console ---
 # The Realtek switch and WiFi drivers are relentlessly chatty at KERN_INFO/WARN

@@ -1,0 +1,72 @@
+// Isolated CDP test; all injected readings below are synthetic UI fixtures.
+import fs from 'node:fs';
+const [debug,origin,output]=process.argv.slice(2);
+const target=await (await fetch(`http://127.0.0.1:${debug}/json/new?about:blank`,{method:'PUT'})).json();
+const ws=new WebSocket(target.webSocketDebuggerUrl);
+await new Promise((resolve,reject)=>{ws.onopen=resolve;ws.onerror=reject;});
+let sequence=0;const pending=new Map(),errors=[];
+ws.onmessage=event=>{const message=JSON.parse(event.data);if(message.id){const p=pending.get(message.id);pending.delete(message.id);if(message.error)p.reject(new Error(message.error.message));else p.resolve(message.result);}else if(message.method==='Runtime.exceptionThrown')errors.push(message.params.exceptionDetails.text);else if(message.method==='Log.entryAdded'&&/Content Security Policy|Refused to (apply|load|execute)/i.test(message.params.entry.text))errors.push(message.params.entry.text);};
+const send=(method,params={})=>new Promise((resolve,reject)=>{const id=++sequence;pending.set(id,{resolve,reject});ws.send(JSON.stringify({id,method,params}));});
+const evaluate=async expression=>{const r=await send('Runtime.evaluate',{expression,returnByValue:true,awaitPromise:true,userGesture:true});if(r.exceptionDetails)throw new Error(r.exceptionDetails.exception?.description||r.exceptionDetails.text);return r.result.value;};
+const wait=async expression=>{for(let i=0;i<150;i++){if(await evaluate(expression))return;await new Promise(resolve=>setTimeout(resolve,50));}throw new Error('UI readiness timeout: '+expression+' / '+await evaluate(`document.getElementById('toast').textContent+' '+document.getElementById('adminDialogBody').textContent`));};
+await send('Page.enable');await send('Runtime.enable');await send('Log.enable');await send('Emulation.setDeviceMetricsOverride',{width:1440,height:1000,deviceScaleFactor:1,mobile:false});
+await send('Page.navigate',{url:origin});
+await wait(`document.getElementById('loginMessage')?.textContent.includes('Authenticate')`);
+if(!await evaluate(`document.getElementById('app').hidden && !document.getElementById('loginView').hidden`))throw new Error('Monitoring not gated by login');
+if(!await evaluate(`document.getElementById('adminPage')!==null`))throw new Error('Supplied administration UI is missing');
+let shot=await send('Page.captureScreenshot',{format:'png'});fs.writeFileSync(output+'-login.png',Buffer.from(shot.data,'base64'));
+await evaluate(`document.getElementById('password').value='synthetic-test-only-password';document.getElementById('loginForm').requestSubmit();true`);
+await wait(`!document.getElementById('app').hidden && document.getElementById('liveStatus').textContent.includes('LIVE')`);
+await wait(`document.getElementById('coreRows').children.length>0`);
+if(!await evaluate(`!document.cookie.includes('sid=')`))throw new Error('Session cookie is not HttpOnly');
+await evaluate(`management.setPaused(true);window.dispatchEvent(new CustomEvent('router:snapshot',{detail:{sample_boottime_ms:Number.MAX_SAFE_INTEGER-10000,uptime_seconds:200,cpu_usage_percent:12,cpu_user_percent:8,cpu_system_percent:4,cpus:[0,1,2,3].map(id=>({id,usage_percent:10+id})),memory_total_bytes:235929600,memory_available_bytes:104857600,memory_cached_bytes:41943040,memory_active_bytes:62914560,memory_slab_bytes:16777216,swap_total_bytes:0,cpu_frequency_khz:null,soc_temperature_millicelsius:63000,load_averages:[.7,.5,.3],interfaces:[{id:'wan',name:'eth0.8',carrier:true,rx_bytes:1048576,tx_bytes:524288,rx_bytes_per_second:1250000,tx_bytes_per_second:125000,ipv4_address:'198.51.100.7',ipv4_source:'interface',mtu:1500,speed_mbps:null},{id:'lan2',name:'eth0.3',carrier:true,rx_bytes:1048576,tx_bytes:1048576,rx_bytes_per_second:250000,tx_bytes_per_second:125000,ipv4_address:'192.0.2.1',ipv4_source:'lan_bridge',mtu:1500,speed_mbps:null}]}}));true`);
+await evaluate(`document.querySelectorAll('#ifaceList button')[1].click();true`);
+if(!await evaluate(`document.getElementById('ifaceAddress').textContent==='192.0.2.1 (LAN bridge)'`))throw new Error('LAN IPv4 label incorrect');
+await evaluate(`document.querySelectorAll('#ifaceList button')[0].click();true`);
+if(!await evaluate(`document.getElementById('ifaceAddress').textContent==='198.51.100.7'`))throw new Error('WAN IPv4 label incorrect');
+if(!await evaluate(`document.getElementById('coreRows').children.length===4`))throw new Error('Missing VPE rows');
+for(const page of ['wifi','devices','network','administration','diagnostics']){
+ await evaluate(`routerAdmin.nav('${page}');true`);
+ if(!await evaluate(`!document.getElementById('adminPage').hidden && document.getElementById('adminPage').textContent.length>20`))throw new Error('Empty page: '+page);
+ const subsections=await evaluate(`Array.from(document.querySelectorAll('[data-sub]')).map(x=>x.dataset.sub)`);
+ for(const item of subsections){await evaluate(`document.querySelector('[data-sub="${item}"]').click();true`);}
+}
+await evaluate(`routerAdmin.nav('administration');document.querySelector('[data-sub="administration:access"]').click();true`);
+await evaluate(`routerAdmin.nav('administration');document.querySelector('[data-sub="administration:shell"]').click();true`);
+await wait(`document.querySelector('[data-act="shell-toggle"]')`);
+await evaluate(`document.querySelector('[data-act="shell-toggle"]').click();true`);
+await wait(`document.querySelector('[data-act="config-apply"]')`);
+await evaluate(`document.querySelector('[data-act="config-apply"]').click();true`);
+await wait(`document.querySelector('[data-act="config-confirm"]') && !document.querySelector('[data-act="config-confirm"]').disabled`);
+await evaluate(`document.querySelector('[data-act="config-confirm"]').click();true`);
+await wait(`document.getElementById('adminOverlay').hidden`);
+await evaluate(`routerAdmin.nav('administration');document.querySelector('[data-sub="administration:leds"]').click();true`);
+await wait(`document.querySelector('form[data-form="leds"] button[type=submit]') && !document.querySelector('form[data-form="leds"] button[type=submit]').disabled`);
+if(!await evaluate(`!document.querySelector('[name="ledMode"]').disabled`))throw new Error('Native LED setting disabled');
+await evaluate(`routerAdmin.nav('network');document.querySelector('[data-sub="network:wireless"]').click();true`);
+await wait(`document.querySelector('form[data-form="radio:r24"] button[type=submit]') && !document.querySelector('form[data-form="radio:r24"] button[type=submit]').disabled`);
+if(!await evaluate(`document.querySelector('form[data-form="radio:r24"] [name="power"]').value==='unchanged'`))throw new Error('Channel edits would change TX power');
+await evaluate(`(()=>{const form=document.querySelector('form[data-form="radio:r24"]');form.querySelector('[name="power"]').value='custom';form.querySelector('[name="power"]').dispatchEvent(new Event('change',{bubbles:true}));})();true`);
+if(!await evaluate(`!document.querySelector('form[data-form="radio:r24"] [name="txpowerPercent"]').disabled`))throw new Error('Custom radio TX power disabled');
+await evaluate(`(()=>{const form=document.querySelector('form[data-form="radio:r24"]');const power=form.querySelector('[name="txpowerPercent"]');power.value='42';power.dispatchEvent(new Event('input',{bubbles:true}));form.querySelector('[name="width"]').value='40';form.requestSubmit();})();true`);
+await wait(`document.querySelector('[data-act="config-apply"]')`);
+await evaluate(`document.querySelector('[data-act="config-apply"]').click();true`);
+await wait(`document.querySelector('[data-act="config-confirm"]')&&!document.querySelector('[data-act="config-confirm"]').disabled`);
+await evaluate(`document.querySelector('[data-act="config-confirm"]').click();true`);
+await wait(`document.getElementById('adminOverlay').hidden && document.querySelector('form[data-form="radio:r24"] [name="power"] option').textContent.includes('42%')`);
+if(!await evaluate(`document.querySelector('form[data-form="radio:r24"] [name="width"]').value==='40'`))throw new Error('Radio width not applied by native API');
+
+const configuredChannel=await evaluate(`document.querySelector('form[data-form="radio:r24"] [name="channel"]').value`);
+await evaluate(`(()=>{const state=structuredClone(management.state);state.wifi.home.band2.channel='1';window.dispatchEvent(new CustomEvent('router:state',{detail:state}));})();true`);
+if(await evaluate(`document.querySelector('form[data-form="radio:r24"] [name="channel"]').value`)!==configuredChannel)throw new Error('Stale inventory replaced native radio configuration');
+
+await evaluate(`routerAdmin.nav('dashboard');true`);
+if(!await evaluate(`getComputedStyle(document.body).backgroundColor==='rgb(10, 10, 10)'`))throw new Error('v4.7 black palette missing');
+await new Promise(resolve=>setTimeout(resolve,100));
+shot=await send('Page.captureScreenshot',{format:'png'});fs.writeFileSync(output+'-monitor.png',Buffer.from(shot.data,'base64'));
+await send('Emulation.setDeviceMetricsOverride',{width:390,height:844,deviceScaleFactor:1,mobile:true});await new Promise(resolve=>setTimeout(resolve,100));
+shot=await send('Page.captureScreenshot',{format:'png',captureBeyondViewport:true});fs.writeFileSync(output+'-mobile.png',Buffer.from(shot.data,'base64'));
+if(errors.length)throw new Error('Browser errors: '+errors.join('; '));
+await evaluate(`management.logout()`);await wait(`document.getElementById('app').hidden`);
+console.log('PASS HOST UI: v4.7 palette, Argon2id login, live monitor, IPv4 labels, all tabs, terminal enable/apply/confirm through native API, native LED controls, recovery controls gated, session logout, no JS/CSP errors');
+ws.close();

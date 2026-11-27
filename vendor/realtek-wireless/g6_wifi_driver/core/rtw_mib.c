@@ -201,7 +201,8 @@ static struct iwpriv_arg mib_table[] = {
 	{"defertxtp",			INT_T,		0,													_MIB_OFFSET(defer_tx_tp),					_SIZE(registrypriv.wifi_mib.defer_tx_tp),		500,	NULL},
 	{"defertxto",			INT_T,		0,													_MIB_OFFSET(defertxtimeout),				_SIZE(registrypriv.wifi_mib.defertxtimeout),	500,		NULL},
 #endif
-	{"ofdma_enable",		BYTE_T,		0,													_MIB_OFFSET(ofdma_enable),					_SIZE(registrypriv.wifi_mib.ofdma_enable),		0,		NULL},
+	/* Bit 0 selects dynamic DL/UL grouping before firmware TX initialization. */
+	{"ofdma_enable",		BYTE_T,		0,													_MIB_OFFSET(ofdma_enable),					_SIZE(registrypriv.wifi_mib.ofdma_enable),		1,		NULL},
 	{"bsscolor",			BYTE_T,		0,													_MIB_OFFSET(bsscolor),					_SIZE(registrypriv.wifi_mib.bsscolor),		0xE,		core_mib_bsscolor},
 	{"sr_enable",			BYTE_T,		0,													_MIB_OFFSET(sr_enable),					_SIZE(registrypriv.wifi_mib.sr_enable),		0,		NULL},
 	{"edcca_mode",			BYTE_T,		0,													_MIB_OFFSET(edcca_mode),					_SIZE(registrypriv.wifi_mib.edcca_mode),		0,		core_mib_edcca_mode},

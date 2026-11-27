@@ -1,0 +1,5 @@
+#!/bin/sh
+set -eu
+host=$(sed -n '2p' /etc/ntp-management.conf)
+case "$host" in ''|*[!A-Za-z0-9.:-]*) exit 1 ;; esac
+exec /usr/sbin/ntpd -n -p "$host"

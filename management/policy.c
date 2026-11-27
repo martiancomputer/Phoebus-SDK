@@ -1,0 +1,1559 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+#include "policy.h"
+#include "administration.h"
+#include "platform.h"
+#include "vpn.h"
+#include "wireless.h"
+#include <arpa/inet.h>
+#include <ctype.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <net/if.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#define POLICY_STATE RUNTIME "/mgmtd/policy.json"
+#define DEVICES_MAX 16
+#define RULES_MAX 8
+#define RULES_TOTAL 16
+#define FORWARDS_MAX 16
+#define POLICY_TEXT 32768
+static const char *const zone_names[] = {"home", "iot", "guest"};
+struct device_rule {
+  char id[33], direction[9], action[6], kind[7], target[254], protocol[5],
+      port[6];
+  bool enabled;
+};
+struct device_policy {
+  char mac[18], ip[16], zone[6], via[10], mode[8], exit_node[16];
+  bool blocked, reserved, fail_closed;
+  unsigned count;
+  struct device_rule rules[RULES_MAX];
+};
+struct port_forward {
+  char id[33], name[65], protocol[4], ip[16];
+  unsigned external, internal;
+  bool enabled;
+};
+struct policy_model {
+  unsigned count, forward_count;
+  struct device_policy devices[DEVICES_MAX];
+  struct port_forward forwards[FORWARDS_MAX];
+};
+extern bool tailscale_exit_matches(const char *ip);
+extern int tailscale_home_route(char *output, size_t capacity);
+
+static int command(const char *const argv[], const char *input, size_t size) {
+  char output[4096];
+  return platform_run(argv, input, size, output, sizeof(output), 3000) < 0 ? -1
+                                                                           : 0;
+}
+static int restart(const char *name) {
+  char path[96];
+  snprintf(path, sizeof(path), "/run/service/%s", name);
+  const char *const argv[] = {"/bin/s6-svc", "-r", path, NULL};
+  return command(argv, NULL, 0);
+}
+static bool identifier(const char *value) {
+  if (!*value)
+    return false;
+  for (const unsigned char *p = (const unsigned char *)value; *p; p++)
+    if (!isalnum(*p) && *p != '-' && *p != '_')
+      return false;
+  return true;
+}
+static bool mac_address(const char *value) {
+  unsigned bytes[6];
+  return settings_mac(value) &&
+         sscanf(value, "%x:%x:%x:%x:%x:%x", bytes, bytes + 1, bytes + 2,
+                bytes + 3, bytes + 4, bytes + 5) == 6 &&
+         !(bytes[0] & 1) &&
+         (bytes[0] | bytes[1] | bytes[2] | bytes[3] | bytes[4] | bytes[5]);
+}
+static void lower_mac(char *value) {
+  for (; *value; value++)
+    *value = (char)tolower((unsigned char)*value);
+}
+static bool in_zone(const char *ip, const char *zone) {
+  char gateway[16];
+  unsigned prefix;
+  struct in_addr a, g;
+  if (wireless_zone_network(zone, gateway, sizeof(gateway), &prefix) ||
+      inet_pton(AF_INET, ip, &a) != 1 || inet_pton(AF_INET, gateway, &g) != 1 ||
+      prefix < 1 || prefix > 30)
+    return false;
+  uint32_t mask = UINT32_MAX << (32 - prefix), host = ntohl(a.s_addr),
+           network = ntohl(g.s_addr) & mask;
+  return (host & mask) == network && host > network &&
+         host < (network | ~mask) && host != ntohl(g.s_addr);
+}
+static int lease_identity(const char *mac, char ip[16], char zone[6]) {
+  unsigned requested[6];
+  if (!mac_address(mac) ||
+      sscanf(mac, "%x:%x:%x:%x:%x:%x", requested, requested + 1, requested + 2,
+             requested + 3, requested + 4, requested + 5) != 6)
+    return -1;
+  for (unsigned z = 0; z < 3; z++) {
+    char path[96];
+    snprintf(path, sizeof(path),
+             z ? "/var/lib/misc/udhcpd-%s.leases"
+               : "/var/lib/misc/udhcpd.leases",
+             z ? zone_names[z] : "");
+    unsigned char bytes[8 + 36 * 256 + 1];
+    int fd = fixed_open(path, O_RDONLY | O_NONBLOCK, 0);
+    struct stat st;
+    bool safe = fd >= 0 && !fstat(fd, &st) && S_ISREG(st.st_mode) &&
+                st.st_uid == (mgmt_test ? geteuid() : 0) &&
+                !(st.st_mode & 0022);
+    ssize_t n = safe ? read(fd, bytes, sizeof(bytes)) : -1;
+    close_fd(&fd);
+    if (n < 8 || n == (ssize_t)sizeof(bytes) || (n - 8) % 36)
+      continue;
+    for (size_t at = 8; at + 36 <= (size_t)n; at += 36) {
+      bool match = true;
+      for (unsigned i = 0; i < 6; i++)
+        if (bytes[at + 8 + i] != requested[i])
+          match = false;
+      if (!match ||
+          !(bytes[at] | bytes[at + 1] | bytes[at + 2] | bytes[at + 3]))
+        continue;
+      if (!inet_ntop(AF_INET, bytes + at + 4, ip, 16) ||
+          !in_zone(ip, zone_names[z]))
+        return -1;
+      strcpy(zone, zone_names[z]);
+      return 0;
+    }
+  }
+  /* Static LAN clients may be present without any DHCP lease. Resolve only
+   * complete Ethernet neighbors on a configured LAN bridge and subnet. */
+  char neighbors[16384];
+  /* procfs reports a zero file size. Use the bounded stream reader rather
+   * than the sized private-configuration reader. */
+  if (read_small("/proc/net/arp", neighbors, sizeof(neighbors)) > 0) {
+    char *save;
+    for (char *line = strtok_r(neighbors, "\n", &save); line;
+         line = strtok_r(NULL, "\n", &save)) {
+      char address[16], observed_mac[18], mask[32], interface[IFNAMSIZ];
+      unsigned type, flags, observed[6];
+      if (sscanf(line, "%15s %x %x %17s %31s %15s", address, &type, &flags,
+                 observed_mac, mask, interface) != 6 ||
+          type != 1 || !(flags & 2) ||
+          sscanf(observed_mac, "%2x:%2x:%2x:%2x:%2x:%2x", observed,
+                 observed + 1, observed + 2, observed + 3, observed + 4,
+                 observed + 5) != 6 ||
+          memcmp(observed, requested, sizeof(requested)))
+        continue;
+      for (unsigned z = 0; z < 3; z++) {
+        char bridge[IFNAMSIZ];
+        if (!wireless_zone_bridge(zone_names[z], bridge, sizeof(bridge)) &&
+            !strcmp(interface, bridge) && in_zone(address, zone_names[z])) {
+          strcpy(ip, address);
+          strcpy(zone, zone_names[z]);
+          return 0;
+        }
+      }
+    }
+  }
+  return -1;
+}
+static int parse_rule(const struct json *j, int object,
+                      struct device_rule *rule) {
+  const char *const keys[] = {"id",     "direction", "action", "kind",
+                              "target", "protocol",  "port",   "enabled"};
+  const char *const directions[] = {"inbound", "outbound"},
+                    *const actions[] = {"allow", "deny"},
+                    *const kinds[] = {"ip", "cidr", "domain"},
+                    *const protocols[] = {"tcp", "udp", "icmp", "any"};
+  memset(rule, 0, sizeof(*rule));
+  if (json_keys(j, object, keys, 8) ||
+      settings_string(j, object, "id", rule->id, sizeof(rule->id), true) < 0 ||
+      !identifier(rule->id) ||
+      settings_string(j, object, "direction", rule->direction,
+                      sizeof(rule->direction), true) < 0 ||
+      !settings_enum(rule->direction, directions, 2) ||
+      settings_string(j, object, "action", rule->action, sizeof(rule->action),
+                      true) < 0 ||
+      !settings_enum(rule->action, actions, 2) ||
+      settings_string(j, object, "kind", rule->kind, sizeof(rule->kind), true) <
+          0 ||
+      !settings_enum(rule->kind, kinds, 3) ||
+      settings_string(j, object, "target", rule->target, sizeof(rule->target),
+                      true) < 0 ||
+      settings_string(j, object, "protocol", rule->protocol,
+                      sizeof(rule->protocol), true) < 0 ||
+      !settings_enum(rule->protocol, protocols, 4) ||
+      settings_string(j, object, "port", rule->port, sizeof(rule->port), true) <
+          0 ||
+      settings_boolean(j, object, "enabled", &rule->enabled))
+    return -1;
+  if (strcmp(rule->port, "*")) {
+    unsigned port;
+    if (settings_integer(j, object, "port", 1, 65535, &port) ||
+        (!strcmp(rule->protocol, "icmp") || !strcmp(rule->protocol, "any")))
+      return -1;
+  }
+  if (!strcmp(rule->kind, "domain")) {
+    const char *domain = rule->target;
+    if (!strncmp(domain, "*.", 2))
+      domain += 2;
+    if (!settings_hostname(domain) || strchr(domain, ':'))
+      return -1;
+  } else if (!settings_ipv4(rule->target) &&
+             !settings_cidr(rule->target, AF_INET))
+    return -1;
+  return 0;
+}
+static void rule_json(struct buffer *b, const struct device_rule *rule,
+                      const char *mac) {
+  buffer_printf(b, "{\"id\":");
+  buffer_string(b, rule->id);
+  if (mac) {
+    buffer_printf(b, ",\"device\":");
+    buffer_string(b, mac);
+  }
+  buffer_printf(b, ",\"direction\":");
+  buffer_string(b, rule->direction);
+  buffer_printf(b, ",\"action\":");
+  buffer_string(b, rule->action);
+  buffer_printf(b, ",\"kind\":");
+  buffer_string(b, rule->kind);
+  buffer_printf(b, ",\"target\":");
+  buffer_string(b, rule->target);
+  buffer_printf(b, ",\"protocol\":");
+  buffer_string(b, rule->protocol);
+  buffer_printf(b, ",\"port\":");
+  buffer_string(b, rule->port);
+  buffer_printf(b, ",\"enabled\":%s}", rule->enabled ? "true" : "false");
+}
+static int parse_rules(const struct json *j, int array,
+                       struct device_policy *device) {
+  if (array < 0 || j->t[array].type != '[' || j->t[array].count > RULES_MAX)
+    return -1;
+  device->count = 0;
+  for (int token = array + 1; token < j->t[array].next;
+       token = j->t[token].next) {
+    if (device->count >= RULES_MAX ||
+        parse_rule(j, token, &device->rules[device->count]))
+      return -1;
+    for (unsigned i = 0; i < device->count; i++)
+      if (!strcmp(device->rules[i].id, device->rules[device->count].id))
+        return -1;
+    device->count++;
+  }
+  return 0;
+}
+static int parse_forward(const struct json *j, int object,
+                         struct port_forward *value) {
+  const char *const keys[] = {"id",       "name",       "protocol",
+                              "external", "internalIp", "internalPort",
+                              "enabled"};
+  const char *const protocols[] = {"tcp", "udp"};
+  memset(value, 0, sizeof(*value));
+  return json_keys(j, object, keys, 7) ||
+                 settings_string(j, object, "id", value->id, sizeof(value->id),
+                                 true) < 0 ||
+                 !identifier(value->id) ||
+                 settings_string(j, object, "name", value->name,
+                                 sizeof(value->name), true) < 0 ||
+                 settings_string(j, object, "protocol", value->protocol,
+                                 sizeof(value->protocol), true) < 0 ||
+                 !settings_enum(value->protocol, protocols, 2) ||
+                 settings_integer(j, object, "external", 1, 65535,
+                                  &value->external) ||
+                 settings_integer(j, object, "internalPort", 1, 65535,
+                                  &value->internal) ||
+                 settings_string(j, object, "internalIp", value->ip,
+                                 sizeof(value->ip), true) < 0 ||
+                 !in_zone(value->ip, "home") ||
+                 settings_boolean(j, object, "enabled", &value->enabled)
+             ? -1
+             : 0;
+}
+static void forward_json(struct buffer *b, const struct port_forward *value) {
+  buffer_printf(b, "{\"id\":");
+  buffer_string(b, value->id);
+  buffer_printf(b, ",\"name\":");
+  buffer_string(b, value->name);
+  buffer_printf(b, ",\"protocol\":");
+  buffer_string(b, value->protocol);
+  buffer_printf(b, ",\"external\":%u,\"internalIp\":", value->external);
+  buffer_string(b, value->ip);
+  buffer_printf(b, ",\"internalPort\":%u,\"enabled\":%s}", value->internal,
+                value->enabled ? "true" : "false");
+}
+static int parse_forwards(const struct json *j, int array,
+                          struct policy_model *model) {
+  if (array < 0 || j->t[array].type != '[' || j->t[array].count > FORWARDS_MAX)
+    return -1;
+  model->forward_count = 0;
+  for (int token = array + 1; token < j->t[array].next;
+       token = j->t[token].next) {
+    struct port_forward *value = &model->forwards[model->forward_count];
+    if (model->forward_count >= FORWARDS_MAX || parse_forward(j, token, value))
+      return -1;
+    for (unsigned i = 0; i < model->forward_count; i++)
+      if (!strcmp(model->forwards[i].id, value->id) ||
+          (model->forwards[i].external == value->external &&
+           !strcmp(model->forwards[i].protocol, value->protocol)))
+        return -1;
+    model->forward_count++;
+  }
+  return 0;
+}
+static int parse_route(const struct json *j, int object,
+                       struct device_policy *device) {
+  const char *const ways[] = {"direct", "wg-ui0", "wg-ui1",
+                              "wg-ui2", "wg-ui3", "tailscale"},
+                    *const modes[] = {"all", "allowed"};
+  return settings_string(j, object, "via", device->via, sizeof(device->via),
+                         true) < 0 ||
+                 !settings_enum(device->via, ways, 6) ||
+                 settings_string(j, object, "mode", device->mode,
+                                 sizeof(device->mode), true) < 0 ||
+                 !settings_enum(device->mode, modes, 2) ||
+                 settings_boolean(j, object, "failClosed",
+                                  &device->fail_closed) ||
+                 settings_string(j, object, "exitNode", device->exit_node,
+                                 sizeof(device->exit_node), false) < 0 ||
+                 (*device->exit_node && !settings_ipv4(device->exit_node))
+             ? -1
+             : 0;
+}
+static int model_json(const struct policy_model *model, char *output,
+                      size_t capacity) {
+  struct buffer b;
+  buffer_init(&b, output, capacity);
+  buffer_printf(&b, "{\"devices\":[");
+  for (unsigned i = 0; i < model->count; i++) {
+    const struct device_policy *d = &model->devices[i];
+    buffer_printf(&b, "%s{\"mac\":", i ? "," : "");
+    buffer_string(&b, d->mac);
+    buffer_printf(&b, ",\"ip\":");
+    buffer_string(&b, d->ip);
+    buffer_printf(&b, ",\"zone\":");
+    buffer_string(&b, d->zone);
+    buffer_printf(&b, ",\"blocked\":%s,\"reserved\":%s,\"via\":",
+                  d->blocked ? "true" : "false",
+                  d->reserved ? "true" : "false");
+    buffer_string(&b, d->via);
+    buffer_printf(&b, ",\"mode\":");
+    buffer_string(&b, d->mode);
+    buffer_printf(&b, ",\"failClosed\":%s,\"exitNode\":",
+                  d->fail_closed ? "true" : "false");
+    buffer_string(&b, d->exit_node);
+    buffer_printf(&b, ",\"rules\":[");
+    for (unsigned r = 0; r < d->count; r++) {
+      if (r)
+        buffer_printf(&b, ",");
+      rule_json(&b, &d->rules[r], NULL);
+    }
+    buffer_printf(&b, "]}");
+  }
+  buffer_printf(&b, "],\"forwards\":[");
+  for (unsigned i = 0; i < model->forward_count; i++) {
+    if (i)
+      buffer_printf(&b, ",");
+    forward_json(&b, &model->forwards[i]);
+  }
+  buffer_printf(&b, "]}");
+  return b.failed ? -1 : (int)b.used;
+}
+static int load_model(struct policy_model *model) {
+  memset(model, 0, sizeof(*model));
+  char *text = calloc(1, POLICY_TEXT + 1);
+  struct json *j = calloc(1, sizeof(*j));
+  if (!text || !j) {
+    free(text);
+    free(j);
+    return -1;
+  }
+  int count = settings_read_file(POLICY_STATE, text, POLICY_TEXT + 1),
+      result = -1;
+  if (count < 0) {
+    char resolved[768];
+    struct stat st;
+    path_name(resolved, sizeof(resolved), POLICY_STATE);
+    if (lstat(resolved, &st) && errno == ENOENT)
+      result = 0;
+    goto done;
+  }
+  if (json_parse(j, text, (size_t)count))
+    goto done;
+  int devices = json_get(j, 0, "devices"),
+      forwards = json_get(j, 0, "forwards");
+  if (devices < 0 || j->t[devices].type != '[' ||
+      j->t[devices].count > DEVICES_MAX || parse_forwards(j, forwards, model))
+    goto done;
+  unsigned total = 0;
+  for (int at = devices + 1; at < j->t[devices].next; at = j->t[at].next) {
+    if (model->count >= DEVICES_MAX)
+      goto done;
+    struct device_policy *d = &model->devices[model->count];
+    if (settings_string(j, at, "mac", d->mac, sizeof(d->mac), true) < 0 ||
+        !mac_address(d->mac) ||
+        settings_string(j, at, "ip", d->ip, sizeof(d->ip), true) < 0 ||
+        settings_string(j, at, "zone", d->zone, sizeof(d->zone), true) < 0 ||
+        !settings_enum(d->zone, zone_names, 3) || !in_zone(d->ip, d->zone) ||
+        settings_boolean(j, at, "blocked", &d->blocked) ||
+        settings_boolean(j, at, "reserved", &d->reserved) ||
+        parse_route(j, at, d) || parse_rules(j, json_get(j, at, "rules"), d))
+      goto done;
+    lower_mac(d->mac);
+    for (unsigned i = 0; i < model->count; i++)
+      if (!strcmp(model->devices[i].mac, d->mac) ||
+          !strcmp(model->devices[i].ip, d->ip))
+        goto done;
+    total += d->count;
+    if (total > RULES_TOTAL)
+      goto done;
+    model->count++;
+  }
+  result = 0;
+done:
+  free(text);
+  free(j);
+  return result;
+}
+static struct device_policy *find_device(struct policy_model *model,
+                                         const char *mac, bool create) {
+  for (unsigned i = 0; i < model->count; i++)
+    if (!strcasecmp(model->devices[i].mac, mac)) {
+      struct device_policy *device = &model->devices[i];
+      char current_ip[16], current_zone[6];
+      if (!device->reserved && !lease_identity(mac, current_ip, current_zone) &&
+          !strcmp(device->zone, current_zone))
+        strcpy(device->ip, current_ip);
+      return device;
+    }
+  if (!create || model->count >= DEVICES_MAX)
+    return NULL;
+  struct device_policy *device = &model->devices[model->count];
+  if (!mac_address(mac) || lease_identity(mac, device->ip, device->zone))
+    return NULL;
+  strcpy(device->mac, mac);
+  lower_mac(device->mac);
+  strcpy(device->via, "direct");
+  strcpy(device->mode, "all");
+  model->count++;
+  return device;
+}
+
+static int policy_read_component(const char *component, const char *target,
+                                 char *output, size_t capacity) {
+  struct policy_model *model = calloc(1, sizeof(*model));
+  if (!model)
+    return -1;
+  int result = -1;
+  if (load_model(model))
+    goto done;
+  struct buffer b;
+  buffer_init(&b, output, capacity);
+  struct device_policy *d = NULL;
+  if (strcmp(target, "router")) {
+    d = find_device(model, target, true);
+    if (!d)
+      goto done;
+  }
+  if (!strcmp(component, "forward") && !strcmp(target, "router")) {
+    buffer_printf(&b, "{\"forwards\":[");
+    for (unsigned i = 0; i < model->forward_count; i++) {
+      if (i)
+        buffer_printf(&b, ",");
+      forward_json(&b, &model->forwards[i]);
+    }
+    buffer_printf(&b, "]}");
+  } else if (!strcmp(component, "rules")) {
+    buffer_printf(&b, "{\"rules\":[");
+    unsigned n = 0;
+    for (unsigned i = 0; i < model->count; i++)
+      if (!d || d == &model->devices[i])
+        for (unsigned r = 0; r < model->devices[i].count; r++) {
+          if (n++)
+            buffer_printf(&b, ",");
+          rule_json(&b, &model->devices[i].rules[r],
+                    d ? NULL : model->devices[i].mac);
+        }
+    buffer_printf(&b, "],\"domainAddressLimit\":256,\"domainTtlSeconds\":300}");
+  } else if (!strcmp(component, "deviceblock") && d)
+    buffer_printf(&b, "{\"blocked\":%s}", d->blocked ? "true" : "false");
+  else if (!strcmp(component, "reserve") && d) {
+    buffer_printf(&b,
+                  "{\"reserved\":%s,\"ip\":", d->reserved ? "true" : "false");
+    buffer_string(&b, d->ip);
+    buffer_printf(&b, "}");
+  } else if (!strcmp(component, "device-route") && d) {
+    buffer_printf(&b, "{\"via\":");
+    buffer_string(&b, d->via);
+    buffer_printf(&b, ",\"mode\":");
+    buffer_string(&b, d->mode);
+    buffer_printf(&b, ",\"failClosed\":%s,\"exitNode\":",
+                  d->fail_closed ? "true" : "false");
+    buffer_string(&b, d->exit_node);
+    buffer_printf(&b, "}");
+  } else
+    goto done;
+  result = b.failed ? -1 : (int)b.used;
+done:
+  free(model);
+  return result;
+}
+
+static bool restricted_home(const struct policy_model *model) {
+  for (unsigned i = 0; i < model->count; i++) {
+    const struct device_policy *device = &model->devices[i];
+    if (!strcmp(device->zone, "home") &&
+        (device->blocked || device->count || strcmp(device->via, "direct")))
+      return true;
+  }
+  return false;
+}
+int policy_ipv6_allowed(void) {
+  struct policy_model *model = calloc(1, sizeof(*model));
+  if (!model)
+    return -1;
+  int result = !load_model(model) && !restricted_home(model) ? 0 : -1;
+  free(model);
+  return result;
+}
+static bool home_ipv6_forwarding_active(void) {
+  char value[32];
+  int size = read_small("/proc/sys/net/ipv6/conf/all/forwarding", value,
+                        sizeof(value));
+  if (size < 0)
+    return errno != ENOENT;
+  if (size < 1 || (value[0] != '0' && value[0] != '1'))
+    return true;
+  if (value[0] == '0')
+    return false;
+
+  /* Tailscale exit service enables global forwarding independently of Home.
+   * Retain the IPv6 policy guard when routed Home IPv6 is actually enabled. */
+  char config[1024];
+  int length = settings_read_file(RUNTIME "/mgmtd/network-ipv6.json", config,
+                                  sizeof(config));
+  if (length >= 0) {
+    struct json json;
+    bool enabled;
+    if (json_parse(&json, config, (size_t)length) ||
+        settings_boolean(&json, 0, "ipv6", &enabled) || enabled)
+      return true;
+  } else if (errno != ENOENT)
+    return true;
+
+  char addresses[8192];
+  length = read_small("/proc/net/if_inet6", addresses, sizeof(addresses));
+  if (length < 0)
+    return errno != ENOENT;
+  for (char *line = addresses; *line;) {
+    char address[33], interface[IFNAMSIZ];
+    unsigned index, prefix, scope, flags;
+    if (sscanf(line, "%32s %x %x %x %x %15s", address, &index, &prefix,
+               &scope, &flags, interface) != 6)
+      return true;
+    if (!strcmp(interface, "br0") && scope == 0)
+      return true;
+    char *end = strchr(line, '\n');
+    if (!end)
+      break;
+    line = end + 1;
+  }
+  return false;
+}
+
+static int policy_prepare_component(const char *component, const struct json *j,
+                                    int params, const char *target,
+                                    const char *directory) {
+  struct policy_model *model = calloc(1, sizeof(*model));
+  char *text = calloc(1, POLICY_TEXT + 1);
+  if (!model || !text) {
+    free(model);
+    free(text);
+    return -1;
+  }
+  int result = -1;
+  if (load_model(model) ||
+      settings_snapshot_file(directory, "policy-state", POLICY_STATE))
+    goto done;
+  struct device_policy *d = NULL;
+  if (strcmp(target, "router")) {
+    d = find_device(model, target, true);
+    if (!d)
+      goto done;
+  }
+  if (!strcmp(component, "forward") && !strcmp(target, "router")) {
+    const char *const keys[] = {"forwards"};
+    if (json_keys(j, params, keys, 1) ||
+        parse_forwards(j, json_get(j, params, "forwards"), model))
+      goto done;
+  } else if (!strcmp(component, "rules") && d) {
+    const char *const keys[] = {"rules"};
+    if (json_keys(j, params, keys, 1) ||
+        parse_rules(j, json_get(j, params, "rules"), d))
+      goto done;
+  } else if (!strcmp(component, "deviceblock") && d) {
+    const char *const keys[] = {"blocked"};
+    if (json_keys(j, params, keys, 1) ||
+        settings_boolean(j, params, "blocked", &d->blocked))
+      goto done;
+  } else if (!strcmp(component, "reserve") && d) {
+    const char *const keys[] = {"reserved", "ip"};
+    char address[16];
+    if (json_keys(j, params, keys, 2) ||
+        settings_boolean(j, params, "reserved", &d->reserved) ||
+        settings_string(j, params, "ip", address, sizeof(address),
+                        d->reserved) < 0)
+      goto done;
+    if (d->reserved) {
+      if (!in_zone(address, d->zone))
+        goto done;
+      strcpy(d->ip, address);
+    }
+  } else if (!strcmp(component, "device-route") && d) {
+    const char *const keys[] = {"via", "mode", "failClosed", "exitNode"};
+    if (json_keys(j, params, keys,
+                  json_get(j, params, "exitNode") >= 0 ? 4 : 3) ||
+        parse_route(j, params, d))
+      goto done;
+    if (!strncmp(d->via, "wg-ui", 5)) {
+      char prefixes[1024];
+      if (!wg_profile_enabled(d->via)) {
+        const char reason[] = "wireguard_profile_disabled";
+        (void)settings_put(directory, "adapter-failure", reason, sizeof(reason) - 1, 0600);
+        goto done;
+      }
+      if (wg_allowed_prefixes(d->via, prefixes, sizeof(prefixes)) < 0)
+        goto done;
+      if (!strcmp(d->mode, "all")) {
+        bool default_route = false;
+        char *save;
+        for (char *prefix = strtok_r(prefixes, ", \t\n", &save); prefix;
+             prefix = strtok_r(NULL, ", \t\n", &save))
+          if (!strcmp(prefix, "0.0.0.0/0"))
+            default_route = true;
+        if (!default_route) {
+          const char reason[] = "wireguard_default_route_missing";
+          (void)settings_put(directory, "adapter-failure", reason, sizeof(reason) - 1, 0600);
+          goto done;
+        }
+      }
+    }
+    if (!strcmp(d->via, "tailscale") &&
+        (!*d->exit_node || strcmp(d->mode, "all") ||
+         !tailscale_exit_matches(d->exit_node)))
+      goto done;
+  } else
+    goto done;
+  unsigned total = 0;
+  for (unsigned i = 0; i < model->count; i++) {
+    total += model->devices[i].count;
+    for (unsigned k = 0; k < i; k++)
+      if (!strcmp(model->devices[i].ip, model->devices[k].ip))
+        goto done;
+  }
+  if (total > RULES_TOTAL)
+    goto done;
+  if (restricted_home(model) && home_ipv6_forwarding_active()) {
+    const char reason[] = "ipv6_home_policy_conflict";
+    (void)settings_put(directory, "adapter-failure", reason, sizeof(reason) - 1, 0600);
+    goto done;
+  }
+  int n = model_json(model, text, POLICY_TEXT + 1);
+  if (n < 0 || settings_put(directory, "policy-new", text, (size_t)n, 0600) ||
+      settings_snapshot_file(directory, "policy-dns",
+                             "/etc/dnsmasq-policy.conf"))
+    goto done;
+  if (!strcmp(component, "reserve") && d) {
+    unsigned zone = !strcmp(d->zone, "home")  ? 0
+                    : !strcmp(d->zone, "iot") ? 1
+                                              : 2;
+    char path[96];
+    snprintf(path, sizeof(path),
+             zone ? "/etc/udhcpd-%s.conf" : "/etc/udhcpd.conf",
+             zone ? d->zone : "");
+    if (settings_snapshot_file(directory, "policy-dhcp", path))
+      goto done;
+    char source[16384], candidate[16384];
+    if (settings_read_file(path, source, sizeof(source)) <= 0)
+      goto done;
+    struct buffer b;
+    buffer_init(&b, candidate, sizeof(candidate));
+    for (char *line = source; *line;) {
+      char *end = strchr(line, '\n');
+      size_t length = end ? (size_t)(end - line) : strlen(line);
+      char mac[18], ip[16];
+      bool skip = false;
+      if (sscanf(line, "static_lease %17s %15s", mac, ip) == 2) {
+        if (!strcasecmp(mac, d->mac))
+          skip = true;
+        else if (d->reserved && !strcmp(ip, d->ip))
+          goto done;
+      }
+      if (!skip)
+        buffer_printf(&b, "%.*s\n", (int)length, line);
+      if (!end)
+        break;
+      line = end + 1;
+    }
+    if (d->reserved)
+      buffer_printf(&b, "static_lease %s %s\n", d->mac, d->ip);
+    if (b.failed ||
+        settings_put(directory, "policy-new-dhcp", candidate, b.used, 0600) ||
+        settings_put(directory, "policy-dhcp-path", path, strlen(path), 0600))
+      goto done;
+    snprintf(path, sizeof(path), zone ? "udhcpd-%s" : "udhcpd",
+             zone ? d->zone : "");
+    if (settings_put(directory, "policy-dhcp-service", path, strlen(path),
+                     0600))
+      goto done;
+  }
+  result = 0;
+done:
+  free(text);
+  free(model);
+  return result;
+}
+
+static int policy_apply(const char *target, const char *directory,
+                        bool rollback) {
+  (void)target;
+  int result = 0;
+  if (rollback ? settings_restore_file(directory, "policy-state", POLICY_STATE)
+               : settings_install(directory, "policy-new", POLICY_STATE, 0600))
+    return -1;
+  char path[96], name[64];
+  if (settings_get(directory, "policy-dhcp-path", path, sizeof(path)) > 0) {
+    if (rollback ? settings_restore_file(directory, "policy-dhcp", path)
+                 : settings_install(directory, "policy-new-dhcp", path, 0600))
+      result = -1;
+    if (settings_get(directory, "policy-dhcp-service", name, sizeof(name)) <=
+            0 ||
+        restart(name))
+      result = -1;
+  }
+  if (rollback && settings_restore_file(directory, "policy-dns",
+                                        "/etc/dnsmasq-policy.conf"))
+    result = -1;
+  if (policy_reconcile())
+    result = -1;
+  return result;
+}
+
+extern bool tailscale_exit_matches(const char *ip);
+static bool interface_valid(const char *value) {
+  if (!*value || strlen(value) >= IFNAMSIZ)
+    return false;
+  for (const unsigned char *p = (const unsigned char *)value; *p; p++)
+    if (!isalnum(*p) && *p != '-' && *p != '_' && *p != '.')
+      return false;
+  return true;
+}
+static int restore_table(bool ipv6, const char *text, size_t size) {
+  const char *const argv[] = {ipv6 ? "/sbin/ip6tables-restore"
+                                   : "/sbin/iptables-restore",
+                              "-w", "3", "--noflush", NULL};
+  return command(argv, text, size);
+}
+static int hook(bool ipv6, const char *table, const char *base,
+                const char *chain, bool remove) {
+  const char *program = ipv6 ? "/sbin/ip6tables" : "/sbin/iptables";
+  const char *const check[] = {program, "-w", "3",  "-t",  table,
+                               "-C",    base, "-j", chain, NULL};
+  bool exists = !command(check, NULL, 0);
+  if (remove) {
+    if (!exists)
+      return 0;
+    const char *const argv[] = {program, "-w", "3",  "-t",  table,
+                                "-D",    base, "-j", chain, NULL};
+    return command(argv, NULL, 0);
+  }
+  if (exists)
+    return 0;
+  const char *const argv[] = {program, "-w", "3",  "-t",  table, "-I",
+                              base,    "1",  "-j", chain, NULL};
+  return command(argv, NULL, 0);
+}
+static int force_guard(bool enabled) {
+  static const char guard[] = "*filter\n:UI_MGMT_G - [0:0]\n-F UI_MGMT_G\n-A "
+                              "UI_MGMT_G -j DROP\nCOMMIT\n";
+  if (enabled && (restore_table(false, guard, sizeof(guard) - 1) ||
+                  restore_table(true, guard, sizeof(guard) - 1)))
+    return -1;
+  return hook(false, "filter", "FORWARD", "UI_MGMT_G", !enabled) ||
+                 hook(true, "filter", "FORWARD", "UI_MGMT_G", !enabled)
+             ? -1
+             : 0;
+}
+static void endpoint_match(struct buffer *b, const struct device_rule *r,
+                           unsigned device, unsigned index, bool inbound,
+                           bool reply) {
+  if (!strcmp(r->kind, "domain"))
+    buffer_printf(b, " -m set --match-set mgd%ur%u %s", device, index,
+                  inbound ? "src" : "dst");
+  else
+    buffer_printf(b, " %s %s", inbound ? "-s" : "-d", r->target);
+  if (strcmp(r->protocol, "any"))
+    buffer_printf(b, " -p %s", r->protocol);
+  if (strcmp(r->port, "*"))
+    buffer_printf(b, " %s %s", reply ? "--sport" : "--dport", r->port);
+}
+static bool routes_use_table(const char *routes, unsigned table) {
+  for (const char *line = routes; *line;) {
+    const char *end = strchr(line, '\n');
+    if (!end)
+      end = line + strlen(line);
+    const char *field = strstr(line, " table ");
+    if (field && field < end) {
+      char *last;
+      unsigned long value = strtoul(field + 7, &last, 10);
+      if (last != field + 7 && last <= end && value == table &&
+          (last == end || isspace((unsigned char)*last)))
+        return true;
+    }
+    line = *end ? end + 1 : end;
+  }
+  return false;
+}
+static int preflight_table(bool ipv6, const char *text, size_t size) {
+  const char *const argv[] = {ipv6 ? "/sbin/ip6tables-restore"
+                                   : "/sbin/iptables-restore",
+                              "-w",
+                              "3",
+                              "--test",
+                              "--noflush",
+                              NULL};
+  return command(argv, text, size);
+}
+
+/* Destination rules precede device VPN and Tailscale policy rules, so a
+ * more-specific imported VPN route cannot capture an existing VLAN subnet. */
+static int vlan_route_priority(const char *current_rules) {
+  for (unsigned zone = 0; zone < 3; zone++) {
+    char priority[16], needle[24];
+    snprintf(priority, sizeof(priority), "%u", 4800 + zone);
+    snprintf(needle, sizeof(needle), "%s:", priority);
+    for (const char *line = current_rules; *line;) {
+      if (!strncmp(line, needle, strlen(needle))) {
+        const char *const remove[] = {"/usr/sbin/ip-full", "-4", "rule", "del",
+                                     "priority", priority, NULL};
+        if (command(remove, NULL, 0)) return -1;
+      }
+      const char *end = strchr(line, '\n');
+      if (!end) break;
+      line = end + 1;
+    }
+    char gateway[16], network[32], address_text[16];
+    unsigned prefix;
+    if (wireless_zone_network(zone_names[zone], gateway, sizeof(gateway), &prefix)) {
+      if (!zone) return -1;
+      continue;
+    }
+    struct in_addr address;
+    if (prefix < 1 || prefix > 30 || inet_pton(AF_INET, gateway, &address) != 1)
+      return -1;
+    address.s_addr = htonl(ntohl(address.s_addr) & (UINT32_MAX << (32 - prefix)));
+    if (!inet_ntop(AF_INET, &address, address_text, sizeof(address_text))) return -1;
+    snprintf(network, sizeof(network), "%s/%u", address_text, prefix);
+    const char *const add[] = {"/usr/sbin/ip-full", "-4", "rule", "add",
+                              "priority", priority, "to", network, "lookup", "main", NULL};
+    if (command(add, NULL, 0)) return -1;
+  }
+  return 0;
+}
+
+static int policy_routes(const struct policy_model *model, const char *wan) {
+  char current[8192], routes[POLICY_TEXT];
+  const char *const route_show[] = {
+      "/usr/sbin/ip-full", "-N", "-4", "route", "show", "table", "all", NULL};
+  if (platform_run(route_show, NULL, 0, routes, sizeof(routes), 2000) < 0)
+    return -1;
+  const char *const show[] = {"/usr/sbin/ip-full", "-4", "rule", "show", NULL};
+  if (platform_run(show, NULL, 0, current, sizeof(current), 2000) < 0)
+    return -1;
+  if (vlan_route_priority(current))
+    return -1;
+  for (unsigned i = 0; i < DEVICES_MAX; i++) {
+    char priority[16], table[16], needle[24];
+    snprintf(priority, sizeof(priority), "%u", 5000 + i);
+    snprintf(table, sizeof(table), "%u", 200 + i);
+    snprintf(needle, sizeof(needle), "%s:", priority);
+    bool present = false;
+    for (char *line = current; *line;) {
+      if (!strncmp(line, needle, strlen(needle)))
+        present = true;
+      char *end = strchr(line, '\n');
+      if (!end)
+        break;
+      line = end + 1;
+    }
+    if (present) {
+      const char *const del[] = {"/usr/sbin/ip-full", "-4",     "rule", "del",
+                                 "priority",          priority, NULL};
+      if (command(del, NULL, 0))
+        return -1;
+    }
+    const char *const flush[] = {
+        "/usr/sbin/ip-full", "-4", "route", "flush", "table", table, NULL};
+    /* Empty/nonexistent FIB tables return ENOENT (ip exit 2), not success. */
+    if (routes_use_table(routes, 200 + i) && command(flush, NULL, 0))
+      return -1;
+    if (i >= model->count)
+      continue;
+    /* All-Internet routing must preserve access to directly connected zones,
+     * including while a fail-closed tunnel is down. Throw falls through to
+     * the normal routing table and the zone firewall still enforces access. */
+    for (unsigned zone = 0; zone < 3; zone++) {
+      char gateway[16], network_text[16], network[32];
+      unsigned prefix;
+      if (wireless_zone_network(zone_names[zone], gateway, sizeof(gateway),
+                                &prefix)) {
+        if (!zone)
+          return -1;
+        continue;
+      }
+      struct in_addr address;
+      if (prefix < 1 || prefix > 30 ||
+          inet_pton(AF_INET, gateway, &address) != 1)
+        return -1;
+      address.s_addr =
+          htonl(ntohl(address.s_addr) & (UINT32_MAX << (32 - prefix)));
+      if (!inet_ntop(AF_INET, &address, network_text, sizeof(network_text)))
+        return -1;
+      snprintf(network, sizeof(network), "%s/%u", network_text, prefix);
+      const char *const local[] = {"/usr/sbin/ip-full",
+                                   "-4",
+                                   "route",
+                                   "replace",
+                                   "throw",
+                                   network,
+                                   "table",
+                                   table,
+                                   "metric",
+                                   "1",
+                                   NULL};
+      if (command(local, NULL, 0))
+        return -1;
+    }
+    const struct device_policy *device = &model->devices[i];
+    char mark[24];
+    snprintf(mark, sizeof(mark), "0x%x/0xff00", (0x70 + i) << 8);
+    bool direct = !strcmp(device->via, "direct"),
+         ts = !strcmp(device->via, "tailscale");
+    const char *iface = direct ? wan : ts ? "tailscale0" : device->via;
+    bool available = direct || ((mgmt_test || if_nametoindex(iface)) &&
+                                (ts ? tailscale_exit_matches(device->exit_node)
+                                    : wg_profile_enabled(iface)));
+    char prefixes[1024];
+    if (direct || !strcmp(device->mode, "all"))
+      strcpy(prefixes, "default");
+    else if (wg_allowed_prefixes(iface, prefixes, sizeof(prefixes)) < 0)
+      return -1;
+    char *save;
+    for (char *prefix = strtok_r(prefixes, ",", &save); prefix;
+         prefix = strtok_r(NULL, ",", &save)) {
+      while (*prefix == ' ')
+        prefix++;
+      size_t n = strlen(prefix);
+      while (n && prefix[n - 1] == ' ')
+        prefix[--n] = 0;
+      if (strchr(prefix, ':'))
+        continue;
+      if (strcmp(prefix, "default") && !settings_cidr(prefix, AF_INET))
+        return -1;
+      if (available) {
+        char gateway[16] = {0};
+        if (direct) {
+          char route[2048];
+          const char *const argv[] = {
+              "/usr/sbin/ip-full", "-4",  "route", "show", "table", "main",
+              "default",           "dev", wan,     NULL};
+          if (platform_run(argv, NULL, 0, route, sizeof(route), 2000) < 0)
+            return -1;
+          char *via = strstr(route, "via ");
+          if (via && sscanf(via, "via %15s", gateway) != 1)
+            return -1;
+          if (*gateway && !settings_ipv4(gateway))
+            return -1;
+        }
+        const char *with_gateway[] = {"/usr/sbin/ip-full",
+                                      "-4",
+                                      "route",
+                                      "add",
+                                      prefix,
+                                      "via",
+                                      gateway,
+                                      "dev",
+                                      iface,
+                                      "table",
+                                      table,
+                                      "metric",
+                                      "10",
+                                      NULL};
+        const char *without_gateway[] = {"/usr/sbin/ip-full",
+                                         "-4",
+                                         "route",
+                                         "add",
+                                         prefix,
+                                         "dev",
+                                         iface,
+                                         "table",
+                                         table,
+                                         "metric",
+                                         "10",
+                                         NULL};
+        if (command(*gateway ? with_gateway : without_gateway, NULL, 0))
+          return -1;
+      }
+      if (device->fail_closed && !direct) {
+        const char *const blackhole[] = {"/usr/sbin/ip-full",
+                                         "-4",
+                                         "route",
+                                         "add",
+                                         "blackhole",
+                                         prefix,
+                                         "table",
+                                         table,
+                                         "metric",
+                                         "32760",
+                                         NULL};
+        if (command(blackhole, NULL, 0))
+          return -1;
+      }
+    }
+    const char *const rule[] = {"/usr/sbin/ip-full",
+                                "-4",
+                                "rule",
+                                "add",
+                                "priority",
+                                priority,
+                                "fwmark",
+                                mark,
+                                "lookup",
+                                table,
+                                NULL};
+    if (command(rule, NULL, 0))
+      return -1;
+  }
+  return 0;
+}
+static int check_bridge_controls(void) {
+#ifdef MGMT_TEST
+  if (mgmt_test)
+    return 0;
+#endif
+  const char *const paths[] = {"/proc/sys/net/bridge/bridge-nf-call-iptables",
+                               "/proc/sys/net/bridge/bridge-nf-call-ip6tables"};
+  for (unsigned i = 0; i < 2; i++) {
+    int fd = fixed_open(paths[i], O_WRONLY, 0);
+    if (fd < 0)
+      return -1;
+    close_fd(&fd);
+  }
+  return 0;
+}
+
+static int reconcile_locked(const struct policy_model *model) {
+  char wan[IFNAMSIZ];
+  if (read_small("/run/wan_iface", wan, sizeof(wan)) <= 0)
+    return -1;
+  wan[strcspn(wan, "\r\n")] = 0;
+  if (!interface_valid(wan) || !strcmp(wan, "br0") || !strcmp(wan, "br-iot") ||
+      !strcmp(wan, "br-guest"))
+    return -1;
+  const char *const sysctl[] = {"/sbin/sysctl", "-w",
+                                "net.bridge.bridge-nf-call-iptables=1",
+                                "net.bridge.bridge-nf-call-ip6tables=1", NULL};
+  char *filter = calloc(1, POLICY_TEXT), *nat = calloc(1, POLICY_TEXT),
+       *mangle = calloc(1, POLICY_TEXT), *v6 = calloc(1, POLICY_TEXT),
+       *sets = calloc(1, 8192), *dns = calloc(1, 8192);
+  if (!filter || !nat || !mangle || !v6 || !sets || !dns) {
+    free(filter);
+    free(nat);
+    free(mangle);
+    free(v6);
+    free(sets);
+    free(dns);
+    return -1;
+  }
+  int result = -1;
+  char mangle6[2048], nat6[2048], set_flushes[4096], ipv6_tables[512];
+  bool nat6_available =
+      read_small("/proc/net/ip6_tables_names", ipv6_tables,
+                 sizeof(ipv6_tables)) > 0 &&
+      (strstr(ipv6_tables, "nat\n") || !strcmp(ipv6_tables, "nat"));
+  int exit_server = tailscale_advertises_exit();
+  if (exit_server < 0) {
+    free(filter);
+    free(nat);
+    free(mangle);
+    free(v6);
+    free(sets);
+    free(dns);
+    return -1;
+  }
+  struct buffer f, n, m, s, x, d, m6, n6, sf;
+  buffer_init(&f, filter, POLICY_TEXT);
+  buffer_init(&n, nat, POLICY_TEXT);
+  buffer_init(&m, mangle, POLICY_TEXT);
+  buffer_init(&m6, mangle6, sizeof(mangle6));
+  buffer_init(&n6, nat6, sizeof(nat6));
+  buffer_init(&x, v6, POLICY_TEXT);
+  buffer_init(&s, sets, 8192);
+  buffer_init(&d, dns, 8192);
+  buffer_init(&sf, set_flushes, sizeof(set_flushes));
+  buffer_printf(
+      &f,
+      "*filter\n:UI_MGMT_F - [0:0]\n:UI_MGMT_I - [0:0]\n:UI_SSH_IN - [0:0]\n-F "
+      "UI_MGMT_F\n-F UI_MGMT_I\n"
+      "-A UI_MGMT_I -p tcp --dport 22 -j RETURN\n"
+      "-A UI_MGMT_I -p tcp --dport 2230:2233 -j UI_SSH_IN\n");
+  buffer_printf(&f,
+                "-A UI_MGMT_F -i br0 -m connmark --mark 0x01000000/0x01000000 "
+                "! -o tailscale0 -j DROP\n");
+  buffer_printf(&n, "*nat\n:UI_MGMT_N - [0:0]\n:UI_MGMT_S - [0:0]\n-F "
+                    "UI_MGMT_N\n-F UI_MGMT_S\n");
+  buffer_printf(&m, "*mangle\n:UI_MGMT_M - [0:0]\n-F UI_MGMT_M\n");
+  buffer_printf(&m6, "*mangle\n:UI_MGMT_M - [0:0]\n-F UI_MGMT_M\n");
+  buffer_printf(&n6, "*nat\n:UI_MGMT_S - [0:0]\n-F UI_MGMT_S\n");
+  if (exit_server) {
+    buffer_printf(&m, "-A UI_MGMT_M -i tailscale0 -j CONNMARK --set-xmark "
+                      "0x02000000/0x02000000\n"
+                      "-A UI_MGMT_M -i tailscale0 -j MARK --set-xmark "
+                      "0x00080000/0x00ff0000\n");
+    buffer_printf(&m6, "-A UI_MGMT_M -i tailscale0 -j CONNMARK --set-xmark "
+                       "0x02000000/0x02000000\n"
+                       "-A UI_MGMT_M -i tailscale0 -j MARK --set-xmark "
+                       "0x00080000/0x00ff0000\n");
+  }
+  /* Pinned Tailscale tsconst/linuxfw.go reserves bits 16..23. Its bypass
+   * rules run at 5210..5250, after this adapter's device rules at 5000..5015.
+   * Forwarded clients keep their explicitly selected uplink while router-
+   * originated traffic can use the router's chosen Tailscale exit node. */
+  /* Replies to an authenticated incoming subnet connection must reach the
+   * Tailscale route table before the LAN bypass or per-device policy rules.
+   * Preserve unrelated mark bits, including the hardware-flow-cache marks. */
+  buffer_printf(&m,
+                "-A UI_MGMT_M -i br0 -m connmark --mark 0x01000000/0x01000000 "
+                "-j MARK --set-xmark 0x00000000/0x00ffff00\n"
+                "-A UI_MGMT_M -i br0 -m connmark --mark 0x01000000/0x01000000 "
+                "-j RETURN\n");
+  for (unsigned zone = 0; zone < 3; zone++) {
+    const char *bridge = zone == 0 ? "br0" : zone == 1 ? "br-iot" : "br-guest";
+    buffer_printf(
+        &m, "-A UI_MGMT_M -i %s -j MARK --set-xmark 0x00080000/0x00ff0000\n",
+        bridge);
+    buffer_printf(
+        &m6, "-A UI_MGMT_M -i %s -j MARK --set-xmark 0x00080000/0x00ff0000\n",
+        bridge);
+  }
+  for (unsigned zone = 0; zone < 3; zone++) {
+    char gateway[16];
+    unsigned prefix;
+    if (!wireless_zone_network(zone_names[zone], gateway, sizeof(gateway), &prefix))
+      buffer_printf(&m,
+                    "-A UI_MGMT_M -i br+ -d %s/%u -j MARK --set-xmark 0x0/0xff00\n"
+                    "-A UI_MGMT_M -i br+ -d %s/%u -j RETURN\n",
+                    gateway, prefix, gateway, prefix);
+  }
+  buffer_printf(&m6, "-A UI_MGMT_M -j RETURN\nCOMMIT\n");
+  buffer_printf(&x, "*filter\n:INPUT DROP [0:0]\n:FORWARD DROP [0:0]\n:OUTPUT "
+                    "ACCEPT [0:0]\n:UI_MGMT_F - [0:0]\n:UI_MGMT_I - [0:0]\n-F "
+                    "UI_MGMT_F\n-F UI_MGMT_I\n"
+                    "-A UI_MGMT_I -p tcp --dport 22 -j RETURN\n"
+                    "-A UI_MGMT_I -p tcp --dport 2230:2233 -j DROP\n");
+  buffer_printf(&d, "# Managed DNS-backed address sets; bounded cache and set "
+                    "lifetimes.\nmax-ttl=300\nmax-cache-ttl=300\n");
+  bool force[3] = {false, true, true};
+  char dns_state[1024];
+  struct json json;
+  if (settings_read_file(RUNTIME "/mgmtd/network-dns.json", dns_state,
+                         sizeof(dns_state)) > 0 &&
+      !json_parse(&json, dns_state, strlen(dns_state))) {
+    if (settings_boolean(&json, 0, "forceIoTDns", &force[1]) ||
+        settings_boolean(&json, 0, "forceGuestDns", &force[2]))
+      goto done;
+  }
+  for (unsigned i = 0; i < 3; i++)
+    for (unsigned k = 0; k < 3; k++)
+      if (i != k)
+        buffer_printf(&f, "-A UI_MGMT_F -i %s -o %s -j DROP\n",
+                      i ? i == 1 ? "br-iot" : "br-guest" : "br0",
+                      k ? k == 1 ? "br-iot" : "br-guest" : "br0");
+  for (unsigned zone = 1; zone < 3; zone++) {
+    const char *bridge = zone == 1 ? "br-iot" : "br-guest";
+    buffer_printf(&f,
+                  "-A UI_MGMT_I -i %s -p udp --dport 67:68 -j ACCEPT\n-A "
+                  "UI_MGMT_I -i %s -p udp --dport 53 -j ACCEPT\n-A UI_MGMT_I "
+                  "-i %s -p tcp --dport 53 -j ACCEPT\n",
+                  bridge, bridge, bridge);
+    buffer_printf(&x,
+                  "-A UI_MGMT_I -i %s -j DROP\n-A UI_MGMT_F -i %s -j DROP\n-A "
+                  "UI_MGMT_F -o %s -j DROP\n",
+                  bridge, bridge, bridge);
+    if (force[zone])
+      buffer_printf(
+          &n,
+          "-A UI_MGMT_N -i %s -p udp --dport 53 -j REDIRECT --to-ports 53\n-A "
+          "UI_MGMT_N -i %s -p tcp --dport 53 -j REDIRECT --to-ports 53\n",
+          bridge, bridge);
+  }
+  for (unsigned i = 0; i < model->count; i++) {
+    const struct device_policy *device = &model->devices[i];
+    char bridge[IFNAMSIZ];
+    if (wireless_zone_bridge(device->zone, bridge, sizeof(bridge)))
+      goto done;
+    bool restricted =
+        device->blocked || device->count || strcmp(device->via, "direct");
+    if (restricted) {
+      buffer_printf(&x, "-A UI_MGMT_F -i %s -m mac --mac-source %s -j DROP\n",
+                    bridge, device->mac);
+      if (!strcmp(device->zone, "home"))
+        buffer_printf(&x, "-A UI_MGMT_F -o br0 -j DROP\n");
+    }
+    if (device->blocked) {
+      buffer_printf(
+          &f,
+          "-A UI_MGMT_F -m mac --mac-source %s -j DROP\n-A UI_MGMT_F -d %s -j "
+          "DROP\n-A UI_MGMT_I -m mac --mac-source %s -j DROP\n",
+          device->mac, device->ip, device->mac);
+      buffer_printf(&x, "-A UI_MGMT_I -m mac --mac-source %s -j DROP\n",
+                    device->mac);
+      continue;
+    }
+    buffer_printf(&m,
+                  "-A UI_MGMT_M -i %s -s %s -m mac --mac-source %s -j MARK "
+                  "--set-xmark 0x%x/0xff00\n",
+                  bridge, device->ip, device->mac, (0x70 + i) << 8);
+    for (unsigned r = 0; r < device->count; r++)
+      if (device->rules[r].enabled &&
+          !strcmp(device->rules[r].kind, "domain")) {
+        const char *domain = device->rules[r].target;
+        if (!strncmp(domain, "*.", 2))
+          domain += 2;
+        buffer_printf(&s,
+                      "create mgd%ur%u hash:ip family inet timeout 300 maxelem "
+                      "256\n",
+                      i, r);
+        buffer_printf(&sf, "flush mgd%ur%u\n", i, r);
+        buffer_printf(&d, "ipset=/%s/mgd%ur%u\n", domain, i, r);
+        buffer_printf(
+            &n,
+            "-A UI_MGMT_N -i %s -m mac --mac-source %s -p udp --dport 53 -j "
+            "REDIRECT --to-ports 53\n-A UI_MGMT_N -i %s -m mac --mac-source %s "
+            "-p tcp --dport 53 -j REDIRECT --to-ports 53\n",
+            bridge, device->mac, bridge, device->mac);
+      }
+    /* Denies precede allows, independently of browser row ordering. */
+    for (unsigned pass = 0; pass < 2; pass++)
+      for (unsigned r = 0; r < device->count; r++) {
+        const struct device_rule *rule = &device->rules[r];
+        if (!rule->enabled || (!strcmp(rule->action, "deny") ? 0u : 1u) != pass)
+          continue;
+        bool inbound = !strcmp(rule->direction, "inbound");
+        buffer_printf(&f, "-A UI_MGMT_F %s %s", inbound ? "-d" : "-s",
+                      device->ip);
+        if (!inbound)
+          buffer_printf(&f, " -i %s -m mac --mac-source %s", bridge,
+                        device->mac);
+        else
+          buffer_printf(&f, " -i %s", wan);
+        endpoint_match(&f, rule, i, r, inbound, false);
+        buffer_printf(&f, " -j %s\n", pass ? "ACCEPT" : "DROP");
+        if (!inbound) {
+          buffer_printf(&f,
+                        "-A UI_MGMT_F -o %s -d %s -m conntrack --ctstate "
+                        "ESTABLISHED,RELATED",
+                        bridge, device->ip);
+          endpoint_match(&f, rule, i, r, true, true);
+          buffer_printf(&f, " -j %s\n", pass ? "ACCEPT" : "DROP");
+        }
+      }
+    buffer_printf(&f,
+                  "-A UI_MGMT_F -i %s -m mac --mac-source %s ! -s %s -j DROP\n",
+                  bridge, device->mac, device->ip);
+    if (!strcmp(device->zone, "home"))
+      buffer_printf(&f,
+                    "-A UI_MGMT_F -i br0 -s %s -o tailscale0 -m connmark "
+                    "--mark 0x01000000/0x01000000 -m conntrack "
+                    "--ctstate ESTABLISHED,RELATED -j ACCEPT\n",
+                    device->ip);
+    if (strcmp(device->via, "direct")) {
+      const char *iface =
+          !strcmp(device->via, "tailscale") ? "tailscale0" : device->via;
+      if (device->fail_closed && !strcmp(device->mode, "all"))
+        buffer_printf(&f, "-A UI_MGMT_F -i %s -s %s -m mark --mark 0x%x/0xff00 "
+                          "! -o %s -j DROP\n", bridge, device->ip,
+                      (0x70 + i) << 8, iface);
+      buffer_printf(&n, "-A UI_MGMT_S -s %s -o %s -j MASQUERADE\n", device->ip,
+                    iface);
+      if (strcmp(device->zone, "iot"))
+        buffer_printf(
+            &f,
+            "-A UI_MGMT_F -s %s -o %s -j ACCEPT\n-A UI_MGMT_F -i %s -d %s -m "
+            "conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT\n",
+            device->ip, iface, iface, device->ip);
+    }
+  }
+  for (unsigned i = 0; i < model->forward_count; i++)
+    if (model->forwards[i].enabled) {
+      const struct port_forward *value = &model->forwards[i];
+      buffer_printf(&n,
+                    "-A UI_MGMT_N -i %s -p %s --dport %u -j DNAT "
+                    "--to-destination %s:%u\n",
+                    wan, value->protocol, value->external, value->ip,
+                    value->internal);
+      buffer_printf(&f,
+                    "-A UI_MGMT_F -i %s -o br0 -d %s -p %s --dport %u -m "
+                    "conntrack --ctstate DNAT -j ACCEPT\n",
+                    wan, value->ip, value->protocol, value->internal);
+    }
+  buffer_printf(&f, "-A UI_MGMT_F -i %s -m conntrack --ctstate DNAT -j DROP\n",
+                wan);
+  for (unsigned zone = 1; zone < 3; zone++) {
+    const char *bridge = zone == 1 ? "br-iot" : "br-guest";
+    if (zone == 2)
+      buffer_printf(&f, "-A UI_MGMT_F -i %s -o %s -j ACCEPT\n", bridge, wan);
+    if (zone == 2)
+      buffer_printf(&f,
+                    "-A UI_MGMT_F -i %s -o %s -m conntrack --ctstate "
+                    "ESTABLISHED,RELATED -j ACCEPT\n",
+                    wan, bridge);
+    buffer_printf(&f,
+                  "-A UI_MGMT_F -i %s -j DROP\n-A UI_MGMT_F -o %s -j DROP\n-A "
+                  "UI_MGMT_I -i %s -j DROP\n",
+                  bridge, bridge, bridge);
+    buffer_printf(&n, "-A UI_MGMT_S -o %s -j MASQUERADE\n", wan);
+  }
+  if (wg_profile_enabled("wg0")) {
+    char addresses[256];
+    if (wg_profile_address("wg0", addresses, sizeof(addresses)) < 0)
+      goto done;
+    char *save;
+    for (char *address = strtok_r(addresses, ",", &save); address;
+         address = strtok_r(NULL, ",", &save)) {
+      while (*address == ' ')
+        address++;
+      if (strchr(address, ':'))
+        continue;
+      if (!settings_cidr(address, AF_INET))
+        goto done;
+      buffer_printf(
+          &f,
+          "-A UI_MGMT_F -i wg0 -s %s -o br0 -j ACCEPT\n-A UI_MGMT_F -i wg0 -s "
+          "%s -o %s -j ACCEPT\n-A UI_MGMT_F -i br0 -o wg0 -d %s -m conntrack "
+          "--ctstate ESTABLISHED,RELATED -j ACCEPT\n-A UI_MGMT_F -i %s -o wg0 "
+          "-d %s -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT\n",
+          address, address, wan, address, wan, address);
+    }
+    buffer_printf(&f,
+                  "-A UI_MGMT_F -i wg0 -j DROP\n-A UI_MGMT_F -o wg0 -j DROP\n");
+  }
+  buffer_printf(
+      &x,
+      "-A UI_MGMT_I -i lo -j ACCEPT\n-A UI_MGMT_I -i br0 -j ACCEPT\n-A "
+      "UI_MGMT_I -i %s -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT\n",
+      wan);
+  for (unsigned type = 1; type <= 4; type++)
+    buffer_printf(
+        &x, "-A UI_MGMT_I -i %s -p ipv6-icmp --icmpv6-type %u -j ACCEPT\n", wan,
+        type);
+  for (unsigned type = 133; type <= 136; type++)
+    buffer_printf(
+        &x, "-A UI_MGMT_I -i %s -p ipv6-icmp --icmpv6-type %u -j ACCEPT\n", wan,
+        type);
+  buffer_printf(
+      &x,
+      "-A UI_MGMT_I -i %s -p udp --sport 547 --dport 546 -j ACCEPT\n-A "
+      "UI_MGMT_F -i br0 -o %s -j ACCEPT\n-A UI_MGMT_F -i %s -o br0 -m "
+      "conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT\n",
+      wan, wan, wan);
+  if (exit_server) {
+    char peer4[INET_ADDRSTRLEN], peer6[INET6_ADDRSTRLEN];
+    int port4 = tailscale_peerapi_endpoint(AF_INET, peer4, sizeof(peer4));
+    int port6 = tailscale_peerapi_endpoint(AF_INET6, peer6, sizeof(peer6));
+    if (port4 < 0 || port6 < 0 || (!port4 && !port6))
+      goto done;
+    if (port4)
+      buffer_printf(
+          &f, "-A UI_MGMT_I -i tailscale0 -d %s -p tcp --dport %d -j ACCEPT\n",
+          peer4, port4);
+    if (port6)
+      buffer_printf(
+          &x, "-A UI_MGMT_I -i tailscale0 -d %s -p tcp --dport %d -j ACCEPT\n",
+          peer6, port6);
+
+    buffer_printf(&f,
+                  "-A UI_MGMT_F -i tailscale0 -o %s -j ACCEPT\n"
+                  "-A UI_MGMT_F -i %s -o tailscale0 -m connmark --mark "
+                  "0x02000000/0x02000000 "
+                  "-m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT\n",
+                  wan, wan);
+    buffer_printf(&n,
+                  "-A UI_MGMT_S -o %s -m connmark --mark 0x02000000/0x02000000 "
+                  "-j MASQUERADE\n",
+                  wan);
+    if (nat6_available) {
+      buffer_printf(&x,
+                    "-A UI_MGMT_F -i tailscale0 -o %s -j ACCEPT\n"
+                    "-A UI_MGMT_F -i %s -o tailscale0 -m connmark --mark "
+                    "0x02000000/0x02000000 "
+                    "-m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT\n",
+                    wan, wan);
+      buffer_printf(&n6,
+                    "-A UI_MGMT_S -o %s -m connmark --mark "
+                    "0x02000000/0x02000000 -j MASQUERADE\n",
+                    wan);
+    } else {
+      /* Older running kernels lack IPv6 NAT. Keep unsupported exit traffic
+       * closed until booting a kernel with the required provider. */
+      buffer_printf(&x, "-A UI_MGMT_F -i tailscale0 -j DROP\n");
+    }
+  }
+  char tailscale_subnet[64];
+  int home_route =
+      tailscale_home_route(tailscale_subnet, sizeof(tailscale_subnet));
+  if (home_route < 0)
+    goto done;
+  if (home_route > 0) {
+    if (!settings_cidr(tailscale_subnet, AF_INET))
+      goto done;
+    buffer_printf(&f,
+                  "-A UI_MGMT_F -i tailscale0 -o br0 -d %s -j ACCEPT\n-A "
+                  "UI_MGMT_F -i br0 -o tailscale0 -s %s -m conntrack --ctstate "
+                  "ESTABLISHED,RELATED -j ACCEPT\n",
+                  tailscale_subnet, tailscale_subnet);
+    buffer_printf(&m,
+                  "-A UI_MGMT_M -i tailscale0 -d %s -j CONNMARK --set-xmark "
+                  "0x01000000/0x01000000\n",
+                  tailscale_subnet);
+    buffer_printf(&n,
+                  "-A UI_MGMT_S -o br0 -d %s -m connmark --mark "
+                  "0x01000000/0x01000000 -j MASQUERADE\n",
+                  tailscale_subnet);
+  }
+  buffer_printf(&f, "-A UI_MGMT_F -i br0 -o br0 -j ACCEPT\n-A UI_MGMT_F -j "
+                    "RETURN\n-A UI_MGMT_I -j RETURN\nCOMMIT\n");
+  buffer_printf(&x, "-A UI_MGMT_F -j RETURN\n-A UI_MGMT_I -j RETURN\nCOMMIT\n");
+  buffer_printf(&n, "-A UI_MGMT_N -j RETURN\n-A UI_MGMT_S -j RETURN\nCOMMIT\n");
+  buffer_printf(&m, "-A UI_MGMT_M -j RETURN\nCOMMIT\n");
+  buffer_printf(&n6, "-A UI_MGMT_S -j RETURN\nCOMMIT\n");
+  if (f.failed || n.failed || m.failed || x.failed || s.failed || d.failed ||
+      m6.failed || n6.failed || sf.failed)
+    goto done;
+  const char *const ipset[] = {"/usr/sbin/ipset", "restore", "-exist", NULL};
+  /* Creating an absent set cannot affect existing rules. Preserve active set
+   * contents until the guard is installed, including on preflight failure. */
+  if (s.used && command(ipset, sets, s.used))
+    goto done;
+  /* Reject unsupported rule syntax/extensions before a forwarding DROP. */
+  if (preflight_table(false, filter, f.used) ||
+      preflight_table(true, v6, x.used) ||
+      preflight_table(false, nat, n.used) ||
+      preflight_table(false, mangle, m.used) ||
+      preflight_table(true, mangle6, m6.used) ||
+      (nat6_available && preflight_table(true, nat6, n6.used)))
+    goto done;
+  char existing_routes[POLICY_TEXT];
+  const char *const route_check[] = {
+      "/usr/sbin/ip-full", "-N", "-4", "route", "show", "table", "all", NULL};
+  if (platform_run(route_check, NULL, 0, existing_routes,
+                   sizeof(existing_routes), 2000) < 0)
+    goto done;
+  if (check_bridge_controls())
+    goto done;
+  if (force_guard(true) || command(sysctl, NULL, 0))
+    goto done;
+  if (sf.used && command(ipset, set_flushes, sf.used))
+    goto done;
+  if (restore_table(false, filter, f.used) || restore_table(true, v6, x.used) ||
+      restore_table(false, nat, n.used) ||
+      restore_table(false, mangle, m.used) ||
+      restore_table(true, mangle6, m6.used) ||
+      (nat6_available && restore_table(true, nat6, n6.used)) ||
+      policy_routes(model, wan))
+    goto done;
+  if (hook(false, "filter", "INPUT", "UI_MGMT_I", false) ||
+      hook(true, "filter", "INPUT", "UI_MGMT_I", false) ||
+      hook(false, "filter", "FORWARD", "UI_MGMT_F", false) ||
+      hook(true, "filter", "FORWARD", "UI_MGMT_F", false) ||
+      hook(false, "nat", "PREROUTING", "UI_MGMT_N", false) ||
+      hook(false, "nat", "POSTROUTING", "UI_MGMT_S", false) ||
+      hook(false, "mangle", "PREROUTING", "UI_MGMT_M", false) ||
+      hook(true, "mangle", "PREROUTING", "UI_MGMT_M", false) ||
+      (nat6_available && hook(true, "nat", "POSTROUTING", "UI_MGMT_S", false)))
+    goto done;
+  if (platform_write("/etc/dnsmasq-policy.conf", dns, d.used, 0600) ||
+      restart("dnsmasq") || administration_firewall() || force_guard(false))
+    goto done;
+  result = 0;
+done:
+  free(filter);
+  free(nat);
+  free(mangle);
+  free(v6);
+  free(sets);
+  free(dns);
+  return result;
+}
+int policy_interface_used(const char *interface) {
+  struct policy_model *model = calloc(1, sizeof(*model));
+  if (!model)
+    return -1;
+  int used = -1;
+  if (!load_model(model)) {
+    used = 0;
+    for (unsigned i = 0; i < model->count; i++)
+      if (!strcmp(model->devices[i].via, interface)) {
+        used = 1;
+        break;
+      }
+  }
+  free(model);
+  return used;
+}
+
+int policy_reconcile(void) {
+  struct policy_model *model = calloc(1, sizeof(*model));
+  if (!model)
+    return -1;
+  int result = -1,
+      lock = fixed_open("/run/phoebus-firewall.lock", O_CREAT | O_RDWR, 0600);
+  struct stat st;
+  if (lock < 0 || fstat(lock, &st) || !S_ISREG(st.st_mode) ||
+      st.st_uid != (mgmt_test ? geteuid() : 0) || (st.st_mode & 0022) ||
+      flock(lock, LOCK_EX | LOCK_NB) || load_model(model))
+    goto done;
+  result = reconcile_locked(model);
+done:
+  close_fd(&lock);
+  free(model);
+  return result;
+}
+
+#define ADAPTER(name, label)                                                   \
+  static int name##_read(const char *t, char *o, size_t n) {                   \
+    return policy_read_component(label, t, o, n);                              \
+  }                                                                            \
+  static int name##_prepare(const struct json *j, int p, const char *t,        \
+                            const char *d) {                                   \
+    return policy_prepare_component(label, j, p, t, d);                        \
+  }
+ADAPTER(forward, "forward")
+ADAPTER(rules, "rules")
+ADAPTER(deviceblock, "deviceblock")
+ADAPTER(reserve, "reserve")
+ADAPTER(device_route, "device-route")
+const struct settings_adapter policy_adapters[] = {
+    {"forward", true, forward_read, forward_prepare, policy_apply, NULL},
+    {"rules", true, rules_read, rules_prepare, policy_apply, NULL},
+    {"deviceblock", true, deviceblock_read, deviceblock_prepare, policy_apply,
+     NULL},
+    {"reserve", true, reserve_read, reserve_prepare, policy_apply, NULL},
+    {"device-route", true, device_route_read, device_route_prepare,
+     policy_apply, NULL}};
+const size_t policy_adapter_count =
+    sizeof(policy_adapters) / sizeof(policy_adapters[0]);

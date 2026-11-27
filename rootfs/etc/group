@@ -1,3 +1,5 @@
 root:x:0:
 admin:x:1000:
 nogroup:x:65534:
+mgmt:x:2100:
+termd:x:2104:

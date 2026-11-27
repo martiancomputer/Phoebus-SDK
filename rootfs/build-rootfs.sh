@@ -14,6 +14,9 @@ BB_SHA256="${BB_SHA256:-34f9ea6ff8636f2c9241153b9114eefa9e65674a45318ae1ef95bb5f
 OUT="${1:-$HERE/rootfs-tree}"
 WORK="$HERE/.work"
 
+TELEMETRY_CONFIG=${TELEMETRY_CONFIG:-"$HERE/../secrets/telemetry.env"}
+python3 "$HERE/provision-telemetry.py" --validate-config "$TELEMETRY_CONFIG"
+
 mkdir -p "$WORK"
 cd "$WORK"
 if [ ! -d "busybox-$BB_VER" ]; then
@@ -54,14 +57,19 @@ fi
 # copy the CONTENTS over the top rather than the directory itself; cp -a of the
 # directory would nest it as usr/usr on a second run.
 cp -a "$HERE/usr/." "$OUT/usr/"
+make -C "$HERE/../gpio" CC="${CROSS_COMPILE}gcc" STRIP="${CROSS_COMPILE}strip" \
+	DESTDIR="$OUT" install
+chmod 0640 "$OUT/etc/phoebus/gpio.conf"
+chmod 0755 "$OUT/etc/s6/source/gpio-daemon/run"
 mkdir -p "$OUT/usr/libexec"
+# Remove retired names from staging trees created before the service rename.
+rm -f "$OUT/usr/libexec/phoebus-kmsg-relay" \
+      "$OUT/usr/bin/phoebus-check" "$OUT/usr/bin/phoebus-diag"
 ${CROSS_COMPILE}gcc -O2 -Wall -Wextra -Werror \
-	"$HERE/phoebus-kmsg-relay.c" -o "$OUT/usr/libexec/phoebus-kmsg-relay"
-${CROSS_COMPILE}strip "$OUT/usr/libexec/phoebus-kmsg-relay"
+	"$HERE/kmsg-relay.c" -o "$OUT/usr/libexec/kmsg-relay"
+${CROSS_COMPILE}strip "$OUT/usr/libexec/kmsg-relay"
 # Runtime log destinations are private provisioning, not source defaults.
-if [ -f "$HERE/../secrets/telemetry.env" ]; then
-	install -m 0600 "$HERE/../secrets/telemetry.env" "$OUT/etc/phoebus-telemetry.conf"
-fi
+python3 "$HERE/provision-telemetry.py" --config "$TELEMETRY_CONFIG" "$OUT"
 mkdir -p "$OUT"/proc "$OUT"/sys "$OUT"/dev "$OUT"/tmp "$OUT"/root "$OUT"/mnt \
          "$OUT"/run "$OUT"/var/run "$OUT"/var/log "$OUT"/home/admin
 

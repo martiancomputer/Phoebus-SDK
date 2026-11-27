@@ -1,0 +1,32 @@
+#!/bin/sh
+# Fixed PID-1 supervised helper. All inputs live in root-owned RAM files.
+set -eu
+printf '%s\n' "$$" > /sys/fs/cgroup/management-config/cgroup.procs
+root=/run/router-mgmt/mgmtd/administration
+request=$(cat "$root/system-request")
+case "$request" in ''|*[!0-9a-f]*) exit 1 ;; esac
+[ "${#request}" -eq 32 ]
+hostname=$(cat /etc/hostname)
+case "$hostname" in ''|*[!A-Za-z0-9-]*|-*|*-) exit 1 ;; esac
+[ "${#hostname}" -le 63 ]
+/bin/hostname "$hostname"
+zone=$(cat /etc/timezone 2>/dev/null || echo UTC)
+case "$zone" in UTC|Asia/Kolkata|Europe/London) ;; *) exit 1 ;; esac
+[ -r "/usr/share/zoneinfo/$zone" ]
+ln -sf "/usr/share/zoneinfo/$zone" /etc/localtime
+expected=false
+if [ -f /etc/ntp-management.conf ] && [ "$(head -n 1 /etc/ntp-management.conf)" = 1 ]; then
+    /bin/s6-svc -u /run/service/ntpd
+    expected=true
+else
+    /bin/s6-svc -d /run/service/ntpd
+fi
+attempt=0
+while [ "$(/bin/s6-svstat -o up /run/service/ntpd)" != "$expected" ]; do
+    attempt=$((attempt+1))
+    [ "$attempt" -le 20 ]
+    sleep 0.1
+done
+umask 077
+printf '%s' "$request" > "$root/system-result.new"
+mv "$root/system-result.new" "$root/system-result"

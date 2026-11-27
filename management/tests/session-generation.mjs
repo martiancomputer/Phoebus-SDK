@@ -1,0 +1,32 @@
+// Pure transport-state regression; no browser or network operations.
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import vm from 'node:vm';
+const source=fs.readFileSync(new URL('../ui/app.js',import.meta.url),'utf8');
+const start=source.indexOf('async function api('), end=source.indexOf('\nfunction disconnect',start);
+assert(start>=0&&end>start);
+let respond, logouts=0;
+const failures=[];
+const scope=vm.createContext({sessionGeneration:1,csrf:'test',emit:(name,detail)=>failures.push({name,detail}),fetch:()=>new Promise(resolve=>{respond=resolve;}),logoutView:()=>{logouts++;}});
+vm.runInContext(source.slice(start,end),scope);
+const old=scope.api('/ui/state').catch(e=>e.status);
+scope.sessionGeneration=2;
+respond({status:401,ok:false,json:async()=>({error:{code:'invalid_session'}})});
+assert.equal(await old,401);
+assert.equal(logouts,0,'a stale request must not log out the newer session');
+assert.equal(failures.length,0,'stale requests must not replace the current error display');
+const current=scope.api('/auth/session').catch(e=>e.status);
+respond({status:401,ok:false,json:async()=>({error:{code:'invalid_session'}})});
+assert.equal(await current,401);
+assert.equal(logouts,1,'current invalid sessions must still be rejected');
+console.log('PASS stale authentication responses cannot invalidate a newer browser session');
+
+const rejected=scope.api('/settings/apply','POST',{}).catch(e=>e);
+respond({status:422,ok:false,json:async()=>({error:{code:'configuration_validation_or_snapshot_failed',request_id:'test-request'}})});
+const error=await rejected;
+assert.equal(error.status,422);
+assert.equal(error.code,'configuration_validation_or_snapshot_failed');
+assert.equal(error.requestId,'test-request');
+assert.match(error.message,/HTTP 422/);
+assert.equal(failures.at(-1).detail.requestId,'test-request');
+console.log('PASS HTTP status, backend code and request ID are retained for error display');

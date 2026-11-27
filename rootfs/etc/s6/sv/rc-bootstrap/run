@@ -9,6 +9,13 @@
 COMPILED=/run/s6-rc/compiled
 LIVE=/run/s6-rc/live
 
+# mgmtd is a directly supervised resident, like the recovery console. It
+# signals readiness after its boot IPC check, before waiting for LAN address.
+if [ -d /run/service/mgmtd ] && [ ! -e /run/router-mgmt/disabled ]; then
+	s6-svwait -U -t 5000 /run/service/mgmtd ||
+		echo 'management not ready; continuing normal networking for RAM trial'
+fi
+
 if [ -d "$COMPILED" ]; then
 	s6-rc-init -c "$COMPILED" -l "$LIVE" /run/service && \
 	s6-rc -l "$LIVE" -u change ok-all && \
