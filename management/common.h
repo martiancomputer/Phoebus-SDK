@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 #ifndef MGMT_COMMON_H
 #define MGMT_COMMON_H
-#include "limits.h"
+#include "mgmt-limits.h"
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -32,6 +32,7 @@ extern const char *const role_names[ROLES];
 extern char mgmt_prefix[256];
 extern char mgmt_executable[512], worker_executable[512];
 extern bool mgmt_test;
+extern bool mgmt_boot_restore;
 extern int mgmt_notify_fd;
 struct json_token {
   int start, end, next, count;
@@ -125,6 +126,10 @@ int bench_main(int, char **);
 int worker_main(void);
 int sample_json(char *, size_t, unsigned);
 int inventory_json(char *, size_t);
+bool persistent_configuration(void);
+int persist_confirmed_settings(void);
+int commit_confirmed_settings(const char *marker, const char *id);
+int confirmed_settings_match(const char *marker, const char *id);
 int wifi_init(void);
 uint64_t wifi_tick(void);
 bool wifi_reaped(pid_t, int);

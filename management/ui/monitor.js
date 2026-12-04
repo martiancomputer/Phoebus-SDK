@@ -54,7 +54,33 @@ function drawNet(){const f=ifaces[selected];if(!f)return;const scale=Math.max(1,
 function drawTemperature(){linePlot('temperatureChart',[{values:temperatures,color:'orange'}],100);}
 function populateCores(){const container=$('coreRows');container.innerHTML='';for(let i=0;i<CORECOUNT;i++){const row=document.createElement('div');row.className='core-row';row.innerHTML=`<span class="dim">C${i}</span><span class="stat-value teal" id="corePct${i}">0%</span><canvas class="core-spark" id="coreGraph${i}" aria-label="Core ${i} history"></canvas><strong id="coreEnd${i}">0%</strong>`;container.appendChild(row);}}
 function renderCores(){for(let i=0;i<CORECOUNT;i++){const v=last(cores[i]);$('corePct'+i).textContent=$('coreEnd'+i).textContent=Number.isFinite(v)?Math.round(v)+'%':'n/a';linePlot('coreGraph'+i,[{values:cores[i],color:['teal','cyan','purple','yellow'][i%4]}],100);}}
-function renderInterfaces(){const el=$('ifaceList');el.replaceChildren();let up=0;for(let i=0;i<ifaces.length;i++){let f=ifaces[i];if(f.state==='up')up++;const b=document.createElement('button');b.type='button';b.className='iface-item'+(selected===i?' selected':'');b.setAttribute('aria-label',f.name+' '+f.title);b.setAttribute('aria-pressed',String(selected===i));b.innerHTML=`<span class="iface-name"><strong>${f.name}</strong><small>${f.title}</small></span><span class="status ${f.state==='down'?'down':''}">${f.state==='up'?'● up':'● down'}</span><span class="cell cyan">${fmtRate(f.rx)}</span><span class="cell tx-accent">${fmtRate(f.tx)}</span>`;b.addEventListener('click',()=>{selected=i;refresh()});el.appendChild(b)}$('linkCount').textContent=up+' up / '+ifaces.length+' total';const f=ifaces[selected];if(!f)return;$('netSelected').textContent=f.name;$('netPanelName').textContent=f.name;$('netDesc').textContent='· '+f.title;$('netRX').textContent=fmtRate(f.rx);$('netTX').textContent=fmtRate(f.tx);$('ifaceAddress').textContent=f.address;$('ifaceMTU').textContent=f.mtu;$('ifaceSpeed').textContent=f.link;$('netTotal').textContent=`Total ${f.down.toFixed(1)} GiB ↓ / ${f.up.toFixed(1)} GiB ↑`}
+function renderInterfaces(){
+  const list = $('ifaceList');
+  while (list.children.length > ifaces.length) list.lastElementChild.remove();
+  let up = 0;
+  for (const [index, iface] of ifaces.entries()) {
+    let row = list.children[index];
+    if (!row) {
+      row = document.createElement('button');
+      row.type = 'button';
+      row.innerHTML = '<span class="iface-name"><strong></strong><small></small></span><span class="status"></span><span class="cell cyan"></span><span class="cell tx-accent"></span>';
+      row.addEventListener('click', () => { selected = index; refresh(); });
+      list.appendChild(row);
+    }
+    const online = iface.state === 'up';
+    if (online) up++;
+    row.className = 'iface-item' + (selected === index ? ' selected' : '');
+    row.setAttribute('aria-label', iface.name + ' ' + iface.title);
+    row.setAttribute('aria-pressed', String(selected === index));
+    const [name, status, rx, tx] = row.children;
+    name.firstElementChild.textContent = iface.name;
+    name.lastElementChild.textContent = iface.title;
+    status.className = online ? 'status' : 'status down';
+    status.textContent = online ? '● up' : '● down';
+    rx.textContent = fmtRate(iface.rx);
+    tx.textContent = fmtRate(iface.tx);
+  }
+  $('linkCount').textContent=up+' up / '+ifaces.length+' total';const f=ifaces[selected];if(!f)return;$('netSelected').textContent=f.name;$('netPanelName').textContent=f.name;$('netDesc').textContent='· '+f.title;$('netRX').textContent=fmtRate(f.rx);$('netTX').textContent=fmtRate(f.tx);$('ifaceAddress').textContent=f.address;$('ifaceMTU').textContent=f.mtu;$('ifaceSpeed').textContent=f.link;$('netTotal').textContent=`Total ${f.down.toFixed(1)} GiB ↓ / ${f.up.toFixed(1)} GiB ↑`}
 function refresh(){if(!latest)return;const v=latest,n=x=>typeof x==='number'&&Number.isFinite(x),m=x=>n(x)?(x/1048576).toFixed(0)+' MiB':'n/a';const total=last(cpu);$('cpuTop').textContent='CPU '+(n(total)?total.toFixed(1)+'%':'n/a');$('cpuTotalPct').textContent=n(total)?total.toFixed(1)+'%':'n/a';$('cpuTotalMeter').style.setProperty('--v',(n(total)?total:0)+'%');$('cpuPeak').textContent='peak '+Math.max(0,...cpu.filter(n)).toFixed(1)+'%';$('temp').textContent=n(v.soc_temperature_millicelsius)?(v.soc_temperature_millicelsius/1000).toFixed(1)+'°C':'n/a';$('cpuFreq').textContent=n(v.cpu_frequency_khz)?(v.cpu_frequency_khz/1000).toFixed(0)+'M':'n/a';renderCores();const used=v.memory_total_bytes-v.memory_available_bytes,cache=v.memory_cached_bytes,available=v.memory_available_bytes,p=used/v.memory_total_bytes*100;$('memTotal').textContent=m(v.memory_total_bytes);$('memUsed').textContent=m(used);$('memCached').textContent=m(cache);$('memAvailable').textContent=m(available);$('memHeadline').textContent=n(p)?p.toFixed(1)+'%':'n/a';$('memPlotLabel').textContent=m(used);$('memUsedBar').style.width=p+'%';$('memCacheBar').style.width=(cache/v.memory_total_bytes*100)+'%';$('memAvailBar').style.width=(available/v.memory_total_bytes*100)+'%';$('memPages').textContent='Active '+m(v.memory_active_bytes)+' · Slab '+m(v.memory_slab_bytes);const la=v.load_averages||[null,null,null];la.forEach((x,i)=>$('load'+[1,5,15][i]).textContent=n(x)?x.toFixed(2):'n/a');$('smallLoad').textContent=la.map(x=>n(x)?x.toFixed(2):'n/a').join(' ');$('loadState').textContent=la[0]>CORECOUNT?'elevated':'normal';$('sampleMs').textContent=options.interval+'ms'+(options.paused?' / PAUSED':'');$('loadScale').textContent='scale 0–'+Math.ceil(Math.max(4.2,...load1,...load5,...load15)*1.1);renderInterfaces();drawCpu();drawTemperature();drawMem();drawLoad();drawNet();}
 function focusPanel(name){focused=name;document.querySelectorAll('.panel').forEach(p=>p.classList.remove('focused'));const p=$('panel-'+name);if(p){p.classList.add('focused');p.scrollIntoView({block:'nearest',behavior:'smooth'})}}
 function setIntervalTimer(){if(timer)clearInterval(timer);timer=null;}

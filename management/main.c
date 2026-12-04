@@ -1,6 +1,11 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 #include "common.h"
+#include "config-store.h"
+#include "settings.h"
+#include "wireless.h"
+#include "network.h"
 #include <stdio.h>
+#include <errno.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/prctl.h>
@@ -36,6 +41,55 @@ int main(int argc, char **argv) {
     argc--;
     argv++;
   }
+  if (!strcmp(name, "config-store") && argc == 2 && !strcmp(argv[1], "--forwarding-ready"))
+    return network_forwarding_ready() ? 1 : 0;
+  if (!strcmp(name, "config-store") && argc == 2 && !strcmp(argv[1], "--start-uplink"))
+    return network_start_confirmed() ? 1 : 0;
+  if (!strcmp(name, "config-store") && argc == 3 && !strcmp(argv[1], "--bss-enabled")) {
+    int enabled = wireless_service_enabled(argv[2]);
+    return enabled > 0 ? 0 : enabled == 0 ? 1 : 2;
+  }
+  if (!strcmp(name, "config-store") && argc == 3 && !strcmp(argv[1], "--radio-power")) {
+    if (strcmp(argv[2], "r24") && strcmp(argv[2], "r5")) return 2;
+    int power = wireless_saved_power(argv[2]);
+    if (power < 0) return 1;
+    printf("%d\n", power);
+    return 0;
+  }
+  if (!strcmp(name, "config-store") && argc == 2 && !strcmp(argv[1], "--wan-dhcp")) {
+    int dhcp = network_wan_uses_dhcp();
+    return dhcp > 0 ? 0 : dhcp == 0 ? 1 : 2;
+  }
+  if (!strcmp(name, "config-store") && argc == 2 && !strcmp(argv[1], "--start-services"))
+    return wireless_start_confirmed() || network_start_confirmed() ? 1 : 0;
+  if (!strcmp(name, "config-store") && argc == 3 &&
+      !strcmp(argv[1], "--service-enabled")) {
+    if (strcmp(argv[2], "ntpd") && strcmp(argv[2], "gpio-daemon") &&
+        strcmp(argv[2], "kmsg-relay")) return 2;
+    char path[192], content[512];
+    snprintf(path, sizeof(path), RUNTIME "/mgmtd/administration/service-%s.json", argv[2]);
+    int length = settings_read_file(path, content, sizeof(content));
+    if (length < 0) {
+      if (errno != ENOENT) return 2;
+      if (!strcmp(argv[2], "ntpd") &&
+          settings_read_file("/etc/ntp-management.conf", content, sizeof(content)) > 0)
+        return content[0] == '0' ? 1 : 0;
+      return 0;
+    }
+    struct json json;
+    bool enabled;
+    if (json_parse(&json, content, (size_t)length) ||
+        settings_boolean(&json, 0, "enabled", &enabled)) return 2;
+    return enabled ? 0 : 1;
+  }
+  if (!strcmp(name, "config-store") && argc == 2) {
+    const char *root = mgmt_test ? mgmt_prefix : "/";
+    if (!strcmp(argv[1], "--restore"))
+      return config_store_restore(root) ? 1 : 0;
+    if (!strcmp(argv[1], "--save"))
+      return config_store_save(root) ? 1 : 0;
+    return 2;
+  }
   if (!strcmp(name, "mgmtctl")) {
     prctl(PR_SET_NAME, "mgmtctl");
     return ctl_main(argc, argv);
@@ -47,6 +101,14 @@ int main(int argc, char **argv) {
   for (unsigned r = 0; r < ROLES; r++)
     if (!strcmp(name, role_names[r])) {
       prctl(PR_SET_NAME, role_names[r]);
+      if (r == SUPERVISOR && argc == 2 && !strcmp(argv[1], "--network-ready")) {
+        extern int tailscale_boot_network_ready(void);
+        return tailscale_boot_network_ready() ? 1 : 0;
+      }
+      if (r == SUPERVISOR && argc == 2 && !strcmp(argv[1], "--restore-uplink"))
+        return settings_boot_restore_uplink() ? 1 : 0;
+      if (r == SUPERVISOR && argc == 2 && !strcmp(argv[1], "--restore-config"))
+        return settings_boot_restore() ? 1 : 0;
       if (r == SUPERVISOR && argc == 2 && !strcmp(argv[1], "--boot-check"))
         return prepare_runtime() ? 1 : 0;
       if (r == SUPERVISOR && argc == 2 && !strcmp(argv[1], "--notify-fd=3")) {

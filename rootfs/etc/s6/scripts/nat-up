@@ -11,7 +11,12 @@ WAN=${WAN_IFACE:-$(cat /run/wan_iface 2>/dev/null || true)}; [ -n "$WAN" ] || WA
 LAN=${LAN_IFACE:-br0}
 SYSCTL_ROOT=${PHOEBUS_SYSCTL_ROOT:-/proc/sys}
 
-echo 1 > "$SYSCTL_ROOT/net/ipv4/ip_forward"
+if [ -e /run/router-mgmt/boot-replay ]; then
+ echo 0 > "$SYSCTL_ROOT/net/ipv4/ip_forward"
+ [ ! -e "$SYSCTL_ROOT/net/ipv6/conf/all/forwarding" ] || echo 0 > "$SYSCTL_ROOT/net/ipv6/conf/all/forwarding"
+else
+ echo 1 > "$SYSCTL_ROOT/net/ipv4/ip_forward"
+fi
 # Do not accept routes/redirects handed to us from the WAN side.
 echo 0 > "$SYSCTL_ROOT/net/ipv4/conf/all/accept_redirects"
 echo 0 > "$SYSCTL_ROOT/net/ipv4/conf/all/accept_source_route"

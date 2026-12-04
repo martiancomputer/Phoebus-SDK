@@ -1043,3 +1043,39 @@ const struct settings_adapter network_adapters[] = {
     {"sqm", true, read_sqm, sqm_prepare, sqm_apply, NULL}};
 const size_t network_adapters_count =
     sizeof(network_adapters) / sizeof(network_adapters[0]);
+
+int network_wan_uses_dhcp(void) {
+  char state[2048], mode[8];
+  int length = read_wan("router",state,sizeof(state));
+  struct json json;
+  if (length < 0 || json_parse(&json,state,(size_t)length) ||
+      settings_string(&json,0,"wanMode",mode,sizeof(mode),true) < 0) return -1;
+  return !strcmp(mode,"dhcp");
+}
+int network_forwarding_ready(void) {
+  char state[2048];
+  struct json json;
+  struct ipv6_config config = {0};
+  int length = read_ipv6("router", state, sizeof(state));
+  if (length < 0 || json_parse(&json, state, (size_t)length) ||
+      parse_ipv6(&json, 0, &config)) return -1;
+  if (sysctl_number("/proc/sys/net/ipv4/ip_forward", "1\n") ||
+      sysctl_number("/proc/sys/net/ipv6/conf/all/forwarding", config.enabled ? "1\n" : "0\n")) return -1;
+  return 0;
+}
+int network_start_confirmed(void) {
+  char state[2048], mode[8];
+  int length = read_wan("router",state,sizeof(state));
+  struct json json;
+  if (length < 0 || json_parse(&json,state,(size_t)length) ||
+      settings_string(&json,0,"wanMode",mode,sizeof(mode),true) < 0) return -1;
+  if (!strcmp(mode,"pppoe") && service("ppp-wan",true)) return -1;
+  length = state_read("ipv6",state,sizeof(state));
+  if (length >= 0) {
+    struct ipv6_config config;
+    if (json_parse(&json,state,(size_t)length) || parse_ipv6(&json,0,&config)) return -1;
+    if ((config.enabled && strcmp(config.mode,"static") && service("dhcp6-wan",true)) ||
+        (config.ra && service("radvd",true))) return -1;
+  } else if (errno != ENOENT) return -1;
+  return 0;
+}

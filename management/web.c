@@ -546,6 +546,58 @@ static bool auth_payload(struct http_client *c, char *out, size_t cap,
   buffer_printf(&b, "}");
   return !b.failed;
 }
+/* Signed XPKG UI assets must form a complete bundle in one immutable package.
+ * Resolve only the fixed asset names and reject symlinks outside that store.
+ */
+static int package_ui_asset(const char *name) {
+  char generation[128], verified[128], current[768];
+  path_name(current, sizeof(current), "/run/rpk/current");
+  ssize_t length = readlink(current, generation, sizeof(generation)-1);
+  if (length <= 0) return -1;
+  generation[length] = 0;
+  int marker = fixed_open("/run/xpkg/ui-generation", O_RDONLY | O_NONBLOCK, 0);
+  struct stat marker_stat;
+  if (marker < 0) return -1;
+  ssize_t bytes = read(marker, verified, sizeof(verified)-1);
+  bool trusted = !fstat(marker, &marker_stat) && S_ISREG(marker_stat.st_mode) &&
+    marker_stat.st_uid == (mgmt_test ? geteuid() : 0) && !(marker_stat.st_mode & 0022);
+  close(marker);
+  if (!trusted || bytes != length+1 || verified[bytes-1] != '\n' ||
+      memcmp(verified, generation, (size_t)length)) return -1;
+  static const char *const assets[] = {
+    "index.html", "app.js", "monitor.js", "admin.js", "style.css", "login.css"
+  };
+  char projected[768], prefix[768], directory[1024] = "", selected[1280] = "";
+  path_name(prefix, sizeof(prefix), "/run/rpk/store/");
+  size_t prefix_size = strlen(prefix);
+  for (unsigned i = 0; i < sizeof(assets) / sizeof(assets[0]); i++) {
+    char relative[128], suffix[160];
+    snprintf(relative, sizeof(relative), "/run/rpk/share/router-mgmt/%s", assets[i]);
+    path_name(projected, sizeof(projected), relative);
+    char *resolved = realpath(projected, NULL);
+    if (!resolved) return -1;
+    struct stat st;
+    snprintf(suffix, sizeof(suffix), "/usr/local/share/router-mgmt/%s", assets[i]);
+    bool valid = !strncmp(resolved, prefix, prefix_size) && strlen(resolved) > prefix_size + 64 &&
+      strspn(resolved + prefix_size, "0123456789abcdef") == 64 &&
+      !strcmp(resolved + prefix_size + 64, suffix) &&
+      !stat(resolved, &st) && S_ISREG(st.st_mode) &&
+      st.st_uid == (mgmt_test ? geteuid() : 0) && !(st.st_mode & 0022) &&
+      st.st_size > 0 && st.st_size <= 300 * 1024;
+    if (valid && !i) {
+      int n = snprintf(directory, sizeof(directory), "%.*s/usr/local/share/router-mgmt/",
+                       (int)(prefix_size + 64), resolved);
+      valid = n > 0 && (size_t)n < sizeof(directory);
+    }
+    char expected[1280];
+    snprintf(expected, sizeof(expected), "%s%s", directory, assets[i]);
+    valid = valid && !strcmp(resolved, expected);
+    if (valid && !strcmp(name, assets[i])) snprintf(selected, sizeof(selected), "%s", resolved);
+    free(resolved);
+    if (!valid) return -1;
+  }
+  return *selected ? open(selected, O_RDONLY | O_CLOEXEC | O_NOFOLLOW) : -1;
+}
 static void static_response(struct web *w, unsigned i) {
   struct http_client *c = &w->clients[i];
   const char *name = c->endpoint == PAGE ? "index.html"
@@ -555,7 +607,8 @@ static void static_response(struct web *w, unsigned i) {
                      : c->endpoint == LOGIN_CSS ? "login.css" : "style.css";
   char path[96];
   snprintf(path, sizeof(path), "/usr/share/router-mgmt/%s", name);
-  c->asset = fixed_open(path, O_RDONLY | O_NOFOLLOW, 0);
+  c->asset = package_ui_asset(name);
+  if (c->asset < 0) c->asset = fixed_open(path, O_RDONLY | O_NOFOLLOW, 0);
   struct stat st;
   if (c->asset < 0 || fstat(c->asset, &st) || !S_ISREG(st.st_mode) ||
       st.st_size < 1 || st.st_size > 300*1024) {
@@ -586,6 +639,7 @@ static void handle_http(struct web *w, unsigned i) {
   c->handled = true;
   c->started = boottime_ms();
   c->deadline = c->started + (c->endpoint == LOGIN ? 26000 :
+      c->endpoint == PASSWORD ? (MGMT_QUEUE_SECONDS + 2 * MGMT_KDF_SECONDS + 2) * 1000u :
       c->endpoint >= WIFI_APPLY && c->endpoint <= DIAGNOSTIC ? 5000 : 3000);
   if (strcmp(c->host, w->host)) {
     error_response(w, i, 400, "invalid_host", NULL);
@@ -711,6 +765,8 @@ static void handle_http(struct web *w, unsigned i) {
         error_response(w, i, 400, "invalid_request", NULL);
         return;
       }
+      memcpy(c->wifi_data, c->input + c->body_offset, c->body_length);
+      c->wifi_data[c->body_length] = 0;
     }
     if (c->endpoint == PREPARE) {
       const char *const keys[] = {"changes"};
@@ -960,7 +1016,26 @@ static void backend_response(struct web *w, unsigned i, bool check) {
       explicit_bzero(payload,sizeof(payload));return;
     }
     if (c->endpoint == PASSWORD) {
-      error_response(w, i, 503, "persistent_storage_unavailable", NULL);
+      if (!persistent_configuration()) {
+        error_response(w, i, 503, "persistent_storage_unavailable", NULL);
+        return;
+      }
+      char payload[4096];
+      struct buffer buffer;
+      buffer_init(&buffer, payload, sizeof(payload));
+      buffer_printf(&buffer, "{\"token\":"); buffer_string(&buffer, c->sid);
+      buffer_printf(&buffer, ",\"csrf\":"); buffer_string(&buffer, c->csrf);
+      buffer_printf(&buffer, ",\"source\":"); buffer_string(&buffer, c->source);
+      size_t length = strlen(c->wifi_data);
+      if (length < 2 || c->wifi_data[0] != '{') {
+        error_response(w, i, 400, "invalid_request", NULL);
+        return;
+      }
+      buffer_printf(&buffer, ",%s", c->wifi_data + 1);
+      if (buffer.failed || !begin_backend(w, i, AUTH, "auth.password", payload, CONFIG_READ))
+        error_response(w, i, 503, "authentication_unavailable", NULL);
+      explicit_bzero(payload, sizeof(payload));
+      explicit_bzero(c->wifi_data, sizeof(c->wifi_data));
       return;
     }
     if (c->endpoint >= CONFIG_GET && c->endpoint <= ROLLBACK) {
@@ -1315,7 +1390,18 @@ int webd_main(int listener, const char *origin) {
       } else if (tag == 2) {
         struct signalfd_siginfo s;
         while (read(w.signal, &s, sizeof(s)) == sizeof(s))
-          if (s.ssi_signo != SIGCHLD) {
+          if (s.ssi_signo == SIGUSR1) {
+            /* Revoke every authenticated connection immediately. The one
+             * password-change RPC may finish delivering its durable result.
+             */
+            for (unsigned k = 0; k < MGMT_HTTP_CLIENTS; k++) {
+              struct http_client *client = &w.clients[k];
+              bool password_result = client->endpoint == PASSWORD &&
+                                     client->stage == CONFIG_READ;
+              if (client->fd >= 0 && *client->sid && !password_result)
+                http_close(&w, k);
+            }
+          } else if (s.ssi_signo != SIGCHLD) {
             if (active_clients(&w))
               activity(active_clients(&w), 0, 0);
             else

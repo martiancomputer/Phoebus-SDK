@@ -23,6 +23,11 @@ int platform_run(const char *const argv[], const char *input, size_t input_size,
                  char *output, size_t output_size, unsigned timeout_ms) {
   if (!output_size || !argv[0] || (input_size && !input))
     return -1;
+  if (mgmt_boot_restore && (!strcmp(argv[0], "/bin/s6-svc") ||
+      !strcmp(argv[0], "/bin/s6-svwait"))) {
+    output[0] = 0;
+    return 0;
+  }
   signal(SIGPIPE, SIG_IGN);
 #ifdef MGMT_TEST
   if (mgmt_test) {
@@ -123,6 +128,7 @@ int platform_run(const char *const argv[], const char *input, size_t input_size,
 }
 
 int platform_service(const char *name, bool enabled) {
+  if (mgmt_boot_restore) return 0;
   char path[128], output[128];
   if (!name || !*name || strlen(name) > 64)
     return -1;

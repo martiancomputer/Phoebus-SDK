@@ -1517,6 +1517,7 @@ int policy_interface_used(const char *interface) {
 }
 
 int policy_reconcile(void) {
+  if (mgmt_boot_restore) return 0;
   struct policy_model *model = calloc(1, sizeof(*model));
   if (!model)
     return -1;

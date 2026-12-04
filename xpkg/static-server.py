@@ -2,6 +2,7 @@
 """Read-only HTTP transport for an already signed public RPK repository."""
 import argparse
 import http.server
+import ipaddress
 import logging
 from logging.handlers import RotatingFileHandler
 import os
@@ -35,6 +36,9 @@ class RepositoryHandler(http.server.BaseHTTPRequestHandler):
             parts = path.lstrip('/').split('/')
             if any(p in ('', '.', '..') or p.startswith('.') or '\\' in p or '\x00' in p for p in parts):
                 raise ValueError('invalid path')
+            if parts[0] == 'firmware' and self.client_address[0] not in self.server.firmware_clients:
+                self.send_error(403)
+                return
             # openat plus O_NOFOLLOW rejects all symlinks, including races during lookup.
             fd = os.dup(self.server.root_fd)
             try:
@@ -77,7 +81,7 @@ class RepositoryHandler(http.server.BaseHTTPRequestHandler):
                 self.send_header('Content-Length', str(max(0, end - start + 1)))
                 self.send_header('Accept-Ranges', 'bytes')
                 immutable = parts[0] in ('objects', 'blobs', 'releases', 'snapshots')
-                self.send_header('Cache-Control', 'public, max-age=31536000, immutable' if immutable else 'no-cache, max-age=0, must-revalidate')
+                self.send_header('Cache-Control', 'no-store' if parts[0] == 'firmware' else ('public, max-age=31536000, immutable' if immutable else 'no-cache, max-age=0, must-revalidate'))
                 self.send_header('X-Content-Type-Options', 'nosniff')
                 if ranged:
                     self.send_header('Content-Range', f'bytes {start}-{end}/{size}')
@@ -104,7 +108,8 @@ class RepositoryHandler(http.server.BaseHTTPRequestHandler):
 class RepositoryServer(http.server.ThreadingHTTPServer):
     daemon_threads = True
 
-    def __init__(self, address, root):
+    def __init__(self, address, root, firmware_clients=()):
+        self.firmware_clients = frozenset(str(ipaddress.ip_address(value)) for value in firmware_clients)
         self.slots=threading.BoundedSemaphore(16)
         self.root_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
@@ -145,8 +150,9 @@ def main():
     parser.add_argument('--bind', default='127.0.0.1', help='listen address (default: loopback)')
     parser.add_argument('--port', default=8080, type=int)
     parser.add_argument('--log-file',type=Path)
+    parser.add_argument('--firmware-client', action='append', default=[], help='exact client IP allowed to read private firmware; default deny')
     args = parser.parse_args()
-    with RepositoryServer((args.bind, args.port), args.root) as server:
+    with RepositoryServer((args.bind, args.port), args.root, args.firmware_client) as server:
         if args.log_file:
             logger=logging.getLogger('rpk-access');logger.setLevel(logging.INFO)
             handler=RotatingFileHandler(args.log_file,maxBytes=1024*1024,backupCount=3)

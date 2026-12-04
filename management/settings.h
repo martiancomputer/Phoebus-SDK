@@ -24,6 +24,8 @@ struct settings_adapter {
 int settings_register_adapters(const struct settings_adapter *adapters,
                                size_t count);
 int settings_init(void);
+int settings_boot_restore(void);
+int settings_boot_restore_uplink(void);
 uint64_t settings_tick(void);
 bool settings_reaped(pid_t pid, int status);
 void settings_shutdown(void);

@@ -8,4 +8,5 @@ int wg_allowed_prefixes(const char *interface, char *output, size_t capacity);
 int wg_profile_dns(const char *interface, char *output, size_t capacity);
 int wg_profile_address(const char *interface, char *output, size_t capacity);
 bool wg_profile_enabled(const char *interface);
+int vpn_boot_restore(void);
 #endif

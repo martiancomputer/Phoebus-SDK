@@ -26,7 +26,10 @@ struct session {
   time_t wall;
 };
 struct login_job {
-  bool used, generate, cancelled, timed_out, has_result;
+  bool used, generate, cancelled, timed_out, has_result, password_change;
+  unsigned char next_password[MGMT_PASSWORD_MAX];
+  uint32_t next_length;
+  uint64_t session_expires;
   int client;
   char id[49];
   struct worker_input input;
@@ -252,6 +255,10 @@ static void finish_job(struct authentication *a, struct login_job *j) {
       a->clients[client].generation != j->generation || j->cancelled)
     return;
   int fd = a->clients[client].fd;
+  if (j->password_change && boottime_ms() >= j->session_expires) {
+    reply_send(fd, j->id, 401, "invalid_session", NULL);
+    return;
+  }
   if (j->timed_out || !j->has_result) {
     safe_log_request("authd", j->id, "kdf_unavailable", 503,
                      boottime_ms() - j->started);
@@ -265,10 +272,14 @@ static void finish_job(struct authentication *a, struct login_job *j) {
     return;
   }
   if (j->generate) {
+    if (j->password_change && boottime_ms() >= j->session_expires) {
+      reply_send(fd, j->id, 401, "invalid_session", NULL);
+      return;
+    }
     int ret = credential_save(a, j);
     reply_send(fd, j->id, ret ? 503 : 200,
                ret == -2 ? "durability_uncertain" : "credential_write_failed",
-               ret ? NULL : "{\"trial\":true,\"persistent\":false}");
+               ret ? NULL : (!persistent_configuration() ? "{\"trial\":true,\"persistent\":false}" : "{\"trial\":false,\"persistent\":true}"));
     return;
   }
   int slot = -1;
@@ -506,6 +517,58 @@ static void handle(struct authentication *a, unsigned i, char *buf, size_t n) {
       admit(a, i, &r, true);
     return;
   }
+  if (!strcmp(r.op, "auth.password")) {
+    const char *const keys[] = {"token", "csrf", "current_password", "new_password", "source"};
+    char token[65], csrf[65], expected[65], old[MGMT_PASSWORD_MAX+1];
+    char next[MGMT_PASSWORD_MAX+1], source[INET6_ADDRSTRLEN], payload[2048], frame[2304];
+    int slot = -1, next_length = -1;
+    if (role != WEB || !persistent_configuration() ||
+        json_keys(&r.json, r.payload, keys, 5) ||
+        json_string(&r.json, json_get(&r.json, r.payload, "token"), token, sizeof(token)) != 64 ||
+        (slot = session_find(a, token)) < 0) {
+      reply_send(fd, r.id, 401, "invalid_session", NULL);
+      goto password_done;
+    }
+    csrf_token(a, &a->sessions[slot], expected);
+    if (json_string(&r.json, json_get(&r.json, r.payload, "csrf"), csrf, sizeof(csrf)) != 64 ||
+        !secure_equal(csrf, expected, 64)) {
+      reply_send(fd, r.id, 403, "csrf_failed", NULL);
+      goto password_done;
+    }
+    next_length = json_string(&r.json, json_get(&r.json, r.payload, "new_password"), next, sizeof(next));
+    if (next_length < 12 ||
+        json_string(&r.json, json_get(&r.json, r.payload, "current_password"), old, sizeof(old)) <= 0 ||
+        json_string(&r.json, json_get(&r.json, r.payload, "source"), source, sizeof(source)) <= 0) {
+      reply_send(fd, r.id, 400, "invalid_password", NULL);
+      goto password_done;
+    }
+    struct buffer buffer;
+    buffer_init(&buffer, payload, sizeof(payload));
+    buffer_printf(&buffer, "{\"password\":"); buffer_string(&buffer, old);
+    buffer_printf(&buffer, ",\"source\":"); buffer_string(&buffer, source);
+    buffer_printf(&buffer, "}");
+    struct request login;
+    int length = ipc_request(frame, sizeof(frame), r.id, "auth.login", payload);
+    if (buffer.failed || length < 0 || request_parse(&login, frame, (size_t)length)) {
+      reply_send(fd, r.id, 400, "invalid_request", NULL);
+      goto password_done;
+    }
+    struct login_job *job = a->active.used ? &a->waiting : &a->active;
+    bool occupied = job->used;
+    admit(a, i, &login, false);
+    if (!occupied && job->used && job->client == (int)i && !strcmp(job->id, r.id)) {
+      job->password_change = true;
+      job->next_length = (uint32_t)next_length;
+      memcpy(job->next_password, next, (size_t)next_length);
+      job->session_expires = a->sessions[slot].expires;
+    }
+password_done:
+    explicit_bzero(token, sizeof(token)); explicit_bzero(csrf, sizeof(csrf));
+    explicit_bzero(expected, sizeof(expected)); explicit_bzero(old, sizeof(old));
+    explicit_bzero(next, sizeof(next)); explicit_bzero(payload, sizeof(payload));
+    explicit_bzero(frame, sizeof(frame));
+    return;
+  }
   if (!strcmp(r.op, "auth.login")) {
     if (role != WEB && role != ADMIN)
       reply_send(fd, r.id, 403, "forbidden", NULL);
@@ -689,6 +752,23 @@ int authd_main(void) {
         if (!WIFEXITED(status) || WEXITSTATUS(status))
           a.active.has_result = false;
         a.worker = 0;
+        if (a.active.password_change && !a.active.generate &&
+            a.active.has_result && a.active.output.ok && !a.active.cancelled &&
+            !a.active.timed_out && now < a.active.session_expires) {
+          a.active.generate = true;
+          a.active.input.generate = 1;
+          a.active.input.length = a.active.next_length;
+          memcpy(a.active.input.password, a.active.next_password, a.active.next_length);
+          explicit_bzero(a.active.next_password, sizeof(a.active.next_password));
+          a.active.has_result = false;
+          explicit_bzero(&a.active.output, sizeof(a.active.output));
+          if (random_bytes(a.active.input.salt, sizeof(a.active.input.salt)))
+            a.active.timed_out = true;
+          else {
+            start_worker(&a);
+            continue;
+          }
+        }
         finish_job(&a, &a.active);
         int c = a.active.client;
         if (c >= 0 && c < MGMT_IPC_CLIENTS && a.clients[c].fd >= 0 &&

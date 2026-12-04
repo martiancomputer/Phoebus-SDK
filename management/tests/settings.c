@@ -150,6 +150,31 @@ int main(void) {
   begin_rollback();reap_worker();
   assert(transaction.phase==SETTINGS_REVERTED&&healthy&&!settings_busy());
   assert(!settings_recovery_required());
+  /* A supervisor crash after durable publication must not roll the newly
+   * confirmed configuration back merely because its RAM journal lagged.
+   */
+  directory("/etc");
+  assert(!platform_write("/etc/persistent-config-required","",0,0600));
+  launch();
+  reap_worker();
+  transaction.phase = SETTINGS_CONFIRMING;
+  assert(!save_journal());
+  assert(!commit_confirmed_settings("settings-commit-id",transaction.transaction_id));
+  assert(!settings_init());
+  assert(transaction.phase == SETTINGS_COMMITTED && !settings_busy());
+  result_is("new");
+  /* A crash before publication recovers the old generation instead. */
+  launch();
+  reap_worker();
+  strcpy(transaction.transaction_id,"tx_unpublished");
+  transaction.phase = SETTINGS_CONFIRMING;
+  assert(!save_journal());
+  assert(!settings_init());
+  assert(transaction.phase == SETTINGS_REVERTING);
+  reap_worker();
+  result_is("old");
+  int extra_status;
+  assert(waitpid(-1,&extra_status,WNOHANG) == -1 && errno == ECHILD);
   assert(!nftw(root, remove_fixture, 16, FTW_DEPTH | FTW_PHYS));
   puts("settings crash recovery, apply watchdog, timeout and fail-closed tests "
        "passed");

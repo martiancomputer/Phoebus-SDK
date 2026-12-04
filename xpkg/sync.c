@@ -4,6 +4,7 @@
 #include "repository.h"
 #include "rpk.h"
 #include "transaction.h"
+#include "security.h"
 #include "trust.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -50,11 +51,11 @@ out:
   return rc;
 }
 static int text(const char *path, char *buf, size_t cap) {
-  int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+  int fd = open(path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
   struct stat st;
   size_t pos = 0;
   if (fd < 0)
-    return -1;
+    return errno == ENOENT ? 1 : -1;
   if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size < 0 ||
       (uint64_t)st.st_size >= cap) {
     close(fd);
@@ -71,6 +72,8 @@ static int text(const char *path, char *buf, size_t cap) {
     pos += (size_t)z;
   }
   close(fd);
+  if (memchr(buf, 0, pos))
+    return -1;
   buf[pos] = 0;
   return 0;
 }
@@ -111,11 +114,13 @@ int rpk_sync(int action, const char *const *requests, unsigned nq, int preview,
       return fail(e, n, "invalid repository request");
   if (rpk_prepare_ram(e, n))
     return -1;
+  struct rpk_security_paths security;
+  if (rpk_security_prepare(RPK_SYNC_ROOT, &security, e, n)) return -1;
   struct stat st;
   if (mkdir(RPK_SYNC_ROOT "/cache", 0700) && errno != EEXIST)
     return fail(e, n, "cannot prepare RAM cache");
   if (lstat(RPK_SYNC_ROOT "/cache", &st) || !S_ISDIR(st.st_mode) ||
-      st.st_uid != RPK_SYNC_UID)
+      st.st_uid != RPK_SYNC_UID || (st.st_mode & 0022))
     return fail(e, n, "unsafe RAM cache");
   lock = open(RPK_SYNC_ROOT "/sync.lock",
               O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
@@ -124,8 +129,10 @@ int rpk_sync(int action, const char *const *requests, unsigned nq, int preview,
       close(lock);
     return fail(e, n, "repository operation busy");
   }
-  if (text(RPK_SYNC_ROOT "/repository.conf", base, sizeof base) &&
-      text(RPK_REPOSITORY_CONFIG, base, sizeof base)) {
+  int config_status = text(RPK_SYNC_ROOT "/repository.conf", base, sizeof base);
+  if (config_status == 1)
+    config_status = text(RPK_REPOSITORY_CONFIG, base, sizeof base);
+  if (config_status) {
     fail(e, n, "repository URL is not provisioned");
     goto out;
   }
@@ -151,10 +158,17 @@ int rpk_sync(int action, const char *const *requests, unsigned nq, int preview,
       download(base, "snapshot.sig", sig_path, 256, &used, e, n) ||
       rpk_sha256_file(snapshot_path, digest, &size, e, n))
     goto out;
-  if (!text(RPK_SYNC_ROOT "/snapshot.accepted", old, sizeof old)) {
+  int state_status = text(security.snapshot, old, sizeof old);
+  if (state_status < 0) {
+    fail(e, n, "unreadable accepted snapshot state");
+    goto out;
+  }
+  if (state_status == 0) {
     unsigned long long seq;
     char known[65], extra;
-    if (sscanf(old, "%llu %64s %c", &seq, known, &extra) != 2) {
+    if (sscanf(old, "%llu %64s %c", &seq, known, &extra) != 2 ||
+        seq == 0 || strlen(known) != 64 ||
+        strspn(known, "0123456789abcdef") != 64) {
       fail(e, n, "invalid accepted snapshot state");
       goto out;
     }
@@ -173,14 +187,15 @@ int rpk_sync(int action, const char *const *requests, unsigned nq, int preview,
   int len = snprintf(state, sizeof state, "%llu %s\n",
                      (unsigned long long)snapshot->sequence, digest);
   char newstate[512];
-  snprintf(newstate, sizeof newstate, "%s/accepted", dir);
+  snprintf(newstate, sizeof newstate, "%s/.snapshot-new", security.root);
+  if (unlink(newstate) && errno != ENOENT) goto out;
   if (put(newstate, state, (size_t)len) ||
-      rename(newstate, RPK_SYNC_ROOT "/snapshot.accepted")) {
+      rename(newstate, security.snapshot)) {
     fail(e, n, "cannot commit accepted snapshot counter");
     goto out;
   }
   int state_dir =
-      open(RPK_SYNC_ROOT, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+      open(security.root, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
   if (state_dir < 0) {
     fail(e, n, "cannot sync accepted snapshot directory");
     goto out;
@@ -252,7 +267,7 @@ out:
     unlink(snapshot_path);
     unlink(sig_path);
     char p[512];
-    snprintf(p, sizeof p, "%s/accepted", dir);
+    snprintf(p, sizeof p, "%s/.snapshot-new", security.root);
     unlink(p);
     rmdir(dir);
   }

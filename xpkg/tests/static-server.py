@@ -50,6 +50,17 @@ class TransportTests(unittest.TestCase):
         self.assertEqual((status, headers['Content-Length'], body), (200, '10', b''))
         self.assertIn('must-revalidate', self.request('/latest')[1]['Cache-Control'])
 
+    def test_private_firmware(self):
+        directory = Path(self.temp.name) / 'public/firmware'
+        directory.mkdir()
+        (directory / 'kernel.img').write_bytes(b'private firmware')
+        self.assertEqual(self.request('/firmware/kernel.img')[0], 403)
+        self.assertEqual(self.request('/firmware/kernel.img', 'HEAD')[0], 403)
+        self.server.firmware_clients = frozenset({'127.0.0.1'})
+        status, headers, body = self.request('/firmware/kernel.img')
+        self.assertEqual((status, body), (200, b'private firmware'))
+        self.assertEqual(headers['Cache-Control'], 'no-store')
+
     def test_ranges(self):
         for value, content in [('bytes=2-4', b'234'), ('bytes=7-', b'789'), ('bytes=-3', b'789'), ('bytes=7-99', b'789')]:
             status, headers, body = self.request('/objects/sample', headers={'Range': value})

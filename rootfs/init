@@ -26,9 +26,25 @@ mount -t devtmpfs devtmpfs /dev             2>/dev/null
 mount -t tmpfs    tmpfs    /run             2>/dev/null
 mount -t tmpfs    tmpfs    /tmp             2>/dev/null
 
-# Reserve the bounded, volatile RPK workspace; failure never blocks base boot.
-if [ -x /usr/bin/rpk ]; then
-	/usr/bin/rpk --prepare-ram || echo "init: RPK RAM workspace unavailable; base boot continues"
+# Explicit recovery mode: leave NAND and services untouched for manual migration.
+for arg in $(cat /proc/cmdline); do
+ if [ "$arg" = maintenance=1 ]; then
+  echo 'init: maintenance console; storage and services have not been started'
+  exec setsid -c /bin/sh -l 0<>/dev/console 1>&0 2>&0
+ fi
+done
+
+# Restore confirmed configuration before any network or management service starts.
+if [ -e /etc/persistent-config-required ]; then
+ if ! /bin/sh /sbin/config-storage-init; then
+  echo 'init: confirmed configuration recovery failed; services remain stopped'
+  exec setsid -c /bin/sh -l 0<>/dev/console 1>&0 2>&0
+ fi
+fi
+
+# Mount the persistent package store, or a bounded RAM workspace for trials.
+if [ -x /usr/bin/xpkg ]; then
+	/usr/bin/xpkg --prepare-ram || echo "init: XPKG workspace unavailable; base boot continues"
 fi
 mkdir -p /dev/pts /run/service /run/s6-rc /var/log
 mount -t devpts   devpts   /dev/pts         2>/dev/null
@@ -38,7 +54,15 @@ if [ -w /sys/bus/platform/devices/boot-leds/userspace_ready ]; then
 	echo 1 > /sys/bus/platform/devices/boot-leds/userspace_ready
 fi
 
-hostname rtl9607c
+if [ -f /etc/hostname ]; then
+ hostname "$(cat /etc/hostname)"
+else
+ hostname rtl9607c
+fi
+if [ -f /etc/timezone ]; then
+ zone=$(cat /etc/timezone)
+ case "$zone" in UTC|Asia/Kolkata|Europe/London) ln -sf "/usr/share/zoneinfo/$zone" /etc/localtime ;; esac
+fi
 
 # --- quiet the serial console ---
 # The Realtek switch and WiFi drivers are relentlessly chatty at KERN_INFO/WARN

@@ -1,5 +1,8 @@
 #!/bin/sh
 if [ -e /run/router-mgmt/disabled ]; then exec sleep 2147483647; fi
+if [ -e /etc/persistent-config-required ]; then
+    while [ ! -e /run/router-mgmt/config-restored ]; do sleep 0.1; done
+fi
 # Keep the IPC preflight local to management, independent of network startup.
 if ! /usr/sbin/mgmtd --boot-check; then
     mkdir -p /run/router-mgmt

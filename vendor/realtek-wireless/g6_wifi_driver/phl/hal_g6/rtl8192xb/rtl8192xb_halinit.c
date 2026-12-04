@@ -17,6 +17,76 @@
 #include "../hal_api.h"
 #include "rtl8192xb_hal.h"
 
+#if defined(CONFIG_RTL9607C) && defined(CONFIG_FW_LOADER) && defined(PHL_FEATURE_AP)
+#include <linux/firmware.h>
+#include <linux/errno.h>
+#include <linux/preempt.h>
+#include <linux/irqflags.h>
+#include "../mac/fw_ax/rtl8192xb/hal8192xb_fw.h"
+MODULE_FIRMWARE("realtek/rtl8192xb/RTL8192XBfw_ap_u1.bin");
+MODULE_FIRMWARE("realtek/rtl8192xb/RTL8192XBfw_ap_u2.bin");
+
+/* Return 1 only when the optional external image is absent. Existing internal
+ * firmware remains a recovery fallback during the bundle migration.
+ */
+static int bsp_ap_firmware_8192xb(struct hal_info_t *hal,
+                                struct rtw_fw_info_t *info)
+{
+    const struct firmware *fw;
+    const char *name;
+    const u8 *reference;
+    u32 size;
+    int err;
+
+    /* Firmware requests and allocation may sleep. Recovery in atomic context
+     * must retain the resident firmware path.
+     */
+    if (in_atomic() || irqs_disabled())
+        return 1;
+    switch (hal->hal_com->cv) {
+#if defined(MAC_FW_8192XB_U1) && defined(MAC_FW_CATEGORY_AP)
+    case CAV:
+        name = "realtek/rtl8192xb/RTL8192XBfw_ap_u1.bin";
+        reference = array_8192xb_u1_ap;
+        size = sizeof(array_8192xb_u1_ap);
+        break;
+#endif
+#if defined(MAC_FW_8192XB_U2) && defined(MAC_FW_CATEGORY_AP)
+    case CBV:
+        name = "realtek/rtl8192xb/RTL8192XBfw_ap_u2.bin";
+        reference = array_8192xb_u2_ap;
+        size = sizeof(array_8192xb_u2_ap);
+        break;
+#endif
+    default:
+        return 1;
+    }
+    err = request_firmware_direct(&fw, name, NULL);
+    if (err)
+        return err == -ENOENT ? 1 : err;
+    if (fw->size != size || size > RTW_MAX_FW_SIZE ||
+        memcmp(fw->data, reference, size)) {
+        release_firmware(fw);
+        return -EINVAL;
+    }
+    if (!info->ram_buff)
+        info->ram_buff = hal_mem_alloc(hal->hal_com, RTW_MAX_FW_SIZE);
+    if (!info->ram_buff) {
+        release_firmware(fw);
+        return -ENOMEM;
+    }
+    /* ram_buff is owned/freed by the existing HAL lifecycle, including reset.
+     * No pointer into the firmware loader allocation escapes this function.
+     */
+    memcpy(info->ram_buff, fw->data, size);
+    info->ram_size = size;
+    info->fw_src = RTW_FW_SRC_EXTNAL;
+    printk(KERN_INFO "rtl8192xb: loaded paired BSP firmware %s\n", name);
+    release_firmware(fw);
+    return 0;
+}
+#endif
+
 
 void init_hal_spec_8192xb(struct rtw_phl_com_t *phl_com,
 					struct hal_info_t *hal)
@@ -412,6 +482,19 @@ enum rtw_hal_status hal_cfg_fw_8192xb(struct rtw_phl_com_t *phl_com,
 
 	fw_info->fw_en = false;
 
+#if defined(CONFIG_RTL9607C) && defined(CONFIG_FW_LOADER) && defined(PHL_FEATURE_AP)
+    if (fw_type == RTW_FW_AP && fw_cap->fw_src == RTW_FW_SRC_INTNAL &&
+        fw_cap->dlram_en && !fw_cap->dlrom_en) {
+        int ret = bsp_ap_firmware_8192xb(hal, fw_info);
+        if (ret < 0) {
+            printk(KERN_ERR "rtl8192xb: BSP firmware rejected: %d\n", ret);
+            goto init_fw_fail;
+        }
+        if (!ret)
+            goto bsp_fw_ready;
+    }
+#endif
+
 	if (!fw_cap->dlram_en)
 		return hstatus;
 
@@ -461,6 +544,9 @@ enum rtw_hal_status hal_cfg_fw_8192xb(struct rtw_phl_com_t *phl_com,
 		goto init_fw_fail;
 	}
 
+#if defined(CONFIG_RTL9607C) && defined(CONFIG_FW_LOADER) && defined(PHL_FEATURE_AP)
+bsp_fw_ready:
+#endif
 	fw_info->fw_type = fw_type;
 	fw_info->fw_en = true;
 	fw_info->dlram_en = fw_cap->dlram_en;

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Real HTTP, Ed25519 and replay tests in an isolated temporary RAM root."""
 import ctypes as C
+import os
 import hashlib
 import http.server
 from pathlib import Path
@@ -51,8 +52,8 @@ int rpk_transaction_sync(const char *const *p,unsigned np,const char *const *r,u
 '''
     (d / 'stub.c').write_text(stub)
     subprocess.run(['cc', '-std=c11', '-Wall', '-Wextra', '-Werror', '-shared', '-fPIC',
-        '-I' + str(HERE), '-DRPK_SYNC_UID=getuid()', f'-DRPK_SYNC_ROOT="{ram}"', f'-DRPK_REPOSITORY_CONFIG="{d}/repository.conf"',
-        *[str(HERE / x) for x in ['sync.c', 'repository.c', 'trust.c', 'metadata.c']], str(d / 'stub.c'),
+        f'-DRPK_WGET_PATH="{os.environ.get("RPK_TEST_WGET", "/usr/bin/wget")}"', '-I' + str(HERE), '-DRPK_SYNC_UID=getuid()', f'-DRPK_SYNC_ROOT="{ram}"', f'-DRPK_REPOSITORY_CONFIG="{d}/repository.conf"',
+        *[str(HERE / x) for x in ['sync.c', 'security.c', 'repository.c', 'trust.c', 'metadata.c']], str(d / 'stub.c'),
         '-lcrypto', '-o', str(d / 'test.so')], check=True)
     lib = C.CDLL(str(d / 'test.so'))
     lib.rpk_sync.argtypes = [C.c_int, C.POINTER(C.c_char_p), C.c_uint, C.c_int, C.c_char_p, C.c_uint]
@@ -77,5 +78,16 @@ int rpk_transaction_sync(const char *const *p,unsigned np,const char *const *r,u
     assert run(2) == -1
     assert C.c_int.in_dll(lib, 'calls').value == 1
     assert not list((ram / 'cache').iterdir())
+    snapshot(4)
+    accepted = ram / 'snapshot.accepted'
+    accepted.write_bytes(b'x' * 256)
+    assert run(1) == -1 and accepted.stat().st_size == 256
+    accepted.unlink()
+    accepted.symlink_to(d / 'missing')
+    assert run(1) == -1 and accepted.is_symlink()
+    accepted.unlink()
+    override = ram / 'repository.conf'
+    override.write_bytes(b'x' * 2049)
+    assert run(1) == -1 and not accepted.exists()
     server.shutdown()
 print('sync HTTP authentication/replay tests passed')

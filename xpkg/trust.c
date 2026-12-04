@@ -2,6 +2,7 @@
 #define _GNU_SOURCE
 #include "trust.h"
 #include "rpk.h"
+#include "memory.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <openssl/evp.h>
@@ -57,10 +58,7 @@ static int readfile(const char *path, size_t bound, unsigned char **out,
   if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size <= 0 ||
       (uint64_t)st.st_size > bound)
     goto done;
-  struct sysinfo memory;
-  if (sysinfo(&memory) ||
-      ((uint64_t)memory.freeram + memory.bufferram) * memory.mem_unit <
-          (uint64_t)st.st_size + 16u * 1024u * 1024u)
+  if (rpk_memory_available() < (uint64_t)st.st_size + 16u * 1024u * 1024u)
     goto done;
   b = malloc((size_t)st.st_size + 64);
   if (!b)
@@ -202,21 +200,38 @@ out:
   return rc ? fail(e, en, "root authorization invalid, expired, or rolled back")
             : 0;
 }
-int rpk_verify_local(const struct rpk_trust *t, const char *p, const char *sp,
-                     char *e, unsigned en) {
+static int verify_file(const struct rpk_trust *t, const char *p, const char *sp,
+                     char *e, unsigned en, const char *role, const char *domain, size_t maximum) {
   unsigned char sig[64], *b = NULL;
   char id[33];
   size_t n;
   const unsigned char *key;
   int rc = -1;
-  if (signature(sp, id, sig) || (key = signer(t, id, "package")) == NULL ||
-      readfile(p, RPK_MAX_ARCHIVE_BYTES, &b, &n))
+  if (signature(sp, id, sig) || (key = signer(t, id, role)) == NULL ||
+      readfile(p, maximum, &b, &n))
     goto out;
-  rc = verify(key, "RPK-PACKAGE-v1\n", b, n, sig);
+  rc = verify(key, domain, b, n, sig);
 out:
   free(b);
-  return rc ? fail(e, en, "package signature invalid or signer unauthorized")
+  return rc ? fail(e, en, "signature invalid or signer unauthorized")
             : 0;
+}
+int rpk_verify_local(const struct rpk_trust *trust, const char *path,
+                     const char *signature, char *error, unsigned size) {
+  int result = verify_file(trust,path,signature,error,size,"package",
+                           "RPK-PACKAGE-v1\n",RPK_MAX_ARCHIVE_BYTES);
+  return result ? fail(error,size,"package signature invalid or signer unauthorized") : 0;
+}
+int rpk_verify_layout_manifest(const struct rpk_trust *trust, const char *path,
+                               const char *signature, char *error, unsigned size) {
+  return verify_file(trust,path,signature,error,size,"firmware",
+                     "XPKG-LAYOUT-v1\n",RPK_MAX_METADATA);
+}
+int rpk_verify_firmware_manifest(const struct rpk_trust *trust, const char *path,
+                                const char *signature, char *error, unsigned size) {
+  int result = verify_file(trust,path,signature,error,size,"firmware",
+                           "RPK-FIRMWARE-v1\n",RPK_MAX_METADATA);
+  return result ? fail(error,size,"firmware signature invalid or signer unauthorized") : 0;
 }
 int rpk_snapshot_load(const struct rpk_trust *t, const char *p, const char *sp,
                       uint64_t old, uint64_t now, struct rpk_snapshot *o,

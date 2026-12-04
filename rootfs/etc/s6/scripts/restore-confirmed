@@ -1,0 +1,21 @@
+#!/bin/sh
+set -eu
+if [ -e /etc/persistent-config-required ]; then
+ # Configure interfaces before replay, keeping dependent services stopped.
+ s6-rc -l /run/s6-rc/live -u change ethernet
+ /usr/sbin/mgmtd --restore-uplink
+ # Keep WAN management and all forwarding closed while the rest is replayed.
+ /bin/sh /etc/s6/scripts/wan-boot-guard
+ s6-rc -l /run/s6-rc/live -u change wan
+ /usr/sbin/config-store --start-uplink
+ : > /run/router-mgmt/boot-replay
+ s6-rc -l /run/s6-rc/live -u change nat
+ /usr/sbin/mgmtd --restore-config
+ /usr/sbin/config-store --forwarding-ready
+ rm /run/router-mgmt/boot-replay
+fi
+mkdir -p /run/router-mgmt
+: > /run/router-mgmt/config-restored
+
+# A local event releases Tailscale only after confirmed preferences/policy exist.
+/usr/sbin/mgmtd --network-ready

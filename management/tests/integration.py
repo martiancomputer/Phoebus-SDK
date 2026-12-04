@@ -17,7 +17,7 @@ import time
 
 SOURCE = Path(__file__).resolve().parents[1]
 EXEC = Path(os.environ.get('MGMT_TEST_BINARY', SOURCE / 'out/host/management-runtime'))
-WORKER = SOURCE / 'out/host/kdf-worker'
+WORKER = EXEC.parent / 'kdf-worker'
 TEST_PASSWORD = 'synthetic-test-only-password'
 
 
@@ -93,13 +93,35 @@ with tempfile.TemporaryDirectory(prefix='mgmt-') as tmp:
         bootstrap = subprocess.run([str(EXEC), 'mgmtctl', 'password'], input=(TEST_PASSWORD+'\n')*2,
                                    text=True, env=env, capture_output=True, timeout=28)
         assert bootstrap.returncode == 0, bootstrap.stderr
-        assert 'RAM-only verifier installed' in bootstrap.stdout
+        assert 'Password verifier installed' in bootstrap.stdout
         status, _, page = call('/')
         assert status == 200 and b'RAM-ONLY' in page
         for asset in ('app.js','monitor.js','admin.js','style.css','login.css'):
             status, headers, body = call('/'+asset)
             assert status == 200 and body == (SOURCE/'ui'/asset).read_bytes(), asset
             assert int(headers['Content-Length']) == len(body)
+        # Only complete, immutable UI bundles replace the base presentation.
+        package = root/'run/rpk/store'/('a'*64)/'usr/local/share/router-mgmt'
+        package.mkdir(parents=True)
+        projection = root/'run/rpk/share/router-mgmt'
+        projection.mkdir(parents=True)
+        names = ('index.html','app.js','monitor.js','admin.js','style.css','login.css')
+        for asset in names:
+            (package/asset).write_bytes((SOURCE/'ui'/asset).read_bytes()+b'\n/* packaged UI */')
+            (projection/asset).symlink_to(package/asset)
+        assert call('/style.css')[2] == (SOURCE/'ui/style.css').read_bytes()
+        (root/'run/rpk/current').symlink_to('generations/'+('b'*64))
+        (root/'run/xpkg').mkdir()
+        (root/'run/xpkg/ui-generation').write_text('generations/'+('b'*64)+'\n')
+        assert call('/style.css')[2].endswith(b'/* packaged UI */')
+        (projection/'login.css').unlink()
+        assert call('/style.css')[2] == (SOURCE/'ui/style.css').read_bytes()
+        (projection/'login.css').symlink_to(package/'login.css')
+        (projection/'app.js').unlink()
+        (projection/'app.js').symlink_to(root/'etc/passwd')
+        assert call('/style.css')[2] == (SOURCE/'ui/style.css').read_bytes()
+        for asset in names:
+            (projection/asset).unlink()
         stale_cookie = 'sid=' + 'stale-cookie-' * 8
         assert call('/', cookie=stale_cookie)[0] == 200
         assert call('/app.js', cookie=stale_cookie)[0] == 200
@@ -295,6 +317,54 @@ with tempfile.TemporaryDirectory(prefix='mgmt-') as tmp:
         queued_old.close()
         print('PASS HOST: queued verification does not reuse a replaced credential verifier')
         print('PASS HOST: one active + one waiting, HTTP third-slot rejection, queue cancellation, worker cancellation/reaping, 12-second timeout/reaping, recovery')
+        # Persistent mode enables the authenticated password-change endpoint.
+        # The host fixture exercises protocol and worker sequencing; physical
+        # credential durability is validated separately on the target device.
+        (root/'etc/persistent-config-required').touch()
+        os.kill(roster()['authd'], signal.SIGKILL)
+        wait_for(lambda: 'authd' not in roster())
+        status, headers, session = call('/api/v1/auth/login', 'POST', {'password':new_password})
+        assert status == 200, session
+        password_cookie = headers['Set-Cookie'].split(';',1)[0]
+        password_csrf = session['csrf_token']
+        changed_password = 'persisted-synthetic-test-password'
+        denied = call('/api/v1/auth/password','PUT',
+            {'current_password':'incorrect-test-password','new_password':changed_password},
+            password_cookie,password_csrf)
+        assert denied[0] == 401, denied
+        changed = call('/api/v1/auth/password','PUT',
+            {'current_password':new_password,'new_password':changed_password},
+            password_cookie,password_csrf)
+        assert changed[0] == 200 and changed[2]['persistent'] is True, changed
+        assert call('/api/v1/auth/session',cookie=password_cookie)[0] == 401
+        for password, expected, source in [(new_password,401,'198.51.100.80'),
+                                            (changed_password,200,'198.51.100.81')]:
+            with socket.socket(socket.AF_UNIX,socket.SOCK_SEQPACKET) as check:
+                check.settimeout(5)
+                check.connect(str(root/'run/router-mgmt/authd/control.sock'))
+                check.send(json.dumps({'version':1,'request_id':'changed-password',
+                    'op':'auth.login','payload':{'password':password,'source':source}}).encode())
+                assert json.loads(check.recv(16384))['status'] == expected
+        print('PASS HOST: current-password verification, isolated replacement KDF, old-password rejection and session revocation')
+        # Password replacement has two bounded KDF stages. A slow first stage
+        # must return its explicit failure instead of losing the HTTP request
+        # to the ordinary three-second read deadline.
+        os.kill(roster()['authd'], signal.SIGKILL)
+        wait_for(lambda: 'authd' not in roster())
+        status, headers, session = call('/api/v1/auth/login','POST',{'password':changed_password})
+        assert status == 200
+        password_cookie = headers['Set-Cookie'].split(';',1)[0]
+        password_csrf = session['csrf_token']
+        choose_worker(root/'hang-worker')
+        started = time.monotonic()
+        unavailable = call('/api/v1/auth/password','PUT',
+            {'current_password':changed_password,'new_password':'another-synthetic-password'},
+            password_cookie,password_csrf)
+        assert unavailable[0] == 503, unavailable
+        assert 10.5 < time.monotonic()-started < 15
+        choose_worker(WORKER)
+        print('PASS HOST: slow password verification retains its HTTP response and bounded worker deadline')
+
         bench = subprocess.run([str(EXEC), 'mgmt-bench', '1'], env=env, text=True, capture_output=True, timeout=5)
         assert bench.returncode == 0
         records = [json.loads(line) for line in bench.stdout.splitlines()]

@@ -13,7 +13,7 @@ with tempfile.TemporaryDirectory() as td:
  subprocess.run(['cc','-shared','-fPIC','-std=c11','-Wall','-Wextra','-Werror',str(HERE/'trust.c'),str(HERE/'metadata.c'),'-lcrypto','-o',str(d/'test.so')],check=True)
  lib=C.CDLL(str(d/'test.so'))
  err=C.create_string_buffer(256); trust=C.create_string_buffer(8192); snapshot=C.create_string_buffer(65536); pkg=C.create_string_buffer(32768)
- root=Ed25519PrivateKey.generate(); package=Ed25519PrivateKey.generate(); repo=Ed25519PrivateKey.generate()
+ root=Ed25519PrivateKey.generate(); package=Ed25519PrivateKey.generate(); repo=Ed25519PrivateKey.generate(); firmware=Ed25519PrivateKey.generate()
  def pub(k): return k.public_key().public_bytes(Encoding.Raw,PublicFormat.Raw).hex()
  def write(name,data):
   (d/name).write_bytes(data); return str(d/name).encode()
@@ -22,13 +22,21 @@ with tempfile.TemporaryDirectory() as td:
   sig=write(name+'.sig',f'RPK-SIG-1 {keyid} {k.sign(domain+data).hex()}\n'.encode())
   return path,sig
  def auth(seq=1,state='active',p=package):
-  text=f'RPK-AUTH-1\nsequence {seq}\nexpires 9999999999\nkey pkg package {pub(p)} {state}\nkey repo repository {pub(repo)} active\n'.encode()
+  text=f'RPK-AUTH-1\nsequence {seq}\nexpires 9999999999\nkey pkg package {pub(p)} {state}\nkey repo repository {pub(repo)} active\nkey fw firmware {pub(firmware)} active\n'.encode()
   return signed('auth',text,root,'root',b'RPK-AUTH-v1\n')
  lib.rpk_trust_load.argtypes=[C.c_char_p,C.c_char_p,C.c_char_p,C.c_uint64,C.c_uint64,C.c_void_p,C.c_void_p,C.c_uint]
  lib.rpk_verify_local.argtypes=[C.c_void_p,C.c_char_p,C.c_char_p,C.c_void_p,C.c_uint]
  lib.rpk_snapshot_load.argtypes=[C.c_void_p,C.c_char_p,C.c_char_p,C.c_uint64,C.c_uint64,C.c_void_p,C.c_void_p,C.c_uint]
  def load(paths,old=0,time=0):return lib.rpk_trust_load(pub(root).encode(),*paths,old,time,trust,err,256)
  assert load(auth())==0
+ lib.rpk_verify_firmware_manifest.argtypes=[C.c_void_p,C.c_char_p,C.c_char_p,C.c_void_p,C.c_uint]
+ fm,fs=signed('firmware',b'firmware manifest',firmware,'fw',b'RPK-FIRMWARE-v1\n')
+ assert lib.rpk_verify_firmware_manifest(trust,fm,fs,err,256)==0
+ fm,fs=signed('firmware',b'firmware manifest',package,'pkg',b'RPK-FIRMWARE-v1\n')
+ assert lib.rpk_verify_firmware_manifest(trust,fm,fs,err,256)!=0
+ fm,fs=signed('firmware',b'firmware manifest',firmware,'fw',b'RPK-PACKAGE-v1\n')
+ assert lib.rpk_verify_firmware_manifest(trust,fm,fs,err,256)!=0
+
  a,s=signed('archive',b'archive bytes',package,'pkg',b'RPK-PACKAGE-v1\n')
  assert lib.rpk_verify_local(trust,a,s,err,256)==0
  (d/'archive').write_bytes(b'archive bytez')

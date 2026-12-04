@@ -37,6 +37,9 @@ struct rpk_snapshot {
 int rpk_trust_load(const char *root_hex, const char *authorization,
                    const char *signature, uint64_t previous_sequence,
                    uint64_t trusted_time, struct rpk_trust *, char *, unsigned);
+int rpk_verify_layout_manifest(const struct rpk_trust *, const char *, const char *, char *, unsigned);
+int rpk_verify_firmware_manifest(const struct rpk_trust *, const char *,
+                                  const char *, char *, unsigned);
 int rpk_verify_local(const struct rpk_trust *, const char *archive,
                      const char *signature, char *, unsigned);
 /* Snapshot body: RPK-SNAPSHOT-1 LF; sequence N LF; expires N LF;

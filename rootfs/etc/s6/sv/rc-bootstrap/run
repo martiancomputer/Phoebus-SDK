@@ -11,18 +11,20 @@ LIVE=/run/s6-rc/live
 
 if [ -d "$COMPILED" ]; then
 	s6-rc-init -c "$COMPILED" -l "$LIVE" /run/service && \
+        /bin/sh /etc/s6/scripts/restore-confirmed && \
 	s6-rc -l "$LIVE" -u change ok-all && \
+	/usr/sbin/config-store --start-services && \
 	echo "s6-rc: bundle ok-all up" || \
 	echo "s6-rc: bringup FAILED (console still available)"
 else
 	echo "s6-rc: no compiled DB at $COMPILED (skipping)"
 fi
 
-# RPK is a one-shot verifier/integration command, never a resident daemon.
+# XPKG is a one-shot verifier/integration command, never a resident daemon.
 # Missing or invalid RAM state leaves all base services running. No /data or
 # flash setup is performed by the RAM-boot integration.
-if [ -x /usr/bin/rpk ]; then
-	/usr/bin/rpk boot-services || echo "rpk: add-on services unavailable; base services continue"
+if [ -x /usr/bin/xpkg ]; then
+	/usr/bin/xpkg boot-services || echo "xpkg: add-on services unavailable; base services continue"
 fi
 
 # one-shot: stop respawning

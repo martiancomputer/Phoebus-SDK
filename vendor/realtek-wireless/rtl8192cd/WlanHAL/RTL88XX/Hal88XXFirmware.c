@@ -22,6 +22,14 @@ Major Change History:
 #include "halmac_fw_info.h"
 #endif
 
+#if defined(CONFIG_RTL9607C) && defined(CONFIG_FW_LOADER)
+#include <linux/firmware.h>
+#include <linux/errno.h>
+#include <linux/preempt.h>
+#include <linux/irqflags.h>
+MODULE_FIRMWARE("realtek/rtl8192f/rtl8192f-ap.bin");
+#endif
+
 #if (IS_RTL8881A_SERIES || IS_RTL8192E_SERIES || IS_RTL8814A_SERIES || IS_RTL8197F_SERIES || IS_RTL8822B_SERIES || IS_RTL8821C_SERIES || IS_RTL8822C_SERIES || IS_RTL8812F_SERIES)
 // c2h callback function register here
 struct cmdobj	HalC2Hcmds[] = 
@@ -900,7 +908,9 @@ VerifyDownloadStatus88XX(
 
 static BOOLEAN
 LoadFirmware88XX(
-    IN  HAL_PADAPTER    Adapter
+    IN  HAL_PADAPTER    Adapter,
+    IN  pu1Byte image,
+    IN  u4Byte image_size
 )
 {
     pu1Byte     pFWRealStart;
@@ -911,7 +921,7 @@ LoadFirmware88XX(
     
     RT_TRACE_F(COMP_INIT, DBG_LOUD, ("\n"));
 
-    GET_HAL_INTERFACE(Adapter)->GetHwRegHandler(Adapter, HW_VAR_FWFILE_START, (pu1Byte)&pFWRealStart);
+    pFWRealStart = image;
 	// get firmware info
 #ifdef _BIG_ENDIAN_
     Adapter->pshare->fw_signature	= le16_to_cpu(*(unsigned short *)pFWRealStart);
@@ -929,7 +939,7 @@ LoadFirmware88XX(
 	Adapter->pshare->fw_date_minute	= *(pFWRealStart+11);
     pFWRealStart += RT_FIRMWARE_HDR_SIZE;
 
-    GET_HAL_INTERFACE(Adapter)->GetHwRegHandler(Adapter, HW_VAR_FWFILE_SIZE, (pu1Byte)&FWRealLen);
+    FWRealLen = image_size;
     FWRealLen -= RT_FIRMWARE_HDR_SIZE;
 
     DownloadFWInit88XX(Adapter);
@@ -1008,12 +1018,53 @@ InitFirmware88XX(
     u4Byte              dwnRetry    = DOWNLOAD_FIRMWARE_RETRY_TIMES;
     BOOLEAN             bfwStatus   = _FALSE;
 
+    pu1Byte image;
+    u4Byte image_size;
+#if defined(CONFIG_RTL9607C) && defined(CONFIG_FW_LOADER)
+    const struct firmware *firmware = NULL;
+    int firmware_error;
+#endif
+
+    pHalData->bFWReady = _FALSE;
+    GET_HAL_INTERFACE(Adapter)->GetHwRegHandler(Adapter, HW_VAR_FWFILE_START, (pu1Byte)&image);
+    GET_HAL_INTERFACE(Adapter)->GetHwRegHandler(Adapter, HW_VAR_FWFILE_SIZE, (pu1Byte)&image_size);
+    if (!image || image_size < RT_FIRMWARE_HDR_SIZE)
+        return RT_STATUS_FAILURE;
+#if defined(CONFIG_RTL9607C) && defined(CONFIG_FW_LOADER)
+    /* Recovery may run with interrupts/preemption disabled. Keep the existing
+     * resident image in those contexts; the firmware API may sleep.
+     */
+    if (IS_HARDWARE_TYPE_8192F(Adapter) && !in_atomic() && !irqs_disabled()) {
+        firmware_error = request_firmware_direct(&firmware,
+            "realtek/rtl8192f/rtl8192f-ap.bin", NULL);
+        if (!firmware_error) {
+            /* This BSP release accepts only its matching vendor image.
+             * A firmware revision change must update the paired driver build.
+             */
+            if (firmware->size != image_size ||
+                memcmp(firmware->data, image, image_size)) {
+                printk(KERN_ERR "rtl8192f: incompatible BSP firmware\n");
+                release_firmware(firmware);
+                return RT_STATUS_FAILURE;
+            }
+            image = (pu1Byte)firmware->data;
+            printk(KERN_INFO "rtl8192f: loaded paired BSP firmware\n");
+        } else if (firmware_error != -ENOENT) {
+            printk(KERN_ERR "rtl8192f: firmware read failed: %d\n", firmware_error);
+            return RT_STATUS_FAILURE;
+        }
+    }
+#endif
+    /* Header metadata keeps its existing permanent backing allocation. */
     ReadFwHdr88XX(Adapter);
 
     while(dwnRetry-- && !bfwStatus) {
-        bfwStatus = LoadFirmware88XX(Adapter);
+        bfwStatus = LoadFirmware88XX(Adapter, image, image_size);
     }
 
+#if defined(CONFIG_RTL9607C) && defined(CONFIG_FW_LOADER)
+    release_firmware(firmware);
+#endif
     if ( _TRUE == bfwStatus ) {
         RT_TRACE_F(COMP_INIT, DBG_WARNING, ("LoadFirmware88XX is Successful\n"));
         pHalData->bFWReady = _TRUE;

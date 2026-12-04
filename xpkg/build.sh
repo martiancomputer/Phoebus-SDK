@@ -46,10 +46,13 @@ if [ ! -f "$PREFIX/lib/libarchive.a" ]; then
         make install)
 fi
 "$HERE/build-crypto.sh"
-make -C "$HERE" OUT="$BSP/build/rpk/target" CC="${CROSS_COMPILE}gcc" \
+make -C "$HERE" OUT="$BSP/build/xpkg/target" CC="${CROSS_COMPILE}gcc" \
     CPPFLAGS="-I$BSP/build/userspace/staging/include -I$PREFIX/include -D_FILE_OFFSET_BITS=64 -D_TIME_BITS=64" \
     LIBS="$PREFIX/lib/libarchive.a $PREFIX/lib/libzstd.a $WORK/crypto-staging/lib/libcrypto.a -ldl -lpthread -latomic"
-"${CROSS_COMPILE}strip" "$BSP/build/rpk/target/rpk"
+"${CROSS_COMPILE}strip" "$BSP/build/xpkg/target/xpkg"
+# Compatibility output for older BSP integrations; no duplicate implementation.
+mkdir -p "$BSP/build/rpk/target"
+ln -sfn ../../xpkg/target/xpkg "$BSP/build/rpk/target/rpk"
 
-SIZE=$(wc -c < "$BSP/build/rpk/target/rpk")
-[ "$SIZE" -lt 4194304 ] || { echo 'RPK exceeds the 4 MiB executable ceiling' >&2; exit 1; }
+SIZE=$(wc -c < "$BSP/build/xpkg/target/xpkg")
+[ "$SIZE" -lt 4194304 ] || { echo 'XPKG exceeds the 4 MiB executable ceiling' >&2; exit 1; }

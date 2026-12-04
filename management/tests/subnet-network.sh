@@ -10,7 +10,7 @@ export TEST_IPTABLES=$(command -v iptables) TEST_IP6TABLES=$(command -v ip6table
 export TEST_RESTORE=$(command -v iptables-restore) TEST_RESTORE6=$(command -v ip6tables-restore)
 cc -std=c11 -D_GNU_SOURCE -D_FILE_OFFSET_BITS=64 -D_TIME_BITS=64 -Os \
  -ffunction-sections -fdata-sections -Wall -Wextra -Werror \
- "$ROOT/tests/subnet-network.c" "$ROOT/common.c" "$ROOT/platform.c" "$ROOT/settings.c" \
+ "$ROOT/tests/subnet-network.c" "$ROOT/common.c" "$ROOT/config-store.c" "$ROOT/platform.c" "$ROOT/settings.c" \
  "$ROOT/policy.c" "$ROOT/wireless.c" "$ROOT/vpn.c" "$ROOT/administration.c" \
  "$ROOT/terminal.c" "$ROOT/tailscale.c" "$ROOT/wifi.c" \
  -Wl,--gc-sections,--wrap=platform_run,--wrap=tailscale_peerapi_endpoint -lcrypto -o "$OUTPUT/subnet-network"

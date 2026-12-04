@@ -99,13 +99,13 @@ int ctl_main(int argc, char **argv) {
   }
   if (argc != 2 || strcmp(argv[1], "password")) {
     fprintf(stderr,
-            "usage: mgmtctl status|fingerprint|password\nRAM trial passwords "
+            "usage: mgmtctl status|fingerprint|password\nManagement passwords "
             "are entered on stdin, never argv or environment.\n");
     return 2;
   }
   char first[MGMT_PASSWORD_MAX + 1] = {0}, second[MGMT_PASSWORD_MAX + 1] = {0};
   int n = password_input(
-      "New RAM-only management password (12–256 UTF-8 bytes): ", first,
+      "New management password (12–256 UTF-8 bytes): ", first,
       sizeof(first));
   if (n < 0) {
     explicit_bzero(first, sizeof(first));
@@ -153,11 +153,11 @@ int ctl_main(int argc, char **argv) {
   if (status != 200) {
     fprintf(
         stderr,
-        "RAM credential provisioning failed; no durable success was claimed\n");
+        "Credential update failed; no durable success was claimed\n");
     return 1;
   }
-  puts("RAM-only verifier installed. All prior management sessions revoked. "
-       "Reboot discards this password.");
+  puts("Password verifier installed. All prior management sessions revoked. "
+       "Persistence follows the active firmware storage mode.");
   return 0;
 }
 struct observed {

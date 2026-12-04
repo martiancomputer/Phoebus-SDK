@@ -16056,7 +16056,10 @@ int rtl8192cd_ioctl(struct net_device *dev, struct ifreq *ifr, int cmd)
 	/*cfg p2p cfg p2p*/
 #endif
 	case RTL8192CD_IOCTL_SET_MIB:
-		CTRL_LEN_CHECK(sizeof_tmpbuf,wrq->u.data.length);
+		if (!wrq->u.data.length || wrq->u.data.length >= sizeof_tmpbuf) {
+			ret = -EINVAL;
+			break;
+		}
 		if (ioctl_copy_from_user(tmpbuf, (void *)wrq->u.data.pointer, wrq->u.data.length))
 			break;
 		tmpbuf[wrq->u.data.length] = '\0';
@@ -16064,9 +16067,14 @@ int rtl8192cd_ioctl(struct net_device *dev, struct ifreq *ifr, int cmd)
 		break;
 
 	case RTL8192CD_IOCTL_GET_MIB:
-		if ((wrq->u.data.length > sizeof_tmpbuf) ||
-			ioctl_copy_from_user(tmpbuf, (void *)wrq->u.data.pointer, wrq->u.data.length))
+		if (!wrq->u.data.length || wrq->u.data.length >= sizeof_tmpbuf) {
+			ret = -EINVAL;
 			break;
+		}
+		if (ioctl_copy_from_user(tmpbuf, (void *)wrq->u.data.pointer,
+					wrq->u.data.length))
+			break;
+		tmpbuf[wrq->u.data.length] = '\0';
 		i = get_mib(priv, tmpbuf);
 		if (i >= 0) {
 			if ((i > 0) && ioctl_copy_to_user((void *)wrq->u.data.pointer, tmpbuf, i))

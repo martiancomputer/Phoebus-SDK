@@ -1,4 +1,4 @@
 #!/bin/sh
 umask 077
 WAN=$(cat /run/wan_iface) || exit 1
-exec /usr/sbin/dhcpcd -B -6 -f /etc/dhcpcd-ui.conf "$WAN"
+exec /usr/libexec/wan-exec --interface "$WAN" -- /usr/sbin/dhcpcd -B -6 -f /etc/dhcpcd-ui.conf "$WAN"

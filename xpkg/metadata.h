@@ -28,5 +28,6 @@ int rpk_pkginfo_parse(const char *, size_t, struct rpk_package *, char *,
  * Symlinks hash literal target bytes and use target length as size. Targets
  * must be relative and resolve lexically within the package. */
 int rpk_mtree_verify(const char *root, const char *, size_t, char *, unsigned);
+int rpk_sha256_file_limit(const char *, uint64_t, char hex[65], uint64_t *, char *, unsigned);
 int rpk_sha256_file(const char *, char hex[65], uint64_t *, char *, unsigned);
 #endif

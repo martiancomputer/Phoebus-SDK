@@ -1,2 +1,2 @@
 #!/bin/sh
-exec /usr/sbin/gpio-daemon
+exec /sbin/service-config-start gpio-daemon /usr/sbin/gpio-daemon

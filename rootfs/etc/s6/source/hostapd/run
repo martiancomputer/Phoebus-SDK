@@ -1,4 +1,8 @@
 #!/bin/sh
+if ! /usr/sbin/config-store --bss-enabled hostapd; then
+ /bin/s6-svc -d /run/service/hostapd
+ exit 0
+fi
 # 5GHz AP on the RTL8832BR. Swap to hostapd-open.conf for un-encrypted debugging.
 /usr/sbin/gpioctl event wifi_5g starting || :
 read -r uptime _ < /proc/uptime

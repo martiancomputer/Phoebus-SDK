@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 #define _GNU_SOURCE
 #include "transaction.h"
+#include "security.h"
+#include "memory.h"
 #include "config.h"
 #include "elf.h"
 #include "planner.h"
@@ -88,6 +90,52 @@ static int sync_dir(const char *p) {
   int rc = fsync(fd);
   close(fd);
   return rc;
+}
+/* Files and every containing directory must reach storage before publication.
+ * FTW_PHYS never follows package symlinks into mutable configuration or /etc.
+ */
+static int sync_tree_entry(const char *path, const struct stat *st, int type,
+                            struct FTW *walk) {
+  (void)st; (void)walk;
+  if (type == FTW_SL) return 0;
+  if (type == FTW_DP) return sync_dir(path);
+  if (type != FTW_F) return -1;
+  int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+  if (fd < 0) return -1;
+  int result = fsync(fd);
+  close(fd);
+  return result;
+}
+static int sync_tree(const char *path) {
+  return nftw(path, sync_tree_entry, 16, FTW_DEPTH | FTW_PHYS);
+}
+/* Volatile publication prevents unverified persistent packages supplying the UI
+ * during the interval before boot-services revalidates their signatures/MTREE.
+ */
+static int publish_ui_generation(void) {
+  char generation[128], body[132];
+  ssize_t length = readlink(ROOT "/current", generation, sizeof(generation)-1);
+  if (length < 0) return errno == ENOENT ? 0 : -1;
+  generation[length] = 0;
+  if (strncmp(generation,"generations/",12) || strlen(generation+12)!=64) return -1;
+  for (const char *p=generation+12;*p;p++)
+    if (!strchr("0123456789abcdef",*p)) return -1;
+  if (mkdir("/run/xpkg",0755) && errno != EEXIST) return -1;
+  int dir = open("/run/xpkg",O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  struct stat st;
+  if (dir < 0) return -1;
+  if (fstat(dir,&st) || st.st_uid || (st.st_mode & 0022) || fchmod(dir,0755)) {close(dir);return -1;}
+  unlinkat(dir,".ui-generation-new",0);
+  int fd = openat(dir,".ui-generation-new",O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,0600);
+  if (fd < 0) {close(dir);return -1;}
+  int n = snprintf(body,sizeof(body),"%s\n",generation);
+  ssize_t wrote = write(fd,body,(size_t)n);
+  int result = wrote != n || fchmod(fd,0644) || fsync(fd);
+  if (close(fd)) result = 1;
+  if (!result && (renameat(dir,".ui-generation-new",dir,"ui-generation") || fsync(dir))) result = 1;
+  if (result) unlinkat(dir,".ui-generation-new",0);
+  close(dir);
+  return result ? -1 : 0;
 }
 static int remove_cb(const char *p, const struct stat *s, int type,
                      struct FTW *f) {
@@ -185,20 +233,24 @@ static int lock_writer(char *e, unsigned n) {
   return fd;
 }
 static int load_trust_locked(struct rpk_trust *trust, char *e, unsigned n) {
+  struct rpk_security_paths security;
+  if (rpk_security_prepare(ROOT, &security, e, n)) return -1;
   char key[128], old[128], digest[65];
   char authorization_path[256] = "/etc/rpk/authorization",
        signature_path[256] = "/etc/rpk/authorization.sig";
   char selected[128];
   ssize_t selected_length =
-      readlink(ROOT "/trust-current", selected, sizeof selected - 1);
+      readlink(security.current, selected, sizeof selected - 1);
+  if (selected_length < 0 && errno != ENOENT)
+    return fail(e, n, "active trust projection unreadable");
   if (selected_length > 0) {
     selected[selected_length] = 0;
     if (strncmp(selected, "trust/", 6) || !hexid(selected + 6))
       return fail(e, n, "invalid active trust projection");
     snprintf(authorization_path, sizeof authorization_path,
-             ROOT "/%s/authorization", selected);
+             "%s/%.70s/authorization", security.root, selected);
     snprintf(signature_path, sizeof signature_path,
-             ROOT "/%s/authorization.sig", selected);
+             "%s/%.70s/authorization.sig", security.root, selected);
   }
   uint64_t size, seq = 0, previous = 0;
   if (read_text("/etc/rpk/root.pub", key, sizeof key) < 0)
@@ -206,10 +258,14 @@ static int load_trust_locked(struct rpk_trust *trust, char *e, unsigned n) {
   key[strcspn(key, "\r\n")] = 0;
   if (rpk_sha256_file(authorization_path, digest, &size, e, n))
     return -1;
-  if (read_text(ROOT "/trust.accepted", old, sizeof old) > 0) {
-    char known[65];
-    if (sscanf(old, "%llu %64s", (unsigned long long *)&seq, known) != 2)
-      return fail(e, n, "invalid RAM trust sequence state");
+  int accepted_length = read_text(security.accepted, old, sizeof old);
+  if (accepted_length < 0 && errno != ENOENT)
+    return fail(e, n, "trust sequence state unreadable");
+  if (accepted_length >= 0) {
+    char known[65], extra;
+    if (sscanf(old, "%llu %64s %c", (unsigned long long *)&seq, known, &extra) != 2 ||
+        !seq || !hexid(known))
+      return fail(e, n, "invalid trust sequence state");
     previous = seq;
     if (!strcmp(known, digest) && seq)
       previous = seq - 1;
@@ -220,9 +276,9 @@ static int load_trust_locked(struct rpk_trust *trust, char *e, unsigned n) {
   char state[128];
   int length = snprintf(state, sizeof state, "%llu %s\n",
                         (unsigned long long)trust->sequence, digest);
-  unlink(ROOT "/trust.new");
-  if (write_file(ROOT "/trust.new", state, (size_t)length, 0600) ||
-      rename(ROOT "/trust.new", ROOT "/trust.accepted") || sync_dir(ROOT))
+  unlink(security.temporary);
+  if (write_file(security.temporary, state, (size_t)length, 0600) ||
+      rename(security.temporary, security.accepted) || sync_dir(security.root))
     return fail(e, n, "cannot commit RAM trust sequence");
   return 0;
 }
@@ -371,11 +427,10 @@ static int copy_bounded(const char *src, const char *dst, char *e, unsigned n) {
       (uint64_t)st.st_size > RPK_MAX_ARCHIVE_BYTES)
     goto done;
   struct statvfs fs;
-  struct sysinfo mem;
-  if (statvfs(ROOT, &fs) || sysinfo(&mem) ||
+  if (statvfs(ROOT, &fs) ||
       (uint64_t)fs.f_bavail * fs.f_frsize <
           (uint64_t)st.st_size + 1024 * 1024 ||
-      ((uint64_t)mem.freeram + mem.bufferram) * mem.mem_unit <
+      rpk_memory_available() <
           (uint64_t)st.st_size + 16 * 1024 * 1024) {
     fail(e, n, "insufficient RAM workspace or free memory headroom");
     goto done;
@@ -456,12 +511,11 @@ static int import_package(const char *source, const struct rpk_trust *trust,
     return -1;
   }
   struct statvfs available;
-  struct sysinfo memory;
   uint64_t needed = summary.payload_bytes + (uint64_t)summary.files * 4096u +
                     2u * RPK_MAX_METADATA;
-  if (statvfs(ROOT, &available) || sysinfo(&memory) ||
+  if (statvfs(ROOT, &available) ||
       (uint64_t)available.f_bavail * available.f_frsize < needed ||
-      ((uint64_t)memory.freeram + memory.bufferram) * memory.mem_unit <
+      rpk_memory_available() <
           needed + 16u * 1024u * 1024u) {
     unlink(cached);
     remove_tree(incoming);
@@ -491,7 +545,7 @@ static int import_package(const char *source, const struct rpk_trust *trust,
   if (len < 0 || rpk_mtree_verify(incoming, text, (size_t)len, e, n) ||
       rpk_elf_validate_tree(incoming, e, n))
     goto bad;
-  if (chmod(incoming, 0755) || sync_dir(incoming) || rename(incoming, final) ||
+  if (chmod(incoming, 0755) || sync_tree(incoming) || rename(incoming, final) ||
       sync_dir(ROOT "/store"))
     goto bad;
   return 0;
@@ -678,8 +732,7 @@ static int activate(const struct rpk_plan *plan, int preview, char *e,
     closedir(d);
   }
   if (rpk_services_validate(temp, e, n) ||
-      write_file(manifest, body, used, 0644) || sync_dir(tree) ||
-      sync_dir(temp))
+      write_file(manifest, body, used, 0644) || sync_tree(temp))
     goto bad;
   char id[65], final[256];
   uint64_t bytes;
@@ -736,7 +789,7 @@ static int activate(const struct rpk_plan *plan, int preview, char *e,
     }
     return -1;
   }
-  return 0;
+  return publish_ui_generation();
 bad:
   remove_tree(temp);
   if (!*e)
@@ -853,6 +906,7 @@ int rpk_boot_services(char *e, unsigned n) {
     rc = verify_store(&p[i].package, e, n);
   if (!rc)
     rc = rpk_services_start(gen, e, n);
+  if (!rc) rc = publish_ui_generation();
   free(p);
   return rc;
 }
@@ -902,6 +956,7 @@ int rpk_transaction_rollback(char *e, unsigned n) {
   if (symlink(current, ROOT "/previous"))
     goto done;
   rc = rpk_services_start(path, e, n);
+  if (!rc) rc = publish_ui_generation();
 done:
   close(lock);
   if (rc && !*e)
@@ -1017,10 +1072,12 @@ out:
 }
 
 int rpk_load_trust(struct rpk_trust *trust, char *e, unsigned n) {
+  struct rpk_security_paths security;
+  if (rpk_security_prepare(ROOT, &security, e, n)) return -1;
   if (workspace(e, n))
     return -1;
   int fd =
-      open(ROOT "/trust.lock", O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+      open(security.lock, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
   if (fd < 0 || flock(fd, LOCK_EX)) {
     if (fd >= 0)
       close(fd);
@@ -1061,10 +1118,12 @@ uint64_t rpk_trusted_time(void) {
 
 int rpk_trust_update(const char *authorization, const char *signature, char *e,
                      unsigned n) {
+  struct rpk_security_paths security;
+  if (rpk_security_prepare(ROOT, &security, e, n)) return -1;
   int writer = lock_writer(e, n);
   if (writer < 0)
     return -1;
-  int lock = open(ROOT "/trust.lock", O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW,
+  int lock = open(security.lock, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW,
                   0600),
       rc = -1;
   char pending[256] = "";
@@ -1080,9 +1139,9 @@ int rpk_trust_update(const char *authorization, const char *signature, char *e,
       read_text("/etc/rpk/root.pub", key, sizeof key) < 0)
     goto done;
   key[strcspn(key, "\r\n")] = 0;
-  if (mkdir_ok(ROOT "/trust"))
+  if (mkdir_ok(security.generations))
     goto done;
-  snprintf(pending, sizeof pending, ROOT "/trust/.incoming-%ld",
+  snprintf(pending, sizeof pending, "%s/.incoming-%ld", security.generations,
            (long)getpid());
   remove_tree(pending);
   if (mkdir(pending, 0700))
@@ -1094,7 +1153,7 @@ int rpk_trust_update(const char *authorization, const char *signature, char *e,
       write_file(prepared_sig, sig, (size_t)sig_length, 0644) ||
       rpk_sha256_file(prepared, hash, &bytes, e, n))
     goto done;
-  if (read_text(ROOT "/trust.accepted", old, sizeof old) > 0 &&
+  if (read_text(security.accepted, old, sizeof old) > 0 &&
       sscanf(old, "%llu %64s", &sequence, known) != 2)
     goto done;
   uint64_t floor = sequence;
@@ -1106,7 +1165,7 @@ int rpk_trust_update(const char *authorization, const char *signature, char *e,
       sync_dir(pending))
     goto done;
   char directory[256];
-  snprintf(directory, sizeof directory, ROOT "/trust/%s", hash);
+  snprintf(directory, sizeof directory, "%s/%s", security.generations, hash);
   struct stat st;
   if (lstat(directory, &st)) {
     if (errno != ENOENT || rename(pending, directory))
@@ -1114,18 +1173,23 @@ int rpk_trust_update(const char *authorization, const char *signature, char *e,
     pending[0] = 0;
   } else if (!S_ISDIR(st.st_mode))
     goto done;
+  if (sync_dir(security.generations)) goto done;
   char state[128];
   int z = snprintf(state, sizeof state, "%llu %s\n",
                    (unsigned long long)trust.sequence, hash);
-  unlink(ROOT "/trust.new");
-  if (write_file(ROOT "/trust.new", state, (size_t)z, 0600) ||
-      rename(ROOT "/trust.new", ROOT "/trust.accepted"))
-    goto done;
   char target[128];
   snprintf(target, sizeof target, "trust/%s", hash);
-  unlink(ROOT "/.trust-new");
-  if (symlink(target, ROOT "/.trust-new") ||
-      rename(ROOT "/.trust-new", ROOT "/trust-current") || sync_dir(ROOT))
+  unlink(security.current_temporary);
+  if (symlink(target, security.current_temporary) ||
+      rename(security.current_temporary, security.current) || sync_dir(security.root))
+    goto done;
+  /* The signed generation carries its own sequence. Publish that atomic
+   * tuple before its cached acceptance counter, so a crash cannot strand
+   * the old pointer behind a newer counter.
+   */
+  unlink(security.temporary);
+  if (write_file(security.temporary, state, (size_t)z, 0600) ||
+      rename(security.temporary, security.accepted) || sync_dir(security.root))
     goto done;
   rc = 0;
 done:

@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 #define _POSIX_C_SOURCE 200809L
 #include "repository.h"
+#include "memory.h"
 #include "rpk.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -21,12 +22,13 @@ static long elapsed(const struct timespec *start) {
   clock_gettime(CLOCK_MONOTONIC, &now);
   return now.tv_sec - start->tv_sec;
 }
-int rpk_fetch_memory(const char *url, size_t limit, unsigned char **data,
-                     size_t *length, char *error, size_t es) {
+static int fetch(const char *url, size_t limit, unsigned char **data,
+                 size_t *length, int output_fd, char *error, size_t es) {
   int fds[2], status = 0, ok = 0;
   pid_t pid;
   size_t used = 0;
-  unsigned char *buf;
+  unsigned char *buf = NULL;
+  unsigned char chunk[65536];
   struct timespec start;
   const unsigned char *c;
   *data = NULL;
@@ -35,19 +37,18 @@ int rpk_fetch_memory(const char *url, size_t limit, unsigned char **data,
       (!strncmp(url, "http://", 7)    ? !url[7]
        : !strncmp(url, "https://", 8) ? !url[8]
                                       : 1) ||
-      !limit || limit > RPK_TMPFS_BYTES)
+      !limit || limit > (output_fd >= 0 ? 64u * 1024u * 1024u : RPK_TMPFS_BYTES))
     goto invalid;
   for (c = (const unsigned char *)url; *c; c++)
     if (*c <= 32 || *c >= 127 || *c == '@')
       goto invalid;
-  struct sysinfo memory;
-  if (sysinfo(&memory) ||
-      ((uint64_t)memory.freeram + memory.bufferram) * memory.mem_unit <
-          (uint64_t)limit + 16u * 1024u * 1024u)
+  if (rpk_memory_available() < (uint64_t)limit + 16u * 1024u * 1024u)
     goto invalid;
-  buf = malloc(limit);
-  if (!buf)
-    goto invalid;
+  if (output_fd < 0) {
+    buf = malloc(limit);
+    if (!buf)
+      goto invalid;
+  }
   if (pipe(fds)) {
     free(buf);
     goto invalid;
@@ -91,8 +92,10 @@ int rpk_fetch_memory(const char *url, size_t limit, unsigned char **data,
     }
     if (!n)
       continue;
-    got = read(fds[0], used < limit ? buf + used : &excess,
-               used < limit ? limit - used : 1);
+    size_t remaining = used < limit ? limit - used : 1;
+    if (output_fd >= 0 && remaining > sizeof(chunk)) remaining = sizeof(chunk);
+    got = read(fds[0], used == limit ? &excess :
+               output_fd >= 0 ? chunk : buf + used, remaining);
     if (got < 0) {
       if (errno == EINTR)
         continue;
@@ -104,6 +107,16 @@ int rpk_fetch_memory(const char *url, size_t limit, unsigned char **data,
     }
     if (used == limit)
       break;
+    if (output_fd >= 0) {
+      size_t written = 0;
+      while (written < (size_t)got) {
+        ssize_t amount = write(output_fd,chunk+written,(size_t)got-written);
+        if (amount < 0 && errno == EINTR) continue;
+        if (amount <= 0) break;
+        written += (size_t)amount;
+      }
+      if (written != (size_t)got) break;
+    }
     used += (size_t)got;
   }
   close(fds[0]);
@@ -145,4 +158,18 @@ invalid:
     snprintf(error, es,
              "invalid download URL, byte limit, or unavailable memory");
   return -1;
+}
+
+int rpk_fetch_memory(const char *url, size_t limit, unsigned char **data,
+                     size_t *length, char *error, size_t error_size) {
+  return fetch(url,limit,data,length,-1,error,error_size);
+}
+int rpk_fetch_file(const char *url, size_t limit, int output_fd,
+                   size_t *length, char *error, size_t error_size) {
+  unsigned char *unused = NULL;
+  if (output_fd < 0) {
+    if (error_size) snprintf(error,error_size,"invalid firmware staging descriptor");
+    return -1;
+  }
+  return fetch(url,limit,&unused,length,output_fd,error,error_size);
 }

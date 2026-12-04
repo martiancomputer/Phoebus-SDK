@@ -22,8 +22,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
 with tempfile.TemporaryDirectory() as temporary:
     library = pathlib.Path(temporary) / "repository.so"
+    wget = pathlib.Path(temporary) / 'wget'
+    wget.write_text('#!/usr/bin/python3\nimport shutil,sys,urllib.request\nwith urllib.request.urlopen(sys.argv[-1],timeout=5) as r: shutil.copyfileobj(r,sys.stdout.buffer)\n')
+    wget.chmod(0o700)
     subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-shared", "-fPIC",
-                    str(root / "repository.c"), "-o", str(library)], check=True)
+                    f'-DRPK_WGET_PATH="{wget}"', str(root / "repository.c"), "-o", str(library)], check=True)
     api = ctypes.CDLL(str(library))
     api.rpk_fetch_memory.argtypes = [ctypes.c_char_p, ctypes.c_size_t,
         ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_size_t),

@@ -7,4 +7,21 @@ if [ ! -e /var/run/tailscale ] && [ ! -L /var/run/tailscale ]; then
     ln -s /run/tailscale /var/run/tailscale
 fi
 export GOMEMLIMIT=32MiB
-exec /usr/sbin/tailscaled --state=/run/tailscale/state --socket=/run/tailscale/tailscaled.sock --tun=tailscale0 --port=41641
+# Gate control-plane and transport work on physical WAN carrier. The upstream
+# local API stays available for offline configuration and boot rollback replay.
+WAN=$(cat /run/wan_iface 2>/dev/null) || WAN=
+if [ -z "$WAN" ]; then
+    for arg in $(cat /proc/cmdline); do case "$arg" in wan=*) WAN=${arg#wan=} ;; esac; done
+fi
+[ -n "$WAN" ] || WAN=eth0.8
+case "$WAN" in *[!A-Za-z0-9_.-]*|????????????????*) exit 1 ;; esac
+export TS_WAN_INTERFACE="$WAN"
+export TS_WAN_BOOT_READY_FILE=/run/router-mgmt/config-restored
+state=/run/tailscale/state
+if [ -e /etc/persistent-config-required ]; then
+    [ -d /data/config ] || exit 1
+    mkdir -p /data/tailscale
+    chmod 0700 /data/tailscale
+    state=/data/tailscale/state
+fi
+exec /usr/sbin/tailscaled --state="$state" --socket=/run/tailscale/tailscaled.sock --tun=tailscale0 --port=41641

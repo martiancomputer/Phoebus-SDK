@@ -280,9 +280,10 @@ int inventory_json(char *out, size_t cap) {
       !strncmp(editing + edit.t[json_get(&edit, 0, "available")].start, "true",
                4);
   buffer_printf(
-      &b, "{\"trial\":true,\"read_only\":false,\"persistent_storage\":false,"
-          "\"reason\":\"RAM trial. Reboot restores image defaults. Physical "
-          "validation remains required.\",\"wifi\":{\"home\":{\"band2\":");
+      &b, "{\"trial\":%s,\"read_only\":false,\"persistent_storage\":%s,"
+          "\"reason\":\"Explicit confirmation required.\",\"wifi\":{\"home\":{\"band2\":",
+          persistent_configuration() ? "false" : "true",
+          persistent_configuration() ? "true" : "false");
   radio(&b, "wlan1", "/etc/router-mgmt/radio2.conf");
   buffer_printf(&b, ",\"band5\":");
   radio(&b, "wlan0", "/etc/router-mgmt/radio5.conf");

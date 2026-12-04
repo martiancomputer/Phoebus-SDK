@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 #include "common.h"
+#include "config-store.h"
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -19,6 +20,8 @@
 #include <sys/signalfd.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/mount.h>
+#include <sys/vfs.h>
 #include <sys/syscall.h>
 #include <sys/timerfd.h>
 #include <sys/un.h>
@@ -32,6 +35,7 @@ const char *const role_names[ROLES] = {"mgmtd", "webd", "authd", "statsd",
 char mgmt_prefix[256], mgmt_executable[512] = EXECUTABLE,
                        worker_executable[512] = WORKER_EXEC;
 bool mgmt_test;
+bool mgmt_boot_restore;
 int mgmt_notify_fd = -1;
 
 static void skip(const char *s, size_t len, size_t *p) {
@@ -760,6 +764,7 @@ int signal_fd(void) {
   sigaddset(&m, SIGTERM);
   sigaddset(&m, SIGINT);
   sigaddset(&m, SIGCHLD);
+  sigaddset(&m, SIGUSR1);
   if (sigprocmask(SIG_BLOCK, &m, NULL))
     return -1;
   return signalfd(-1, &m, SFD_CLOEXEC | SFD_NONBLOCK);
@@ -844,6 +849,42 @@ static int directory(const char *fixed, mode_t mode, uid_t uid, gid_t gid) {
   close_fd(&fd);
   return 0;
 }
+bool persistent_configuration(void) {
+  int fd = fixed_open("/etc/persistent-config-required", O_RDONLY, 0);
+  if (fd < 0) return false;
+  struct stat st;
+  bool enabled = !fstat(fd, &st) && S_ISREG(st.st_mode);
+  close_fd(&fd);
+  return enabled;
+}
+
+static int persistent_credentials(void) {
+  if (mgmt_test || !persistent_configuration())
+    return 0;
+  int data = fixed_open("/data", O_RDONLY | O_DIRECTORY, 0);
+  struct statfs fs;
+  if (data < 0 || fstatfs(data, &fs) || (unsigned long)fs.f_type != 0x24051905) {
+    close_fd(&data);
+    return -1;
+  }
+  if (directory("/data/credentials", 0700, role_uid(AUTH), 2100) || fsync(data)) {
+    close_fd(&data);
+    return -1;
+  }
+  close_fd(&data);
+  int durable = fixed_open("/data/credentials", O_RDONLY | O_DIRECTORY, 0);
+  int working = fixed_open(RUNTIME "/credentials", O_RDONLY | O_DIRECTORY, 0);
+  struct stat source, destination;
+  if (durable < 0 || working < 0 || fstat(durable, &source) || fstat(working, &destination)) {
+    close_fd(&durable); close_fd(&working); return -1;
+  }
+  bool bound = source.st_dev == destination.st_dev && source.st_ino == destination.st_ino;
+  close_fd(&durable); close_fd(&working);
+  if (!bound && mount("/data/credentials", RUNTIME "/credentials", NULL, MS_BIND, NULL))
+    return -1;
+  return 0;
+}
+
 int prepare_runtime(void) {
   if (ipc_selftest())
     return -1;
@@ -866,7 +907,7 @@ int prepare_runtime(void) {
     }
     close_fd(&fd);
   }
-  return 0;
+  return persistent_credentials();
 }
 void safe_log(const char *service, const char *operation, unsigned status,
               uint64_t duration) {
@@ -895,4 +936,37 @@ void safe_log_request(const char *service, const char *id,
     if (!mgmt_test)
       syslog(LOG_DAEMON | (status >= 400 ? LOG_WARNING : LOG_INFO), "%s", record);
   }
+}
+
+/* RAM trials retain their existing lifecycle. NAND images require durable
+ * confirmation and fail closed when the configuration volume is unavailable.
+ */
+int persist_confirmed_settings(void)
+{
+  if (!persistent_configuration())
+    return 0;
+  return config_store_save(mgmt_test ? mgmt_prefix : "/");
+}
+
+int commit_confirmed_settings(const char *marker, const char *id) {
+  if (!persistent_configuration()) return 0;
+  if (strcmp(marker,"settings-commit-id") && strcmp(marker,"wifi-commit-id")) return -1;
+  int directory = fixed_open(RUNTIME "/mgmtd", O_RDONLY | O_DIRECTORY, 0);
+  if (directory < 0) return -1;
+  int result = atomic_write(directory,marker,id,strlen(id),0600);
+  char mode[1024];
+  int length = read_small("/proc/fc/ctrl/hwnat",mode,sizeof(mode));
+  if (!result && length > 2 && mode[0] >= '0' && mode[0] <= '5' && mode[1] == ':') {
+    char saved[] = {mode[0], '\n'};
+    result = atomic_write(directory,"confirmed-offload-mode",saved,sizeof(saved),0600);
+  } else if (!result && length < 0 && errno != ENOENT) result = -1;
+  close_fd(&directory);
+  return result ? -1 : persist_confirmed_settings();
+}
+int confirmed_settings_match(const char *marker, const char *id) {
+  if (!persistent_configuration()) return 1;
+  if (strcmp(marker,"settings-commit-id") && strcmp(marker,"wifi-commit-id")) return -1;
+  char relative[128];
+  snprintf(relative,sizeof(relative),"run/router-mgmt/mgmtd/%s",marker);
+  return config_store_matches(mgmt_test ? mgmt_prefix : "/",relative,id);
 }

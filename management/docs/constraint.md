@@ -1,7 +1,7 @@
 # System constraints and performance gates
 
 Version 1.1. Target: RTL9607C, 256 MiB, BSP-7. This is the numeric authority
-for `API.md`, `architecture.md` and `../limits.h`. Numeric changes require
+for `API.md`, `architecture.md` and `../mgmt-limits.h`. Numeric changes require
 explicit revision of all affected documents and tests. Measured results must
 never be inferred from these planning targets.
 

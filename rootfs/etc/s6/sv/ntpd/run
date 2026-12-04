@@ -2,4 +2,9 @@
 set -eu
 host=$(sed -n '2p' /etc/ntp-management.conf)
 case "$host" in ''|*[!A-Za-z0-9.:-]*) exit 1 ;; esac
-exec /usr/sbin/ntpd -n -p "$host"
+# A configured LAN time source does not depend on the WAN cable.
+case "$host" in
+ localhost|127.*|10.*|192.168.*|172.16.*|172.17.*|172.18.*|172.19.*|172.2[0-9].*|172.30.*|172.31.*|::1|fe80:*|fc*:*|fd*:*|*.lan|*.local)
+  exec /sbin/service-config-start ntpd /usr/sbin/ntpd -n -p "$host" ;;
+ *) exec /sbin/service-config-start ntpd /usr/libexec/wan-exec -- /usr/sbin/ntpd -n -p "$host" ;;
+esac

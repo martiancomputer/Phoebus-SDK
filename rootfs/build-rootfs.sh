@@ -33,6 +33,12 @@ make -C "busybox-$BB_VER" ARCH=mips CROSS_COMPILE="$CROSS_COMPILE" CONFIG_PREFIX
 
 # overlay the tracked /etc skeleton (fstab/passwd/group + s6 service tree)
 cp -a "$HERE/etc" "$OUT/"
+# Git does not track empty directories left by retired services. Never copy
+# that empty tombstone into an s6-rc source tree. Nonempty invalid services
+# remain visible to the final validation gate.
+if [ -d "$OUT/etc/s6/source/leds" ]; then
+	rmdir "$OUT/etc/s6/source/leds" 2>/dev/null || true
+fi
 
 # Firmware consumed directly by in-kernel drivers and cfg80211.  In particular,
 # cfg80211 is configured to require a signed regulatory database; without these
@@ -68,6 +74,9 @@ rm -f "$OUT/usr/libexec/phoebus-kmsg-relay" \
 ${CROSS_COMPILE}gcc -O2 -Wall -Wextra -Werror \
 	"$HERE/kmsg-relay.c" -o "$OUT/usr/libexec/kmsg-relay"
 ${CROSS_COMPILE}strip "$OUT/usr/libexec/kmsg-relay"
+${CROSS_COMPILE}gcc -Os -Wall -Wextra -Werror -D_FILE_OFFSET_BITS=64 -D_TIME_BITS=64 \
+    "$HERE/wan-exec.c" -o "$OUT/usr/libexec/wan-exec"
+${CROSS_COMPILE}strip "$OUT/usr/libexec/wan-exec"
 # Runtime log destinations are private provisioning, not source defaults.
 python3 "$HERE/provision-telemetry.py" --config "$TELEMETRY_CONFIG" "$OUT"
 mkdir -p "$OUT"/proc "$OUT"/sys "$OUT"/dev "$OUT"/tmp "$OUT"/root "$OUT"/mnt \
@@ -187,3 +196,9 @@ done
 echo
 echo "rootfs tree ready: $OUT"
 echo "device-node spec for initramfs: $HERE/initramfs-devnodes.txt"
+
+install -m 0755 "$HERE/config-storage-init.sh" "$OUT/sbin/config-storage-init"
+install -m 0755 "$HERE/service-config-start.sh" "$OUT/sbin/service-config-start"
+if [ "${PERSISTENT_CONFIG:-0}" = 1 ]; then
+ : > "$OUT/etc/persistent-config-required"
+fi

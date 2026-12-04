@@ -1,44 +1,53 @@
-# RPK RAM-boot package manager
+# XPKG package manager
 
-RPK implements the package-management portion of the RTL9607C RPK v1.2
-specification for the RAM-boot trial. It is an independent C command-line
-program. Package operations use `/run/rpk`, a dedicated 24 MiB tmpfs.
+XPKG implements the RTL9607C package manager as an independent C command-line
+program. Persistent images keep packages in `/data/xpkg`, projected at the
+compatible `/run/rpk` path; RAM trials use a bounded 24 MiB tmpfs. Existing
+signed RPK formats, signature domains, trust paths and repositories remain
+compatible. `rpk` is retained as a command alias.
 
 ## Commands
 
 ```
-rpk -S tcpdump
-rpk -S --ephemeral tcpdump
-rpk -Se tcpdump
-rpk -Syu
-rpk -Sy
-rpk -Ss tcpdump
-rpk -U ./tool.pkg.tar.zst
-rpk -U --preview ./tool.pkg.tar.zst
-rpk -Q
-rpk -Qi tool
-rpk -Qo /usr/local/bin/tool
-rpk -Qk tool
-rpk -Rns tool
-rpk rollback
-rpk repo http://<repository-host>:<port>
-rpk trust update ./authorization ./authorization.sig
-rpk firmware status
+xpkg -S tcpdump
+xpkg -S --ephemeral tcpdump
+xpkg -Se tcpdump
+xpkg -Syu
+xpkg -Sy
+xpkg -Ss tcpdump
+xpkg -U ./tool.pkg.tar.zst
+xpkg -U --preview ./tool.pkg.tar.zst
+xpkg -Q
+xpkg -Qi tool
+xpkg -Qo /usr/local/bin/tool
+xpkg -Qk tool
+xpkg -Rns tool
+xpkg rollback
+xpkg repo http://<repository-host>:<port>
+xpkg trust update ./authorization ./authorization.sig
+xpkg firmware status
 ```
 
-In this trial, installation defaults to ephemeral operation. State disappears
-on reboot. `firmware install` is rejected. Persistent UBI storage, bootloader
-changes and NAND firmware updates remain part of the later flashing phase.
+Package installation persists when `/etc/persistent-config-required` is present.
+Extracted files and directories are synced before atomic generation publication.
+Without that marker, installations remain ephemeral. Kernel firmware installation
+is still a separate, unimplemented command; package and UI updates do not replace
+the kernel volume.
+
+A UI package installs all six assets under `usr/local/share/router-mgmt`.
+The web server selects a complete bundle from one immutable package. Missing,
+invalid or escaping assets retain the complete base UI. UI updates use the
+existing authenticated API and require an authorized package signature.
 
 The trial image includes a signed precompiled demo:
 
 ```
-rpk -U /usr/share/rpk/trial/rpk-demo-1.0.pkg.tar.zst
+xpkg -U /usr/share/rpk/trial/rpk-demo-1.0.pkg.tar.zst
 rpk-demo
-rpk -Qk rpk-demo
+xpkg -Qk rpk-demo
 ```
 
-A repository URL configured with `rpk repo` lives in RAM. An empty base-image
+A repository URL configured with `xpkg repo` lives in RAM. An empty base-image
 repository configuration permits offline local installs. Signed HTTP downloads
 are supported. One authenticated snapshot supplies all dependency candidates
 for a repository transaction. `-Sy` refreshes metadata, and subsequent install
@@ -104,9 +113,9 @@ interpreter and contained private-library RUNPATH. Arbitrary install hooks,
 device nodes, set-ID files and unsafe links are rejected.
 
 ```
-python3 sdk/rpk/package.py --root <payload> --metadata <PKGINFO> \
+python3 sdk/xpkg/package.py --root <payload> --metadata <PKGINFO> \
   --output <package>.pkg.tar.zst --key <package-signing-key> --key-id package
-python3 sdk/rpk/repository-index.py --sequence <number> --expires <unix-time> \
+python3 sdk/xpkg/repository-index.py --sequence <number> --expires <unix-time> \
   --key <repository-signing-key> --key-id repository \
   --output <repository-directory> <package>.pkg.tar.zst
 ```
@@ -160,7 +169,7 @@ new metadata format. The flat signed snapshot and package filenames produced by
 `repository-index.py` remain compatible with the current C client.
 
 ```
-python3 sdk/rpk/static-server.py --root <public-repository-directory> \
+python3 sdk/xpkg/static-server.py --root <public-repository-directory> \
   --bind <listen-address> --port 8080
 ```
 
@@ -182,7 +191,7 @@ Paths beneath `objects/`, `blobs/`, `releases/` and `snapshots/` receive a one-y
 immutable cache policy and must never be overwritten. All other paths, including
 mutable `latest` pointers and the current flat snapshot aliases, require cache
 revalidation. This caching rule does not change the client's signed protocol.
-Run `python3 sdk/rpk/tests/static-server.py` for transport and isolation tests.
+Run `python3 sdk/xpkg/tests/static-server.py` for transport and isolation tests.
 
 
 ## Local precompiled catalog publication
@@ -209,6 +218,6 @@ concurrency bound. Signing keys and build sources stay outside the public root.
 
 The build can read an optional repository URL from the ignored
 `sdk/secrets/rpk/repository.url` and bake it into `/etc/rpk/repository.conf`.
-The operator can override it for the current boot with `rpk repo URL`. An
+The operator can override it for the current boot with `xpkg repo URL`. An
 immutable release pin keeps one consistent snapshot available. To select a new
 published release, update the provisioned URL or use the runtime command.

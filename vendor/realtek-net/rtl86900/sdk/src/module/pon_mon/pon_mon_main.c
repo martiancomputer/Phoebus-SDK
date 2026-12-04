@@ -694,14 +694,14 @@ int pon_mon_thread(void *data)
             pon_mon_used_page.total += dram;
 
             /* It is NOT possible to wake up earlier */
-            set_current_state(TASK_UNINTERRUPTIBLE);
-            schedule_timeout( pon_mon_cfg.interval/(1000/HZ) ); /* Wake up every interval ms */
+            /* Periodic maintenance is idle, not blocked I/O load. */
+            schedule_timeout_idle( pon_mon_cfg.interval/(1000/HZ) ); /* Wake up every interval ms */
         }
         else
         {
             /* It is NOT possible to wake up earlier */
-            set_current_state(TASK_UNINTERRUPTIBLE);
-            schedule_timeout( DEF_INTERVAL/(1000/HZ) ); /* Wake up every 1 s*/
+            /* Periodic maintenance is idle, not blocked I/O load. */
+            schedule_timeout_idle( DEF_INTERVAL/(1000/HZ) ); /* Wake up every 1 s*/
         }
     }
 

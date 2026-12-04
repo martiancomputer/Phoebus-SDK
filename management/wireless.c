@@ -221,6 +221,7 @@ static bool status_ssid(const char *status, const char *ssid) {
   return strstr(status, expected) != NULL;
 }
 static int check_bsses(int only_band, const char *directory) {
+  if (mgmt_boot_restore) return 0;
 #ifdef MGMT_TEST
   if (mgmt_test) {
     char marker[8];
@@ -1456,3 +1457,52 @@ const struct settings_adapter wireless_adapters[] = {
     {"zone", true, zone_read, zone_prepare, zone_apply, NULL}};
 const size_t wireless_adapter_count =
     sizeof(wireless_adapters) / sizeof(wireless_adapters[0]);
+
+int wireless_service_enabled(const char *name) {
+  for (unsigned zone = 0; zone < 3; zone++)
+    for (unsigned band = 0; band < 2; band++) {
+      if (strcmp(name, bss_services[zone][band])) continue;
+      struct wifi_config wifi;
+      if (load_wifi(zone, &wifi)) return -1;
+      bool enabled = wifi.enabled && wifi.band[band];
+      explicit_bzero(&wifi, sizeof(wifi));
+      char state[512];
+      int length = existing_state("radio", band ? "r5" : "r24", state, sizeof(state));
+      if (length >= 0) {
+        struct json json;
+        bool radio;
+        if (json_parse(&json, state, (size_t)length) ||
+            settings_boolean(&json, 0, "enabled", &radio)) return -1;
+        enabled = enabled && radio;
+      } else if (errno != ENOENT) return -1;
+      return enabled ? 1 : 0;
+    }
+  return -1;
+}
+int wireless_saved_power(const char *target) {
+  char state[512];
+  int length = existing_state("radio", target, state, sizeof(state));
+  if (length < 0) return errno == ENOENT ? 100 : -1;
+  struct json json;
+  unsigned power;
+  if (json_parse(&json, state, (size_t)length) ||
+      settings_integer(&json, 0, "txpowerPercent", 1, 100, &power)) return -1;
+  return (int)power;
+}
+int wireless_start_confirmed(void) {
+  for (unsigned zone = 1; zone < 3; zone++) {
+    struct zone_config config;
+    if (load_zone(zone,&config)) return -1;
+    if (config.prefix) {
+      char name[48];
+      snprintf(name,sizeof(name),"udhcpd-%s",zones[zone]);
+      if (service(name,true)) return -1;
+    }
+  }
+  for (unsigned zone = 1; zone < 3; zone++)
+    for (unsigned band = 0; band < 2; band++) {
+      int enabled = wireless_service_enabled(bss_services[zone][band]);
+      if (enabled < 0 || (enabled && service(bss_services[zone][band], true))) return -1;
+    }
+  return 0;
+}

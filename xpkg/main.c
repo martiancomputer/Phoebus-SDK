@@ -11,12 +11,12 @@
 #include <unistd.h>
 int rpk_run_service(const char *, char *, unsigned);
 static void usage(void) {
-  puts("RPK RAM-boot package manager\n  rpk -S[e] [--preview] PACKAGE...\n  "
-       "rpk -Syu | -Sy | -Ss [SEARCH]\n  rpk -U [--ephemeral] [--preview] "
-       "FILE...\n  rpk -Q | -Qi NAME | -Qo PATH | -Qk NAME\n  rpk -Rns "
-       "[--preview] NAME...\n  rpk rollback\n  rpk repo HTTP_URL\n  rpk trust update AUTHORIZATION SIGNATURE\n  rpk "
-       "firmware status\nAll packages and metadata live in /run/rpk and "
-       "disappear on reboot.");
+  puts("XPKG package manager\n  xpkg -S[e] [--preview] PACKAGE...\n  "
+       "rpk -Syu | -Sy | -Ss [SEARCH]\n  xpkg -U [--ephemeral] [--preview] "
+       "FILE...\n  xpkg -Q | -Qi NAME | -Qo PATH | -Qk NAME\n  xpkg -Rns "
+       "[--preview] NAME...\n  xpkg rollback\n  xpkg repo HTTP_URL\n  xpkg trust update AUTHORIZATION SIGNATURE\n  xpkg "
+       "firmware status\nInstalled packages and trust state persist when "
+       "persistent storage is configured; RAM trials remain ephemeral.");
 }
 int main(int argc, char **argv) {
   char error[512] = "";
@@ -42,7 +42,10 @@ int main(int argc, char **argv) {
            !strcmp(argv[2], "status")) {
     struct utsname u;
     uname(&u);
-    printf("Kernel: %s\nBoot mode: RAM\nPackage root: /run/rpk\n", u.release);
+    int persistent = access("/etc/persistent-config-required", F_OK) == 0;
+    printf("Kernel: %s\nPackage storage: %s\nConfiguration storage: %s\n",
+           u.release, persistent ? "persistent (/data/xpkg)" : "RAM (/run/rpk)",
+           persistent ? "persistent" : "ephemeral");
     rc = 0;
   } else if (!strcmp(argv[1], "firmware")) {
     snprintf(error, sizeof error,
@@ -102,6 +105,6 @@ int main(int argc, char **argv) {
     snprintf(error, sizeof error, "unknown command; use --help");
 done:
   if (rc)
-    fprintf(stderr, "rpk: %s\n", *error ? error : "operation failed");
+    fprintf(stderr, "xpkg: %s\n", *error ? error : "operation failed");
   return rc ? 1 : 0;
 }

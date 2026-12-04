@@ -920,7 +920,9 @@ void rtw_process_vht_op_mode_notify(_adapter *padapter, u8 *pframe, void *sta)
 
 		update_ra = _TRUE;
 
-		rtw_vht_nss_to_mcsmap(target_rxss, vht_mcs_map, psta->vhtpriv.vht_mcs_map);
+		/* Restore supported VHT streams from the association map. */
+		rtw_vht_nss_to_mcsmap(target_rxss, vht_mcs_map,
+			GET_VHT_CAPABILITY_ELE_RX_MCS(psta->vhtpriv.vht_cap));
 		_rtw_memcpy(psta->vhtpriv.vht_mcs_map, vht_mcs_map, 2);
 
 		update_sta_ra_info(padapter, psta);

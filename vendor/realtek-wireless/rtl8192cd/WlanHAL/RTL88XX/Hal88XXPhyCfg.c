@@ -6604,12 +6604,13 @@ PHYSetOFDMTxPower88XX_N(
 )
 {
 	u4Byte writeVal, defValue = 0x28;
-	u1Byte offset, ch_idx=0, ch_idx_ht40=0, path ,rate;
+	u1Byte offset, path, rate;
+	int ch_idx, ch_idx_ht40;
 	u1Byte pwrlevelHT40_1S_A = 0;
 	u1Byte pwrlevelHT40_1S_B = 0;
 	u1Byte pwrdiffHT40_2S = 0;
-	u1Byte pwrdiffHT20 = HAL_VAR_pwrdiffHT20(channel - 1);
-	u1Byte pwrdiffOFDM = HAL_VAR_pwrdiffOFDM(channel - 1);
+	u1Byte pwrdiffHT20;
+	u1Byte pwrdiffOFDM;
 	u1Byte base, byte0, byte1, byte2, byte3;
 	u1Byte phy_band = 0, is_coexist = 0;	
 	PRTL8192CD_PRIV		priv = Adapter;
@@ -6617,13 +6618,13 @@ PHYSetOFDMTxPower88XX_N(
 	s1Byte pwrdiff_percent = HAL_PwrPercent2PwrLevel(HAL_VAR_power_percent);
 #endif
 
-	if (channel > 0) {
-		ch_idx = (channel - 1);
-		ch_idx_ht40 = ((HAL_VAR_OFFSET_2ND_CHANNEL==1) ? (channel-2) : (channel+2)) -1;
-	} else {
-		RT_TRACE_F(COMP_RF, DBG_WARNING, ("Error Channel !!\n"));
+	if (!channel || channel > MAX_2G_CHANNEL_NUM)
 		return RT_STATUS_FAILURE;
-	}
+	ch_idx = channel - 1;
+	ch_idx_ht40 = (int)channel +
+		(HAL_VAR_OFFSET_2ND_CHANNEL == 1 ? -2 : 2) - 1;
+	pwrdiffHT20 = HAL_VAR_pwrdiffHT20(ch_idx);
+	pwrdiffOFDM = HAL_VAR_pwrdiffOFDM(ch_idx);
 
 	if (channel > CHANNEL_MAX_NUMBER_2G)
 		phy_band = PHY_BAND_5G;
@@ -6644,6 +6645,10 @@ PHYSetOFDMTxPower88XX_N(
 		pwrlevelHT40_1S_B = HAL_VAR_pwrlevelHT40_1S_B(ch_idx);
 		pwrdiffHT40_2S = HAL_VAR_pwrdiffHT40_2S(ch_idx);
 	} else if (HAL_VAR_CurrentChannelBW == CHANNEL_WIDTH_40) {
+		if (ch_idx_ht40 < 0 || ch_idx_ht40 >= MAX_2G_CHANNEL_NUM ||
+		    (HAL_VAR_OFFSET_2ND_CHANNEL != 1 &&
+		     HAL_VAR_OFFSET_2ND_CHANNEL != 2))
+			return RT_STATUS_FAILURE;
 		pwrlevelHT40_1S_A = HAL_VAR_pwrlevelHT40_1S_A(ch_idx_ht40);
 		pwrlevelHT40_1S_B = HAL_VAR_pwrlevelHT40_1S_B(ch_idx_ht40);
 		pwrdiffHT40_2S = HAL_VAR_pwrdiffHT40_2S(ch_idx_ht40);
@@ -6929,6 +6934,10 @@ PHYSetCCKTxPower88XX_N(
 	IN  u1Byte          channel
 )
 {
+	/* Reject invalid channels before evaluating calibration initializers. */
+	if (!channel || channel > MAX_2G_CHANNEL_NUM)
+		return RT_STATUS_FAILURE;
+
 	unsigned int writeVal = 0;
 	u1Byte byte, byte1, byte2;
 	u1Byte path, rate;

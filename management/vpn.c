@@ -697,6 +697,10 @@ static int activate(const char *target) {
   }
   const char *interface = interface_name(target);
   if (!enabled) {
+    char cache[128], full_cache[768];
+    storage_path(cache, sizeof(cache), target, "cached.conf");
+    path_name(full_cache, sizeof(full_cache), cache);
+    if (unlink(full_cache) && errno != ENOENT) return -1;
     const char *const remove[] = {"/usr/sbin/ip-full", "link", "delete", "dev",
                                   interface,           NULL};
     if (mgmt_test || if_nametoindex(interface))
@@ -712,12 +716,33 @@ static int activate(const char *target) {
       return -1;
   }
   storage_path(path, sizeof(path), target, "conf");
+  if (mgmt_boot_restore) {
+    char cached[128], content[SETTINGS_FILE_MAX];
+    storage_path(cached, sizeof(cached), target, "cached.conf");
+    int length = settings_read_file(cached, content, sizeof(content));
+    explicit_bzero(content, sizeof(content));
+    if (length > 0) strcpy(path, cached);
+    else if (length < 0 && errno != ENOENT) return -1;
+  }
   char full[768];
   path_name(full, sizeof(full), path);
   const char *const configure[] = {"/usr/bin/wg", "setconf", interface, full,
                                    NULL};
   if (run(configure))
     return -1;
+  if (!mgmt_test && !mgmt_boot_restore) {
+    /* Cache the kernel's resolved endpoints with the confirmed generation.
+     * The original profile retains its hostname. Boot never needs external
+     * DNS merely to restore the interface and its configured keys.
+     */
+    char resolved[SETTINGS_FILE_MAX], cached[128];
+    const char *const show[] = {"/usr/bin/wg", "showconf", interface, NULL};
+    int length = platform_run(show, NULL, 0, resolved, sizeof(resolved), 2000);
+    storage_path(cached, sizeof(cached), target, "cached.conf");
+    int failed = length <= 0 || platform_write(cached, resolved, (size_t)length, 0600);
+    explicit_bzero(resolved, sizeof(resolved));
+    if (failed) return -1;
+  }
   const char *const flush[] = {"/usr/sbin/ip-full", "address", "flush", "dev",
                                interface,           NULL};
   if (run(flush))
@@ -850,4 +875,21 @@ bool wg_profile_enabled(const char *interface) {
       settings_boolean(&json, 0, "enabled", &enabled))
     return false;
   return enabled;
+}
+
+int vpn_boot_restore(void) {
+  static const char *const targets[] = {"server", "wg-ui0", "wg-ui1", "wg-ui2", "wg-ui3"};
+  for (unsigned i = 0; i < sizeof(targets) / sizeof(targets[0]); i++) {
+    char value[4096];
+    char metadata_path[128];
+    storage_path(metadata_path, sizeof(metadata_path), targets[i], "json");
+    int length = settings_read_file(metadata_path, value, sizeof(value));
+    explicit_bzero(value, sizeof(value));
+    if (length < 0) {
+      if (errno == ENOENT) continue;
+      return -1;
+    }
+    if (activate(targets[i])) return -1;
+  }
+  return 0;
 }

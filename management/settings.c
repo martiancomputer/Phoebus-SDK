@@ -1,6 +1,11 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 #include "settings.h"
 #include "platform.h"
+#include "network.h"
+#include "wireless.h"
+#include "policy.h"
+#include "vpn.h"
+#include "administration.h"
 #include <arpa/inet.h>
 #include <ctype.h>
 #include <dirent.h>
@@ -33,11 +38,12 @@ enum settings_phase {
   SETTINGS_COMMITTED,
   SETTINGS_REVERTING,
   SETTINGS_REVERTED,
-  SETTINGS_FAILED
+  SETTINGS_FAILED,
+  SETTINGS_CONFIRMING
 };
 static const char *const phase_names[] = {
     "idle",         "applying", "pending_confirmation", "committed",
-    "rolling_back", "reverted", "recovery_failed"};
+    "rolling_back", "reverted", "recovery_failed", "pending_confirmation"};
 struct settings_journal {
   uint32_t magic, version, phase;
   int32_t previous_offload;
@@ -462,7 +468,7 @@ static const struct settings_adapter *active_adapter(void) {
 }
 bool settings_busy(void) {
   return worker_pid || transaction.phase == SETTINGS_PENDING ||
-         transaction.phase == SETTINGS_FAILED;
+         transaction.phase == SETTINGS_FAILED || transaction.phase == SETTINGS_CONFIRMING;
 }
 
 static int clear_completed_payloads(void) {
@@ -537,7 +543,7 @@ static int transaction_json(char *output, size_t capacity,
   SHA256((const unsigned char *)session, strlen(session), owner);
   buffer_printf(
       &b, "{\"state\":\"%s\",\"transaction_id\":",
-      phase_names[transaction.phase <= SETTINGS_FAILED ? transaction.phase
+      phase_names[transaction.phase <= SETTINGS_CONFIRMING ? transaction.phase
                                                        : SETTINGS_FAILED]);
   buffer_string(&b, transaction.transaction_id);
   buffer_printf(&b, ",\"component\":");
@@ -545,11 +551,12 @@ static int transaction_json(char *output, size_t capacity,
   buffer_printf(&b, ",\"target\":");
   buffer_string(&b, transaction.target);
   buffer_printf(&b,
-                ",\"remaining_ms\":%llu,\"persistent\":false,\"owned\":%s,"
+                ",\"remaining_ms\":%llu,\"persistent\":%s,\"owned\":%s,"
                 "\"confirmation_requires_admin\":true}",
                 (unsigned long long)(transaction.deadline > now
                                          ? transaction.deadline - now
                                          : 0),
+                persistent_configuration() ? "true" : "false",
                 *session && secure_equal(owner, transaction.owner, 32)
                     ? "true"
                     : "false");
@@ -612,7 +619,19 @@ static int launch_worker(bool rollback) {
       _exit(125);
     if (transaction.previous_offload >= 0 && settings_offload_quiesce())
       _exit(1);
-    int result =
+    int replay_result = 0;
+    if (rollback) {
+      char replay_path[256];
+      snprintf(replay_path, sizeof(replay_path), RUNTIME "/mgmtd/restore-%s-%s.json",
+               transaction.component, transaction.target);
+      char old_replay[SETTINGS_FILE_MAX];
+      int old_length = settings_get(SETTINGS_DIRECTORY, "restore-old", old_replay,
+                                    sizeof(old_replay));
+      explicit_bzero(old_replay, sizeof(old_replay));
+      if (old_length >= 0)
+        replay_result = settings_restore_file(SETTINGS_DIRECTORY, "restore-old", replay_path);
+    }
+    int result = replay_result ||
         adapter->apply(transaction.target, SETTINGS_DIRECTORY, rollback);
     if (!result && rollback && transaction.previous_offload >= 0)
       result = offload_set(transaction.previous_offload);
@@ -731,14 +750,21 @@ int settings_init(void) {
     memcpy(&transaction, saved, sizeof(transaction));
     explicit_bzero(saved, sizeof(saved));
     if (transaction.magic != SETTINGS_JOURNAL_MAGIC ||
-        transaction.version != 1 || transaction.phase > SETTINGS_FAILED ||
+        transaction.version != 1 || transaction.phase > SETTINGS_CONFIRMING ||
         transaction.previous_offload < -1 || transaction.previous_offload > 5 ||
         transaction.component[31] || transaction.target[63] ||
         transaction.transaction_id[35] || transaction.idempotency_key[64] ||
         !active_adapter())
       return -1;
     healthy = true;
-    if (transaction.phase == SETTINGS_APPLYING ||
+    if (transaction.phase == SETTINGS_CONFIRMING) {
+      int matched = confirmed_settings_match("settings-commit-id", transaction.transaction_id);
+      if (matched < 0) { healthy = false; return -1; }
+      if (matched) {
+        transaction.phase = SETTINGS_COMMITTED;
+        (void)save_journal();
+      } else begin_rollback();
+    } else if (transaction.phase == SETTINGS_APPLYING ||
         transaction.phase == SETTINGS_PENDING ||
         transaction.phase == SETTINGS_REVERTING ||
         transaction.phase == SETTINGS_FAILED)
@@ -959,6 +985,28 @@ void settings_request(int fd, enum role role, const struct request *request) {
         error = validation_error;
       goto finish;
     }
+    /* Keep validated parameters in RAM until explicit confirmation. The
+     * durable snapshot includes only the per-adapter confirmed replay file.
+     */
+    char old_replay_path[256];
+    snprintf(old_replay_path, sizeof(old_replay_path), RUNTIME "/mgmtd/restore-%s-%s.json",
+             component, target);
+    if (settings_snapshot_file(SETTINGS_DIRECTORY, "restore-old", old_replay_path)) {
+      code = 503;
+      error = "configuration_prepare_failed";
+      goto finish;
+    }
+    char replay_params[SETTINGS_FILE_MAX];
+    int replay_length = settings_copy_json(&request->json, params_token,
+                                          replay_params, sizeof(replay_params));
+    if (replay_length < 0 || settings_put(SETTINGS_DIRECTORY, "restore-params",
+          replay_params, (size_t)replay_length, 0600)) {
+      explicit_bzero(replay_params, sizeof(replay_params));
+      code = 503;
+      error = "configuration_prepare_failed";
+      goto finish;
+    }
+    explicit_bzero(replay_params, sizeof(replay_params));
     unsigned char random[16];
     if (random_bytes(random, sizeof(random))) {
       code = 503;
@@ -1006,18 +1054,49 @@ void settings_request(int fd, enum role role, const struct request *request) {
     if (confirm) {
       if (transaction.phase == SETTINGS_COMMITTED)
         goto finish;
+      if (transaction.phase == SETTINGS_CONFIRMING) {
+        int matched = confirmed_settings_match("settings-commit-id", transaction.transaction_id);
+        if (matched > 0) {
+          transaction.phase = SETTINGS_COMMITTED;
+          healthy = true;
+          (void)save_journal();
+        } else {
+          if (!matched) begin_rollback();
+          code = 503;
+          error = "durability_uncertain";
+        }
+        goto finish;
+      }
       if (transaction.phase != SETTINGS_PENDING ||
           boottime_ms() >= transaction.deadline) {
         code = 409;
         error = "confirmation_not_ready_or_expired";
         goto finish;
       }
-      transaction.phase = SETTINGS_COMMITTED;
+      char replay_path[256];
+      snprintf(replay_path, sizeof(replay_path), RUNTIME "/mgmtd/restore-%s-%s.json",
+               transaction.component, transaction.target);
+      char replay_params[SETTINGS_FILE_MAX];
+      int replay_length = settings_get(SETTINGS_DIRECTORY, "restore-params",
+                                       replay_params, sizeof(replay_params));
+      int replay_error = replay_length < 0 || platform_write(replay_path,
+              replay_params, (size_t)replay_length, 0600);
+      explicit_bzero(replay_params, sizeof(replay_params));
+      transaction.phase = SETTINGS_CONFIRMING;
       transaction.deadline = 0;
-      if (save_journal()) {
+      int commit_result = replay_error || save_journal() ? -1 :
+          commit_confirmed_settings("settings-commit-id", transaction.transaction_id);
+      if (commit_result == -2) {
+        healthy = false;
+        code = 503;
+        error = "durability_uncertain";
+      } else if (commit_result) {
         begin_rollback();
         code = 503;
         error = "confirmation_failed";
+      } else {
+        transaction.phase = SETTINGS_COMMITTED;
+        (void)save_journal();
       }
     } else {
       if (transaction.phase == SETTINGS_REVERTED)
@@ -1042,4 +1121,115 @@ finish:
   explicit_bzero(session, sizeof(session));
   explicit_bzero(output, sizeof(output));
   explicit_bzero(config, sizeof(config));
+}
+
+/* Apply confirmed declarative configuration before dependent services start.
+ * Each adapter keeps its existing schema and fixed executable allowlist.
+ */
+int tailscale_boot_restore(void);
+/* Restore only the uplink before the DHCP worker is released. Remaining
+ * adapters and policy still complete before forwarding is enabled.
+ */
+int settings_boot_restore_uplink(void) {
+  if (prepare_runtime() ||
+      settings_register_adapters(network_adapters, network_adapters_count)) return -1;
+  mgmt_boot_restore = true;
+  int result = -1;
+  int initial_mode = offload_mode();
+  char resume_mode[2] = {(char)('0' + initial_mode), '\n'};
+  if (initial_mode < 0 || initial_mode > 5 ||
+      settings_put(RUNTIME "/mgmtd", "uplink-offload-mode", resume_mode, sizeof(resume_mode), 0600) ||
+      settings_offload_quiesce()) goto out;
+  const char *const components[] = {"wan", "ipv6"};
+  for (unsigned i = 0; i < 2; i++) {
+    char record[256], directory[256], full[768], parameters[SETTINGS_FILE_MAX];
+    snprintf(record, sizeof(record), RUNTIME "/mgmtd/restore-%s-router.json", components[i]);
+    int length = settings_read_file(record, parameters, sizeof(parameters));
+    if (length < 0 && errno == ENOENT) continue;
+    struct json json;
+    if (length < 0 || json_parse(&json, parameters, (size_t)length)) goto out;
+    snprintf(directory, sizeof(directory), RUNTIME "/mgmtd/uplink-%u", i);
+    path_name(full, sizeof(full), directory);
+    if (mkdir(full, 0700) && errno != EEXIST) goto out;
+    const struct settings_adapter *adapter = find_adapter(components[i]);
+    int prepared = adapter ? adapter->prepare(&json, 0, "router", directory) : -1;
+    explicit_bzero(parameters, sizeof(parameters));
+    if (prepared || adapter->apply("router", directory, false)) goto out;
+  }
+  result = settings_put(RUNTIME "/mgmtd", "uplink-restored", "1", 1, 0600);
+out:
+  mgmt_boot_restore = false;
+  return result;
+}
+int settings_boot_restore(void) {
+  static const struct { const char *component, *target; } order[] = {
+    {"zone", "home"}, {"zone", "iot"}, {"zone", "guest"},
+    {"wan", "router"}, {"ipv6", "router"},
+    {"radio", "r24"}, {"radio", "r5"},
+    {"wifi", "home"}, {"wifi", "iot"}, {"wifi", "guest"},
+    {"__vpn", ""}, {"routes", "router"},
+    {"dns", "router"}, {"sqm", "router"}
+  };
+  if (prepare_runtime() ||
+      settings_register_adapters(network_adapters, network_adapters_count) ||
+      settings_register_adapters(wireless_adapters, wireless_adapter_count) ||
+      settings_register_adapters(administration_adapters, administration_adapters_count) ||
+      settings_register_adapters(&accelerator_adapter, 1)) return -1;
+  mgmt_boot_restore = true;
+  int previous_mode = offload_mode();
+  char early_mode[4];
+  int early_length = read_small(RUNTIME "/mgmtd/uplink-offload-mode", early_mode, sizeof(early_mode));
+  if (early_length == 2 && early_mode[0] >= '0' && early_mode[0] <= '5' && early_mode[1] == '\n')
+    previous_mode = early_mode[0] - '0';
+  else if (early_length >= 0 || errno != ENOENT) return -1;
+  if (settings_offload_quiesce()) return -1;
+  char parameters[SETTINGS_FILE_MAX];
+  for (unsigned i = 0; i < sizeof(order) / sizeof(order[0]); i++) {
+    if (!strcmp(order[i].component, "__vpn")) {
+      if (vpn_boot_restore() || tailscale_boot_restore()) return -1;
+      continue;
+    }
+    if (!strcmp(order[i].component, "wan") || !strcmp(order[i].component, "ipv6")) {
+      char restored[2];
+      int ready = settings_read_file(RUNTIME "/mgmtd/uplink-restored", restored, sizeof(restored));
+      if (ready == 1 && restored[0] == '1') continue;
+      if (ready >= 0 || errno != ENOENT) return -1;
+    }
+    char record[256], directory[256], full[768];
+    snprintf(record, sizeof(record), RUNTIME "/mgmtd/restore-%s-%s.json",
+             order[i].component, order[i].target);
+    int length = settings_read_file(record, parameters, sizeof(parameters));
+    if (length < 0 && errno == ENOENT) continue;
+    struct json json;
+    if (length < 0 || json_parse(&json, parameters, (size_t)length)) return -1;
+    snprintf(directory, sizeof(directory), RUNTIME "/mgmtd/boot-%u", i);
+    path_name(full, sizeof(full), directory);
+    if (mkdir(full, 0700) && errno != EEXIST) return -1;
+    const struct settings_adapter *adapter = find_adapter(order[i].component);
+    if (!adapter || adapter->prepare(&json, 0, order[i].target, directory)) return -1;
+    if (!strcmp(order[i].component, "wifi") &&
+        settings_put(directory, "wifi-mask", "3", 1, 0600)) return -1;
+    if (adapter->apply(order[i].target, directory, false)) return -1;
+    explicit_bzero(parameters, sizeof(parameters));
+  }
+  mgmt_boot_restore = false;
+  if (policy_reconcile()) return -1;
+  int saved_mode = previous_mode;
+  int length = settings_read_file(RUNTIME "/mgmtd/restore-accelerator-router.json",
+                                  parameters, sizeof(parameters));
+  if (length >= 0) {
+    struct json json;
+    unsigned mode;
+    if (json_parse(&json, parameters, (size_t)length) ||
+        settings_integer(&json, 0, "mode", 0, 4, &mode)) return -1;
+    saved_mode = (int)mode;
+  } else if (errno != ENOENT) return -1;
+  int mode_length = read_small(RUNTIME "/mgmtd/confirmed-offload-mode",parameters,sizeof(parameters));
+  if (mode_length == 2 && parameters[0] >= '0' && parameters[0] <= '5' && parameters[1] == '\n')
+    saved_mode = parameters[0] - '0';
+  else if (mode_length >= 0 || errno != ENOENT) return -1;
+  explicit_bzero(parameters, sizeof(parameters));
+  if (saved_mode >= 0 && offload_set(saved_mode)) return -1;
+  mgmt_boot_restore = false;
+  return 0;
 }

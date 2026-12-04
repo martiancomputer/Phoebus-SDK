@@ -16,13 +16,13 @@ ARGON_OBJECTS = $(addprefix $(OUT)/argon-,$(addsuffix .o,$(subst /,-,$(ARGON_SOU
 all: $(OUT)/management-runtime $(OUT)/kdf-worker $(OUT)/ssh-lease-guard
 $(OUT):
 	mkdir -p $(OUT)
-$(OUT)/management-runtime: main.c common.c common.h limits.h platform.h settings.h network.h wireless.h policy.h vpn.h administration.h terminal.h auth.c server.c web.c control.c inventory.c wifi.c platform.c tailscale.c settings.c network.c wireless.c policy.c vpn.c administration.c terminal.c $(BUILD_META) | $(OUT)
-	$(CC) $(CPPFLAGS) $(EXTRA_CPPFLAGS) $(CFLAGS) main.c common.c auth.c server.c web.c control.c inventory.c wifi.c platform.c tailscale.c settings.c network.c wireless.c policy.c vpn.c administration.c terminal.c $(LDFLAGS) $(TLS_LIBS) -o $@
+$(OUT)/management-runtime: main.c common.c config-store.c common.h mgmt-limits.h platform.h settings.h network.h wireless.h policy.h vpn.h administration.h terminal.h auth.c server.c web.c control.c inventory.c wifi.c platform.c tailscale.c settings.c network.c wireless.c policy.c vpn.c administration.c terminal.c $(BUILD_META) | $(OUT)
+	$(CC) $(CPPFLAGS) $(EXTRA_CPPFLAGS) $(CFLAGS) main.c common.c config-store.c auth.c server.c web.c control.c inventory.c wifi.c platform.c tailscale.c settings.c network.c wireless.c policy.c vpn.c administration.c terminal.c $(LDFLAGS) $(TLS_LIBS) -o $@
 $(OUT)/argon-%.o: $(ARGON2_DIR)/src/%.c | $(OUT)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Wno-error=type-limits -DARGON2_NO_THREADS -I$(ARGON2_DIR)/include -I$(ARGON2_DIR)/src -c $< -o $@
 $(OUT)/argon-blake2-blake2b.o: $(ARGON2_DIR)/src/blake2/blake2b.c | $(OUT)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Wno-error=type-limits -DARGON2_NO_THREADS -I$(ARGON2_DIR)/include -I$(ARGON2_DIR)/src -c $< -o $@
-$(OUT)/kdf-worker: worker.c common.c common.h limits.h $(ARGON_OBJECTS) | $(OUT)
+$(OUT)/kdf-worker: worker.c common.c common.h mgmt-limits.h $(ARGON_OBJECTS) | $(OUT)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -DARGON2_NO_THREADS -I$(ARGON2_DIR)/include worker.c common.c $(ARGON_OBJECTS) $(LDFLAGS) -o $@
 $(OUT)/ssh-lease-guard: lease-guard.c | $(OUT)
 	$(CC) $(CPPFLAGS) $(CFLAGS) lease-guard.c $(LDFLAGS) -o $@
@@ -33,5 +33,5 @@ install: all
 	install -m 0755 $(OUT)/ssh-lease-guard $(DESTDIR)/usr/libexec/ssh-lease-guard
 	$(STRIP) $(DESTDIR)/usr/libexec/ssh-lease-guard
 	$(STRIP) $(DESTDIR)/usr/libexec/management-runtime $(DESTDIR)/usr/libexec/kdf-worker
-	for name in mgmtd webd authd statsd configd mgmtctl mgmt-bench; do ln -sf ../libexec/management-runtime $(DESTDIR)/usr/sbin/$$name; done
+	for name in mgmtd webd authd statsd configd mgmtctl mgmt-bench config-store; do ln -sf ../libexec/management-runtime $(DESTDIR)/usr/sbin/$$name; done
 .PHONY: all install

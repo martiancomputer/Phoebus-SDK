@@ -1,2 +1,6 @@
 #!/bin/sh
+if ! /usr/sbin/config-store --bss-enabled hostapd-iot2; then
+ /bin/s6-svc -d /run/service/hostapd-iot2
+ exit 0
+fi
 exec /sbin/hostapd /etc/hostapd-iot2.conf

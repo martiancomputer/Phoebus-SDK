@@ -1,0 +1,19 @@
+#!/bin/sh
+# Early DHCP may run in parallel with replay, but management/forwarding stays closed.
+set -eu
+WAN=$(cat /run/wan_iface)
+case "$WAN" in ''|*[!A-Za-z0-9_.-]*|????????????????*) exit 1 ;; esac
+for tool in iptables ip6tables; do
+ "$tool" -w 10 -N WAN_BOOT 2>/dev/null || "$tool" -w 10 -F WAN_BOOT
+ "$tool" -w 10 -P FORWARD DROP
+ "$tool" -w 10 -A WAN_BOOT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+ if [ "$tool" = iptables ]; then
+  "$tool" -w 10 -A WAN_BOOT -p udp --sport 67 --dport 68 -j ACCEPT
+ else
+  "$tool" -w 10 -A WAN_BOOT -p udp --sport 547 --dport 546 -j ACCEPT
+  "$tool" -w 10 -A WAN_BOOT -p ipv6-icmp -j ACCEPT
+ fi
+ "$tool" -w 10 -A WAN_BOOT -j DROP
+ "$tool" -w 10 -C INPUT -i "$WAN" -j WAN_BOOT 2>/dev/null ||
+  "$tool" -w 10 -I INPUT 1 -i "$WAN" -j WAN_BOOT
+done

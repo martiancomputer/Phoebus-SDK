@@ -27,11 +27,15 @@ net/.work/
 net/staging/
 # Local RPK signing material and generated trial repository.
 secrets/rpk/
-rpk/out/
-rpk/__pycache__/
+xpkg/out/
+xpkg/__pycache__/
 
 # Private local kernel mirror selection.
 secrets/kernel-mirror.url
 
 # Device-specific RAM radio calibration input.
 secrets/radio-calibration.json
+
+# Generated Python bytecode.
+__pycache__/
+*.pyc

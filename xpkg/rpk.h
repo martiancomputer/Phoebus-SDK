@@ -20,4 +20,5 @@ int rpk_check_archive(const char *path, struct rpk_archive_summary *summary,
                       char *error, unsigned error_size);
 int rpk_extract_archive(const char *, const char *, struct rpk_archive_summary *, char *, unsigned);
 int rpk_prepare_ram(char *error, unsigned error_size);
+int rpk_prepare_firmware_ram(char *error, unsigned error_size);
 #endif

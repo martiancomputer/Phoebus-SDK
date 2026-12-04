@@ -25,8 +25,8 @@ static int number(const char *s, uint64_t *v) {
   *v = strtoull(s, &end, 10);
   return errno || *end ? -1 : 0;
 }
-int rpk_sha256_file(const char *p, char hex[65], uint64_t *size, char *e,
-                    unsigned n) {
+int rpk_sha256_file_limit(const char *p, uint64_t limit, char hex[65], uint64_t *size, char *e,
+                          unsigned n) {
   unsigned char b[16384], d[32];
   unsigned dl;
   int fd = open(p, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
@@ -48,7 +48,7 @@ int rpk_sha256_file(const char *p, char hex[65], uint64_t *size, char *e,
     if (!z)
       break;
     total += (unsigned)z;
-    if (total > RPK_MAX_EXPANDED_BYTES ||
+    if (total > limit ||
         EVP_DigestUpdate(c, b, (size_t)z) != 1)
       goto out;
   }
@@ -64,6 +64,10 @@ out:
     close(fd);
   EVP_MD_CTX_free(c);
   return rc ? fail(e, n, "cannot hash bounded regular file") : 0;
+}
+int rpk_sha256_file(const char *p, char hex[65], uint64_t *size, char *e,
+                    unsigned n) {
+  return rpk_sha256_file_limit(p, RPK_MAX_EXPANDED_BYTES, hex, size, e, n);
 }
 static int safe(const char *s);
 int rpk_pkginfo_parse(const char *text, size_t len, struct rpk_package *p,

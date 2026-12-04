@@ -16,6 +16,10 @@
 #include <sys/un.h>
 #include <unistd.h>
 
+static const char *tailscale_state_path(void) {
+  return !persistent_configuration() ?
+      "/run/tailscale/state" : "/data/tailscale/state";
+}
 #define TS_SOCKET "/run/tailscale/tailscaled.sock"
 #define TS_RESPONSE_MAX 65536
 #define TS_PREFS_CACHE "/etc/router-mgmt/tailscale-prefs.json"
@@ -420,13 +424,13 @@ static int tailscale_prepare(const struct json *j, int params,
   if (n < 0) {
     char state_path[768];
     struct stat state;
-    path_name(state_path, sizeof(state_path), "/run/tailscale/state");
+    path_name(state_path, sizeof(state_path), tailscale_state_path());
     if (!lstat(state_path, &state) || errno != ENOENT)
       return -1;
   }
   if (settings_snapshot_file(directory, "tailscale-cache", TS_PREFS_CACHE) ||
       (was_stopped && settings_snapshot_file(directory, "tailscale-state",
-                                             "/run/tailscale/state")))
+                                             tailscale_state_path())))
     return -1;
   if (settings_put(directory, "tailscale-started", was_stopped ? "0" : "1", 1,
                    0600))
@@ -523,7 +527,7 @@ static int tailscale_apply(const char *target, const char *directory,
     if (platform_run(wait, NULL, 0, reply, sizeof(reply), 3500) < 0)
       return -1;
     if (settings_restore_file(directory, "tailscale-state",
-                              "/run/tailscale/state") ||
+                              tailscale_state_path()) ||
         settings_restore_file(directory, "tailscale-cache", TS_PREFS_CACHE))
       return -1;
     if (forwarding_flags(directory, true))
@@ -965,4 +969,50 @@ done:
   explicit_bzero(raw, TS_RESPONSE_MAX);
   free(raw);
   return result;
+}
+
+int tailscale_boot_restore(void) {
+  char preferences[4096], output[4096];
+  int length = settings_read_file(TS_PREFS_CACHE, preferences, sizeof(preferences));
+  if (length < 0) {
+    if (errno != ENOENT) return -1;
+    /* Identity keys survive independently. Unconfirmed routing preferences
+     * must never become authoritative merely because tailscaled saved state.
+     */
+    strcpy(preferences,
+      "{\"WantRunning\":true,\"WantRunningSet\":true,"
+      "\"RouteAll\":false,\"RouteAllSet\":true,"
+      "\"ExitNodeIP\":\"\",\"ExitNodeIPSet\":true,"
+      "\"ExitNodeID\":\"\",\"ExitNodeIDSet\":true,"
+      "\"AdvertiseRoutes\":[],\"AdvertiseRoutesSet\":true,"
+      "\"NetfilterMode\":0,\"NetfilterModeSet\":true,"
+      "\"CorpDNS\":false,\"CorpDNSSet\":true,"
+      "\"RunSSH\":false,\"RunSSHSet\":true}");
+  }
+  bool previous = mgmt_boot_restore;
+  mgmt_boot_restore = false;
+  int started = platform_service("tailscaled", true);
+  mgmt_boot_restore = previous;
+  if (started) return -1;
+  uint64_t deadline = boottime_ms() + 10000;
+  int result = -1;
+  do {
+    if (local_request("PATCH", "prefs", preferences, output, sizeof(output)) >= 0) {
+      result = 0;
+      break;
+    }
+    usleep(100000);
+  } while (boottime_ms() < deadline);
+  explicit_bzero(preferences, sizeof(preferences));
+  explicit_bzero(output, sizeof(output));
+  return result;
+}
+
+/* One local event after policy replay; does not change persistent preferences. */
+int tailscale_boot_network_ready(void) {
+  char path[768], output[256];
+  struct stat st;
+  path_name(path, sizeof(path), TS_SOCKET);
+  if (lstat(path, &st)) return errno == ENOENT ? 0 : -1;
+  return local_request("POST", "network-change", NULL, output, sizeof(output)) < 0 ? -1 : 0;
 }

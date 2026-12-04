@@ -45,7 +45,7 @@ int main(int argc,char **argv){char out[16384];if(argc!=2||strlen(argv[1])>=size
     subprocess.run(['cc', '-D_GNU_SOURCE', '-D_FILE_OFFSET_BITS=64', '-D_TIME_BITS=64',
                     '-Wall', '-Wextra', '-Werror', '-fsanitize=address,undefined',
                     '-I', str(source), str(runner), str(source/'inventory.c'),
-                    str(source/'common.c'), '-lcrypto', '-o', str(binary)], check=True)
+                    str(source/'common.c'), str(source/'config-store.c'), '-lcrypto', '-o', str(binary)], check=True)
     result = json.loads(subprocess.check_output([str(binary), str(root)]))['devices']
     items = {item['mac']: item for item in result['items']}
     assert len(items) == len(result['items']) == 3

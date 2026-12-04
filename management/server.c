@@ -514,7 +514,7 @@ int mgmtd_main(void) {
         } else if (!strcmp(r.op, "auth.revoked") && clients[i].role == AUTH &&
                    !json_keys(&r.json, r.payload, NULL, 0)) {
           if (services[WEB].pid > 0)
-            kill(services[WEB].pid, SIGKILL);
+            kill(services[WEB].pid, SIGUSR1);
           reply_send(clients[i].fd, r.id, 200, NULL, "{}");
         } else if (!strcmp(r.op, "service.ensure") &&
                    (clients[i].role == WEB || clients[i].role == ADMIN)) {
@@ -548,11 +548,16 @@ int mgmtd_main(void) {
         } else if (!strncmp(r.op,"tailscale.",10) || (!strncmp(r.op,"settings.",9)||!strncmp(r.op,"terminal.",9)||!strcmp(r.op,"diagnostic.run"))) {
           platform_request(clients[i].fd,clients[i].role,&r);
         } else if (!strcmp(r.op, "process.status") &&
-                   (clients[i].role == WEB || clients[i].role == ADMIN))
-          reply_send(clients[i].fd, r.id, 200, NULL,
-                     "{\"trial\":true,\"persistent_storage\":false,"
-                     "\"configuration_mutations\":false,\"api_version\":1}");
-        else
+                   (clients[i].role == WEB || clients[i].role == ADMIN)) {
+          char result[192];
+          snprintf(result,sizeof(result),
+                   "{\"trial\":%s,\"persistent_storage\":%s,"
+                   "\"configuration_mutations\":%s,\"api_version\":1}",
+                   persistent_configuration() ? "false" : "true",
+                   persistent_configuration() ? "true" : "false",
+                   settings_recovery_required() ? "false" : "true");
+          reply_send(clients[i].fd,r.id,200,NULL,result);
+        } else
           reply_send(clients[i].fd, r.id, 403, "forbidden", NULL);
         explicit_bzero(input, sizeof(input));
         close_fd(&clients[i].fd);
@@ -737,6 +742,13 @@ static void sample_read(void) {
             n <= 250000)
           telemetry.temperature = n;
       }
+      snprintf(path, sizeof(path), "/sys/class/hwmon/hwmon%u/cpu_frequency_khz", i);
+      if (read_small(path, value, sizeof(value)) > 0) {
+        char *end;
+        long n = strtol(value, &end, 10);
+        if (end != value && (*end == 0 || *end == '\n') && n > 0 && n <= 2000000)
+          telemetry.frequency = n;
+      }
       break;
     }
   }
@@ -834,13 +846,15 @@ int sample_json(char *out, size_t cap, unsigned kind) {
               (!strncmp(modules, "rtk_fc ", 7) || strstr(modules, "\nrtk_fc "));
     buffer_printf(
         &b,
-        "{\"api_version\":1,\"trial\":true,\"persistent_storage\":false,"
+        "{\"api_version\":1,\"trial\":%s,\"persistent_storage\":%s,"
         "\"telemetry\":{\"sse\":true},\"network\":{\"firewall_configuration\":"
         "true,\"hardware_flow_cache\":{\"module_detected\":%s,\"safe_"
         "invalidation_supported\":false}},\"authentication\":{\"password_kdf\":"
-        "\"argon2id\",\"password_change\":false},\"terminal\":{\"enabled\":"
+        "\"argon2id\",\"password_change\":%s},\"terminal\":{\"enabled\":"
         "false}}",
-        fc ? "true" : "false");
+        persistent_configuration() ? "false" : "true",
+        persistent_configuration() ? "true" : "false",
+        fc ? "true" : "false", persistent_configuration() ? "true" : "false");
     return b.failed ? -1 : (int)b.used;
   }
   if (kind == 0) {
@@ -1001,9 +1015,10 @@ static int config_result(char *out, size_t cap) {
   struct buffer b;
   buffer_init(&b, out, cap);
   buffer_printf(&b,
-                "{\"revision\":\"r-%.16s\",\"trial\":true,\"persistent\":false,"
+                "{\"revision\":\"r-%.16s\",\"trial\":%s,\"persistent\":%s,"
                 "\"network\":{\"lan\":{\"ipv4\":{\"address\":",
-                hex);
+                hex, persistent_configuration() ? "false" : "true",
+                persistent_configuration() ? "true" : "false");
   if (valid)
     buffer_string(&b, address);
   else

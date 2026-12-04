@@ -6,6 +6,7 @@ const clone=v=>JSON.parse(JSON.stringify(v));
 const fmtTime=s=>String(Math.floor(s/60)).padStart(2,'0')+':'+String(s%60).padStart(2,'0');
 const now=()=>new Date().toLocaleTimeString('en-GB',{hour12:false});
 const sampleNote='Server observation';
+const persistentMode=()=>window.management.state?.persistent_storage===true;
 const ZONE_ORDER=['home','iot','guest'];
 const ZONE_COLOR={home:'teal',iot:'yellow',guest:'cyan'};
 const model={"zones":{"home":{"name":"Home","vlan":"n/a","subnet":"n/a","gateway":"","dhcpStart":"","dhcpEnd":"","enabled":false,"ssid2":"unavailable","ssid5":"unavailable","band2":false,"band5":false,"security":"unknown","passConfigured":false,"clientIsolation":false,"internet":"unverified","defaultOutbound":"unverified"},"iot":{"name":"IoT","vlan":"n/a","subnet":"n/a","gateway":"","dhcpStart":"","dhcpEnd":"","enabled":false,"ssid2":"unavailable","ssid5":"unavailable","band2":false,"band5":false,"security":"unknown","passConfigured":false,"clientIsolation":false,"internet":"unverified","defaultOutbound":"unverified"},"guest":{"name":"Guest","vlan":"n/a","subnet":"n/a","gateway":"","dhcpStart":"","dhcpEnd":"","enabled":false,"ssid2":"unavailable","ssid5":"unavailable","band2":false,"band5":false,"security":"unknown","passConfigured":false,"clientIsolation":false,"internet":"unverified","defaultOutbound":"unverified"}},"clients":[],"rules":[],"forwards":[],"routes":[],"network":{"wanMode":"dhcp","wanVlan":"","wanAddress":"","wanGateway":"","wanMtu":1500,"dns1":"","dns2":"","forceIoTDns":false,"forceGuestDns":false,"ipv6":false,"ipv6Mode":"unknown","ra":false},"radios":{"r24":{"enabled":false,"channel":"unknown","width":"unknown","power":"unknown","bssid":"unavailable","clients":"n/a"},"r5":{"enabled":false,"channel":"unknown","width":"unknown","power":"unknown","bssid":"unavailable","clients":"n/a"}},"wireguard":{"enabled":false,"port":51820,"address":"","peers":[],"profiles":[]},"deviceRoutes":{},"tailscale":{"enabled":false,"connected":false,"node":"unavailable","tailnet":"unavailable","advertiseHome":false,"acceptRoutes":false,"exitNode":"","allowLanAccess":false,"peers":[]},"sqm":{"enabled":false,"algorithm":"cake","interface":"eth0.8","down":"","up":"","natAware":false},"administration":{"hostname":"","sshMode":"unmanaged","webshellEnabled":false,"ledMode":"normal","buttonMode":"disabled","ntp":false,"ntpHost":"","timezone":"unknown","managementLanOnly":true},"services":[],"sshLeases":[]};
@@ -36,7 +37,7 @@ const chk=(key,label,value,id=key)=>`<div class="form-row"><label for="${esc(id)
 const form=(id,html,label='Review change')=>`<form class="tui-form" data-form="${esc(id)}">${html}<div class="form-actions"><button class="tui-btn primary" type="submit">${esc(label)} →</button></div></form>`;
 function header(){const nav=document.querySelector('.navline');nav.innerHTML=tabs.map(([id,key,label])=>`<button data-ui-nav="${id}" class="nav-link${id===page?' active':''}" aria-current="${id===page?'page':'false'}"><span class="navkey">${key}</span> ${label}</button>`).join('')+'<span class="nav-status">[ <span id="pageName" class="teal">'+page.toUpperCase()+'</span> ]</span>';}
 function submenu(which){return `<div class="sub-picker"><label for="subSectionPicker">SECTION</label><select id="subSectionPicker" class="tui-select" data-subpicker="${esc(which)}" aria-label="${esc(which)} subsection">${options(subtabs[which],sub[which])}</select></div><div class="section-tabs" role="tablist" aria-label="${esc(which)} subsections">${subtabs[which].map(([id,name])=>`<button type="button" role="tab" aria-selected="${id===sub[which]}" class="section-tab ${id===sub[which]?'active':''}" data-sub="${which}:${id}">${esc(name)}</button>`).join('')}</div>`;}
-function setPage(id){if(!tabs.find(t=>t[0]===id))return;inlineDirty=false;page=id;document.getElementById('dashboardView').hidden=id!=='dashboard';$('adminPage').hidden=id==='dashboard';if(id==='dashboard')window.dispatchEvent(new Event('router:dashboard'));header();if(id!=='dashboard')render();$('adminPage').scrollTop=0;closeModal();loadConfigs();}
+function setPage(id){if(!tabs.find(t=>t[0]===id))return;inlineDirty=false;navigationRevision++;page=id;for(const [component,target] of pageConfigs()){const cached=configurations.get(configKey(component,target));if(cached)hydrateConfig(component,target,cached.config);}document.getElementById('dashboardView').hidden=id!=='dashboard';$('adminPage').hidden=id==='dashboard';if(id==='dashboard')window.dispatchEvent(new Event('router:dashboard'));header();if(id!=='dashboard')render();$('adminPage').scrollTop=0;closeModal();loadConfigs();}
 function setSub(group,id){if(!subtabs[group]?.some(x=>x[0]===id))return;sub[group]=id;setPage(group);}
 // Retain the latest failure independently of transient success notifications.
 function persistentError(detail){
@@ -249,6 +250,7 @@ function labelDataCells(){
  }
 }
 // Native configuration state is read from configd. Browser models are views.
+let navigationRevision = 0;
 const configurations = new Map();
 const configurationErrors = new Map();
 let configTransaction = null;
@@ -298,8 +300,9 @@ function hydrateConfig(component, target, config) {
     if (client) Object.assign(client, config);
   }
 }
-async function readConfig(component, target = 'router') {
+async function readConfig(component, target = 'router', revision = navigationRevision) {
   const result = await window.management.api('/settings/read', 'POST', {component, target});
+  if (revision !== navigationRevision || !isAuthed()) throw new Error('Settings view changed');
   configurations.set(configKey(component, target), result);
   configurationErrors.delete(configKey(component,target));
   hydrateConfig(component, target, result.config);
@@ -335,18 +338,25 @@ function refreshAdmin() {
 async function loadConfigs() {
   if (configLoading || !isAuthed()) return;
   configLoading = true;
-  const location = page + '/' + (sub[page] || '');
+  const revision = navigationRevision;
   try {
     // Sequential IPC keeps the bounded server queue available for authentication.
-    for (const [component,target] of pageConfigs()) {
-      try { await readConfig(component,target); }
-      catch (error) { configurations.delete(configKey(component,target)); configurationErrors.set(configKey(component,target),error.message); }
+    const requests = page === 'dashboard' ? [
+      ...ZONE_ORDER.flatMap(zone => [['wifi',zone],['zone',zone]]),
+      ['radio','r24'],['radio','r5'],['wan','router'],['dns','router'],
+      ['ipv6','router'],['forward','router'],['routes','router'],['sqm','router']
+    ].filter(([component,target]) => !configurations.has(configKey(component,target))) : pageConfigs();
+    for (const [component,target] of requests) {
+      if (revision !== navigationRevision) break;
+      try { await readConfig(component,target,revision); }
+      catch (error) { if (revision !== navigationRevision) break; configurationErrors.set(configKey(component,target),error.message); }
+      if (revision === navigationRevision) refreshAdmin();
     }
-    if (page === 'network' && sub.network === 'tailscale') await refreshTailscale();
+    if (revision === navigationRevision && page === 'network' && sub.network === 'tailscale') await refreshTailscale();
   } finally {
     configLoading = false;
-    if (location === page + '/' + (sub[page] || '')) refreshAdmin();
-    else if (location !== page + '/' + (sub[page] || '')) loadConfigs();
+    if (revision === navigationRevision) refreshAdmin();
+    else loadConfigs();
   }
 }
 function formAdapter(type, values) {
@@ -372,13 +382,20 @@ function formAdapter(type, values) {
   if (['dns','ipv6','leds','system','tailscale'].includes(type)) return [type,'router',values];
   return null;
 }
-async function reviewConfig(component, target, params) {
+async function reviewConfig(component, target, params, displayedRevision) {
   if (!isAuthed()) return;
   try {
     const current = await readConfig(component,target);
+    if (displayedRevision && current.revision !== displayedRevision) {
+      inlineDirty = false;
+      closeModal();
+      refreshAdmin();
+      toast('Settings changed. Review the current values before applying your edit.');
+      return;
+    }
     pending = {component,target,revision:current.revision,idempotency_key:crypto.randomUUID(),params};
     const publicValues = Object.fromEntries(Object.entries(params).map(([key,value]) => [key,/password|private|config|publicKey/i.test(key) ? (value ? '[supplied]' : '[unchanged]') : value]));
-    openModal('REVIEW / ' + component.toUpperCase(), `<pre class="broker-preview">${esc(JSON.stringify(publicValues,null,2))}</pre><div class="review-warning">RAM-only trial. The router validates and applies this change. Confirm within 90 seconds after a successful apply, or the supervisor restores the previous configuration. Forwarding-policy changes use the CPU path while configured.</div><div class="form-actions">${btn('Cancel','cancel')}${btn('Apply change','config-apply','','primary')}</div>`);
+    openModal('REVIEW / ' + component.toUpperCase(), `<pre class="broker-preview">${esc(JSON.stringify(publicValues,null,2))}</pre><div class="review-warning">${persistentMode()?'Confirmed changes survive reboot.':'Changes are temporary until reboot.'} The router validates and applies this change. Confirm within 90 seconds after a successful apply, or the supervisor restores the previous configuration. Forwarding-policy changes use the CPU path while configured.</div><div class="form-actions">${btn('Cancel','cancel')}${btn('Apply change','config-apply','','primary')}</div>`);
   } catch (error) { toast('Configuration unavailable. ' + error.message); }
 }
 function showConfigTransaction() {
@@ -414,8 +431,9 @@ async function pollConfig() {
       if (configTransaction.state === 'recovery_failed') {openModal('CONFIGURATION / RECOVERY',`<p class="section-desc">${esc(configTransaction.component+'/'+configTransaction.target)} recovery failed (${esc(configTransaction.failure||'rollback_failed')}). The previous configuration snapshot is retained.</p><div class="form-actions">${btn('Retry rollback','config-revert','','primary')}${btn('Close','cancel')}</div>`);return;}
       if(configTransaction.failure)persistentError({code:configTransaction.failure,path:configTransaction.component+'/'+configTransaction.target,requestId:configTransaction.transaction_id});
       if(configTransaction.state==='reverted')toast(configTransaction.failure?'Apply failed. The previous configuration was restored.':'Previous configuration restored.');
-      if(configTransaction.state==='committed')toast('Configuration confirmed in RAM.');
+      if(configTransaction.state==='committed')toast(configTransaction.persistent?'Configuration saved persistently.':'Configuration confirmed in RAM.');
       inlineDirty = false;
+      navigationRevision++;
       configurations.clear();
       await loadConfigs();
     }
@@ -513,7 +531,8 @@ function gateControls() {
     if(element.dataset.form==='wifi:iot'){const isolation=element.querySelector('[name=clientIsolation]');if(isolation){isolation.checked=true;isolation.disabled=true;isolation.title='Mandatory isolation for this zone';}}
     const values = valForm(element);
     const adapter = formAdapter(element.dataset.form, values);
-    const ready = element.dataset.form!=='ts-peer-admin' && (!adapter || (configurations.has(configKey(adapter[0],adapter[1])) || configurations.has(configKey(adapter[0],'all'))));
+    const ready = element.dataset.form!=='ts-peer-admin' && (!adapter || (!configurationErrors.has(configKey(adapter[0],adapter[1])) && (configurations.has(configKey(adapter[0],adapter[1])) || configurations.has(configKey(adapter[0],'all')))));
+    if (adapter && !element.dataset.configRevision) element.dataset.configRevision=configurations.get(configKey(adapter[0],adapter[1]))?.revision||'';
     for (const button of element.querySelectorAll('button[type=submit]')) {
       button.disabled = !ready || !isAuthed();
       button.title = ready ? 'Validate and review this RAM configuration' : 'Waiting for the native configuration adapter';
@@ -664,7 +683,7 @@ async function handleForm(element) {
     if(type.startsWith('zone:'))Object.assign(values,zoneParams(values));
     const adapter=formAdapter(type,values);
     if (!adapter) return toast('This form requires a verified platform adapter.');
-    return reviewConfig(...adapter);
+    return reviewConfig(...adapter,element.dataset.configRevision);
   } catch (error) { toast(error.message); }
 }
 async function handleShell(command) {
@@ -680,7 +699,7 @@ async function handleShell(command) {
 function tick(){if(configTransaction?.state==='pending_confirmation'&&$('confirmClock'))$('confirmClock').textContent=fmtTime(Math.max(0,Math.ceil((configTransaction.remaining_ms-(performance.now()-configSeen))/1000)));if(wifiTransaction?.state==='pending_confirmation'&&$('confirmClock'))$('confirmClock').textContent=fmtTime(Math.max(0,Math.ceil((wifiTransaction.remaining_ms-(performance.now()-wifiSeen))/1000)));sessionValid=remainingSession()>0;const text=$('sessionCountdown');if(text){text.textContent=sessionValid?fmtTime(remainingSession()):'EXPIRED';text.className=sessionValid?'timer':'frozen';}}
 let wifiTransaction=null,wifiTimer=null,wifiSeen=0;
 async function submitWifi(){if(!pending)return;const request={...pending};closeModal();try{const result=await window.management.api('/wifi/ssid','POST',request);wifiTransaction=result;wifiSeen=performance.now();if(result.state==='idle'||result.state==='committed'||result.state==='reverted'){toast('SSIDs are already configured.');return;}openConfirm();}catch(e){if(e.status&&e.status<500){toast('SSID change rejected: '+e.message);if(e.status!==401)window.management.refresh();return;}toast('Apply response: '+e.message+'. Checking router transaction state.');}pollWifi();}
-async function pollWifi(){if(wifiTimer)clearTimeout(wifiTimer);wifiTimer=null;if(!window.management.remaining())return;try{const result=await window.management.api('/wifi/transaction');wifiTransaction=result;wifiSeen=performance.now();if(['applying','pending_confirmation','rolling_back'].includes(result.state)){openConfirm();wifiTimer=setTimeout(pollWifi,1500);}else{confirming=null;closeModal();await window.management.refresh();render();toast(result.state==='committed'?'SSID change confirmed (RAM only).':result.state==='reverted'?'Previous SSIDs restored.':result.state==='recovery_failed'?'Radio recovery failed; use SSH/console to inspect.':'No pending SSID change.');}}catch(e){if(e.status===401)return;wifiTimer=setTimeout(pollWifi,2000);}}
+async function pollWifi(){if(wifiTimer)clearTimeout(wifiTimer);wifiTimer=null;if(!window.management.remaining())return;try{const result=await window.management.api('/wifi/transaction');wifiTransaction=result;wifiSeen=performance.now();if(['applying','pending_confirmation','rolling_back'].includes(result.state)){openConfirm();wifiTimer=setTimeout(pollWifi,1500);}else{confirming=null;closeModal();await window.management.refresh();render();toast(result.state==='committed'?(result.persistent?'SSID change saved persistently.':'SSID change confirmed in RAM.'):result.state==='reverted'?'Previous SSIDs restored.':result.state==='recovery_failed'?'Radio recovery failed; use SSH/console to inspect.':'No pending SSID change.');}}catch(e){if(e.status===401)return;wifiTimer=setTimeout(pollWifi,2000);}}
 async function finishWifi(action){if(!wifiTransaction?.transaction_id)return;try{await window.management.api('/wifi/'+action,'POST',{transaction_id:wifiTransaction.transaction_id});}catch(e){toast('Transaction: '+e.message);}pollWifi();}
 window.addEventListener('router:logout',()=>{if(wifiTimer)clearTimeout(wifiTimer);wifiTimer=null;wifiTransaction=null;confirming=null;});
 // Delegated handlers keep every rebuilt page and modal interactive.
@@ -712,9 +731,9 @@ window.addEventListener('router:state',event=>{
  if(!configurations.has(configKey('wifi','home')))home.enabled=home.band2||home.band5;
  model.clients=(v.devices?.items||[]).map(c=>({...c,medium:c.medium||'link unknown',rx:'n/a',tx:'n/a',signal:null,blocked:model.clients.find(old=>old.mac===c.mac)?.blocked??false,reserved:model.clients.find(old=>old.mac===c.mac)?.reserved??false}));
  model.services=model.services.filter(service=>!service.protected).concat((v.services||[]).map(x=>({...x,purpose:{mgmtd:'Supervisor',authd:'Argon2id and sessions',webd:'HTTPS and API',statsd:'Read-only sampler',configd:'Configuration gate'}[x.name]||'Service',pss:x.pss_kib==null?'n/a':(x.pss_kib/1024).toFixed(2),protected:true})));
- $('managementStatus').textContent='RAM / CONFIGURATION';refreshAdmin();
+ $('managementStatus').textContent=v.persistent_storage?'PERSISTENT / CONFIGURATION':'RAM / CONFIGURATION';refreshAdmin();
 });
 window.addEventListener('router:snapshot',event=>{const v=event.detail,lan=v.interfaces?.find(x=>x.id==='lan'),wan=v.interfaces?.find(x=>x.id==='wan');if(lan?.ipv4_address)model.zones.home.gateway=lan.ipv4_address;if(wan&&!configurations.has(configKey('wan'))){model.network.wanAddress=wan.ipv4_address||'';model.network.wanMtu=wan.mtu??1500;}if(page==='network'&&['hardware','wan'].includes(sub.network))refreshAdmin();});
-window.addEventListener('router:logout',()=>{clearTimeout(configTimer);clearTimeout(tailscaleTimer);clearTimeout(terminalTimer);configTransaction=null;configurations.clear();sessionValid=false;shellOpen=false;closeModal();logs=[];model.clients=[];model.services=[];model.tailscale.peers=[];model.wireguard.peers=[];model.sshLeases=[];setPage('dashboard');});
+window.addEventListener('router:logout',()=>{clearTimeout(configTimer);clearTimeout(tailscaleTimer);clearTimeout(terminalTimer);configTransaction=null;configurations.clear();configurationErrors.clear();sessionValid=false;shellOpen=false;closeModal();logs=[];model.clients=[];model.services=[];model.tailscale.peers=[];model.wireguard.peers=[];model.sshLeases=[];setPage('dashboard');});
 window.routerAdmin={openMenu,nav:setPage};header();setPage('dashboard');setInterval(tick,1000);tick();
 })();

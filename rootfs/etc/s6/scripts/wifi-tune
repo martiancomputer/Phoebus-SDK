@@ -40,7 +40,8 @@ IF=wlan0
 # and pushes 100 for the default (high) setting -- see the case statement in
 # rtk_wlan.sh. What the driver defaults to when nobody sets it is unknown, and
 # an attenuated PA would look exactly like our symptom.
-tune "$IF" powerpercent 100
+power=$(/usr/sbin/config-store --radio-power r5) || exit 1
+tune "$IF" powerpercent "$power"
 
 # The driver defaults to dynamic DL/UL OFDMA and consumes that setting
 # on the first interface open. Leave its MIB value intact here.

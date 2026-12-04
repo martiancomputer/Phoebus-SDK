@@ -557,7 +557,7 @@ pll_ocp_freq_mhz(void)
     if (0 != cmu_mode) {
         cpu_mhz /= (1<<freq_div);
     }
-    printk("CPU clock is %u\n", cpu_mhz );
+    pr_info_once("CPU clock is %u\n", cpu_mhz);
     return cpu_mhz;
 }
 

@@ -886,6 +886,13 @@ void rtw_deinit_os_handler(struct dvobj_priv *dvobj, struct rtw_os_handler *hand
 	handler->cpu_id = WORK_CPU_UNBOUND;
 }
 
+/* Preserve the historical per-CPU queues across the 7.4 workqueue API. */
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 4, 0)
+#define RTW_PHL_WQ_FLAGS (WQ_HIGHPRI | WQ_MEM_RECLAIM | WQ_PERCPU)
+#else
+#define RTW_PHL_WQ_FLAGS (WQ_HIGHPRI | WQ_MEM_RECLAIM)
+#endif
+
 u8 rtw_plfm_init_handler_ext(void *drv_priv,
                              struct rtw_phl_handler *phl_handler)
 {
@@ -921,7 +928,7 @@ u8 rtw_plfm_init_handler_ext(void *drv_priv,
 		phl_handler->type = RTW_PHL_HANDLER_PRIO_HIGH;
 		#else /* CONFIG_SMP_SWQ_TX */
 		phl_handler->type = RTW_PHL_HANDLER_PRIO_LOW;
-		os_handler->work_data.wq = alloc_workqueue("PHL_TX", WQ_HIGHPRI | WQ_MEM_RECLAIM, 0);
+		os_handler->work_data.wq = alloc_workqueue("PHL_TX", RTW_PHL_WQ_FLAGS, 0);
 		#endif /* CONFIG_SMP_SWQ_TX */
 		#endif /* RTW_TX_CPU_BALANCE */
 		break;
@@ -946,7 +953,7 @@ u8 rtw_plfm_init_handler_ext(void *drv_priv,
 		phl_handler->type = RTW_PHL_HANDLER_PRIO_HIGH;
 		#else /* CORE_RX_PRIO_HIGH */
 		phl_handler->type = RTW_PHL_HANDLER_PRIO_LOW;
-		os_handler->work_data.wq = alloc_workqueue("EVENT", WQ_HIGHPRI | WQ_MEM_RECLAIM, 0);
+		os_handler->work_data.wq = alloc_workqueue("EVENT", RTW_PHL_WQ_FLAGS, 0);
 		#endif /* CORE_RX_PRIO_HIGH */
 		#endif /* RTW_RX_CPU_BALANCE */
 		break;
@@ -965,7 +972,7 @@ u8 rtw_plfm_init_handler_ext(void *drv_priv,
 		if (phl_handler->type != RTW_PHL_HANDLER_PRIO_LOW)
 			break;
 		os_handler->work_data.wq = alloc_workqueue("MP TEST",
-										WQ_HIGHPRI | WQ_MEM_RECLAIM, 0);
+										RTW_PHL_WQ_FLAGS, 0);
 		#if defined(RTW_RX_CPU_BALANCE)
 		os_handler->cpu_id = CPU_ID_TBD;
 		#endif

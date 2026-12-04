@@ -25,10 +25,10 @@
 
 #define WDIR RUNTIME "/mgmtd/wifi"
 #define FILE_MAX 16384
-enum phase { IDLE, APPLYING, PENDING, COMMITTED, REVERTING, REVERTED, FAILED };
+enum phase { IDLE, APPLYING, PENDING, COMMITTED, REVERTING, REVERTED, FAILED, CONFIRMING };
 static const char *const phases[] = {
     "idle",         "applying", "pending_confirmation", "committed",
-    "rolling_back", "reverted", "recovery_failed"};
+    "rolling_back", "reverted", "recovery_failed", "pending_confirmation"};
 static const char *const conf[] = {"/etc/hostapd-2g.conf", "/etc/hostapd.conf"};
 static const char *const meta[] = {"/etc/router-mgmt/radio2.conf",
                                    "/etc/router-mgmt/radio5.conf"};
@@ -204,8 +204,8 @@ static int status_json(char *out, size_t cap) {
   buffer_init(&b, out, cap);
   buffer_printf(
       &b,
-      "{\"available\":%s,\"persistent\":false,\"ssid_only\":true,\"revision\":",
-      valid ? "true" : "false");
+      "{\"available\":%s,\"persistent\":%s,\"ssid_only\":true,\"revision\":",
+      valid ? "true" : "false", persistent_configuration() ? "true" : "false");
   if (valid)
     buffer_string(&b, rev);
   else
@@ -224,7 +224,7 @@ static int status_json(char *out, size_t cap) {
   buffer_string(&b, tx.id);
   buffer_printf(
       &b, ",\"state\":\"%s\",\"remaining_ms\":%llu,\"confirm_seconds\":%u}",
-      phases[tx.phase <= FAILED ? tx.phase : FAILED],
+      phases[tx.phase <= CONFIRMING ? tx.phase : FAILED],
       (unsigned long long)(tx.deadline > boottime_ms()
                                ? tx.deadline - boottime_ms()
                                : 0),
@@ -451,12 +451,17 @@ static int wifi_setup(void) {
       return -1;
     memcpy(&tx, journal, sizeof(tx));
     explicit_bzero(journal, sizeof(journal));
-    if (tx.magic != 0x57494649 || tx.version != 1 || tx.phase > FAILED ||
+    if (tx.magic != 0x57494649 || tx.version != 1 || tx.phase > CONFIRMING ||
         tx.mask > 3 || tx.id[sizeof(tx.id) - 1] || tx.key[64] ||
         tx.ssid[0][32] || tx.ssid[1][32])
       return -1;
     usable = true;
-    if (tx.phase == APPLYING || tx.phase == PENDING || tx.phase == REVERTING ||
+    if (tx.phase == CONFIRMING) {
+      int matched = confirmed_settings_match("wifi-commit-id", tx.id);
+      if (matched < 0) return -1;
+      if (matched) { tx.phase = COMMITTED; (void)save(); }
+      else rollback();
+    } else if (tx.phase == APPLYING || tx.phase == PENDING || tx.phase == REVERTING ||
         tx.phase == FAILED)
       rollback();
   } else if (errno != ENOENT)
@@ -595,7 +600,7 @@ void wifi_request(int fd, enum role role, const struct request *r) {
   }
   if (inspect || status)
     goto done;
-  if (!usable) {
+  if (!usable && !(confirm && tx.phase == CONFIRMING)) {
     code = 503;
     error = "wifi_recovery_required";
     goto done;
@@ -753,6 +758,20 @@ void wifi_request(int fd, enum role role, const struct request *r) {
     if (confirm) {
       if (tx.phase == COMMITTED)
         goto done;
+      if (tx.phase == CONFIRMING) {
+        int matched = confirmed_settings_match("wifi-commit-id", tx.id);
+        if (matched > 0) {
+          tx.phase = COMMITTED;
+          usable = true;
+          (void)save();
+          publish();
+        } else {
+          if (!matched) rollback();
+          code = 503;
+          error = "durability_uncertain";
+        }
+        goto done;
+      }
       if (tx.phase != PENDING || boottime_ms() >= tx.deadline) {
         code = 409;
         error = "confirmation_expired_or_not_ready";
@@ -776,14 +795,22 @@ void wifi_request(int fd, enum role role, const struct request *r) {
         error = "candidate_changed_during_confirmation";
         goto done;
       }
-      tx.phase = COMMITTED;
+      tx.phase = CONFIRMING;
       tx.deadline = 0;
-      if (save()) {
+      int commit_result = save() ? -1 : commit_confirmed_settings("wifi-commit-id", tx.id);
+      if (commit_result == -2) {
+        usable = false;
+        code = 503;
+        error = "durability_uncertain";
+      } else if (commit_result) {
         rollback();
         code = 503;
         error = "confirmation_failed";
-      } else
+      } else {
+        tx.phase = COMMITTED;
+        (void)save();
         publish();
+      }
     } else {
       if (tx.phase == REVERTED)
         goto done;
@@ -822,5 +849,5 @@ done:
 }
 
 bool wifi_busy(void) {
-  return child || tx.phase == PENDING || tx.phase == FAILED;
+  return child || tx.phase == PENDING || tx.phase == FAILED || tx.phase == CONFIRMING;
 }
