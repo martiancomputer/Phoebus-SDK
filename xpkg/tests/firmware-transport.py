@@ -26,7 +26,7 @@ with tempfile.TemporaryDirectory() as directory:
     threading.Thread(target=server.serve_forever,daemon=True).start()
     library=root/'transport.so'
     subprocess.run(['cc','-std=c11','-Wall','-Wextra','-Werror','-shared','-fPIC',
-        f'-DRPK_WGET_PATH="{wget}"','-I'+str(HERE),str(HERE/'repository.c'),'-o',str(library)],check=True)
+        f'-DRPK_WGET_PATH="{wget}"','-I'+str(HERE),str(HERE/'repository.c'),str(HERE/'progress.c'),'-o',str(library)],check=True)
     lib=C.CDLL(str(library))
     lib.rpk_fetch_file.argtypes=[C.c_char_p,C.c_size_t,C.c_int,C.POINTER(C.c_size_t),C.c_char_p,C.c_size_t]
     error=C.create_string_buffer(256)

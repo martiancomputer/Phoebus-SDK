@@ -2,16 +2,31 @@
 set -eu
 if [ -e /etc/persistent-config-required ]; then
  # Configure interfaces before replay, keeping dependent services stopped.
- s6-rc -l /run/s6-rc/live -u change ethernet
+ /usr/libexec/boot-mark network-start
+ s6-rc -l /run/s6-rc/live -u change network
+ /usr/libexec/boot-mark network-ready
  /usr/sbin/mgmtd --restore-uplink
  # Keep WAN management and all forwarding closed while the rest is replayed.
  /bin/sh /etc/s6/scripts/wan-boot-guard
- s6-rc -l /run/s6-rc/live -u change wan
+ # DHCP opens its selected port while the other wired ports open in parallel.
+ s6-rc -l /run/s6-rc/live -u change wan ethernet
+ /usr/libexec/boot-mark ethernet-ready
+ s6-rc -l /run/s6-rc/live -u change syslogd klogd logging
  /usr/sbin/config-store --start-uplink
  : > /run/router-mgmt/boot-replay
  s6-rc -l /run/s6-rc/live -u change nat
- /usr/sbin/mgmtd --restore-config
+ /usr/libexec/boot-mark policy-restore-start
+ if /usr/sbin/mgmtd --restore-config; then
+  :
+ else
+  rc=$?
+  echo "boot: confirmed policy replay failed (status $rc); forwarding remains guarded" >&2
+  /usr/libexec/boot-mark policy-restore-failed
+  exit "$rc"
+ fi
+ /usr/libexec/boot-mark policy-restore-end
  /usr/sbin/config-store --forwarding-ready
+ /usr/libexec/boot-mark forwarding-ready
  rm /run/router-mgmt/boot-replay
 fi
 mkdir -p /run/router-mgmt

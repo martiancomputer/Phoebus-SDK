@@ -1080,6 +1080,7 @@ static int reconcile_locked(const struct policy_model *model) {
     return -1;
   }
   int result = -1;
+  const char *stage = "compile";
   char mangle6[2048], nat6[2048], set_flushes[4096], ipv6_tables[512];
   bool nat6_available =
       read_small("/proc/net/ip6_tables_names", ipv6_tables,
@@ -1087,6 +1088,7 @@ static int reconcile_locked(const struct policy_model *model) {
       (strstr(ipv6_tables, "nat\n") || !strcmp(ipv6_tables, "nat"));
   int exit_server = tailscale_advertises_exit();
   if (exit_server < 0) {
+    fprintf(stderr, "policy: tailscale-preferences failed (errno %d)\n", errno);
     free(filter);
     free(nat);
     free(mangle);
@@ -1375,7 +1377,13 @@ static int reconcile_locked(const struct policy_model *model) {
     char peer4[INET_ADDRSTRLEN], peer6[INET6_ADDRSTRLEN];
     int port4 = tailscale_peerapi_endpoint(AF_INET, peer4, sizeof(peer4));
     int port6 = tailscale_peerapi_endpoint(AF_INET6, peer6, sizeof(peer6));
-    if (port4 < 0 || port6 < 0 || (!port4 && !port6))
+    /* Offline boot has no PeerAPI listener yet (NoState / null URLs).
+     * DNS ingress is optional until that listener exists. Confirmed exit
+     * forwarding policy must still compile so the boot-ready barrier can
+     * release the daemon. LocalAPI/parser failures remain fail closed.
+     */
+    stage = "tailscale-peerapi";
+    if (port4 < 0 || port6 < 0)
       goto done;
     if (port4)
       buffer_printf(
@@ -1413,6 +1421,7 @@ static int reconcile_locked(const struct policy_model *model) {
       buffer_printf(&x, "-A UI_MGMT_F -i tailscale0 -j DROP\n");
     }
   }
+  stage = "tailscale-home-route";
   char tailscale_subnet[64];
   int home_route =
       tailscale_home_route(tailscale_subnet, sizeof(tailscale_subnet));
@@ -1447,9 +1456,11 @@ static int reconcile_locked(const struct policy_model *model) {
   const char *const ipset[] = {"/usr/sbin/ipset", "restore", "-exist", NULL};
   /* Creating an absent set cannot affect existing rules. Preserve active set
    * contents until the guard is installed, including on preflight failure. */
+  stage = "set-create";
   if (s.used && command(ipset, sets, s.used))
     goto done;
   /* Reject unsupported rule syntax/extensions before a forwarding DROP. */
+  stage = "table-preflight";
   if (preflight_table(false, filter, f.used) ||
       preflight_table(true, v6, x.used) ||
       preflight_table(false, nat, n.used) ||
@@ -1460,15 +1471,20 @@ static int reconcile_locked(const struct policy_model *model) {
   char existing_routes[POLICY_TEXT];
   const char *const route_check[] = {
       "/usr/sbin/ip-full", "-N", "-4", "route", "show", "table", "all", NULL};
+  stage = "route-preflight";
   if (platform_run(route_check, NULL, 0, existing_routes,
                    sizeof(existing_routes), 2000) < 0)
     goto done;
+  stage = "bridge-preflight";
   if (check_bridge_controls())
     goto done;
+  stage = "forwarding-guard";
   if (force_guard(true) || command(sysctl, NULL, 0))
     goto done;
+  stage = "set-flush";
   if (sf.used && command(ipset, set_flushes, sf.used))
     goto done;
+  stage = "table-restore";
   if (restore_table(false, filter, f.used) || restore_table(true, v6, x.used) ||
       restore_table(false, nat, n.used) ||
       restore_table(false, mangle, m.used) ||
@@ -1476,6 +1492,7 @@ static int reconcile_locked(const struct policy_model *model) {
       (nat6_available && restore_table(true, nat6, n6.used)) ||
       policy_routes(model, wan))
     goto done;
+  stage = "table-hooks";
   if (hook(false, "filter", "INPUT", "UI_MGMT_I", false) ||
       hook(true, "filter", "INPUT", "UI_MGMT_I", false) ||
       hook(false, "filter", "FORWARD", "UI_MGMT_F", false) ||
@@ -1486,11 +1503,18 @@ static int reconcile_locked(const struct policy_model *model) {
       hook(true, "mangle", "PREROUTING", "UI_MGMT_M", false) ||
       (nat6_available && hook(true, "nat", "POSTROUTING", "UI_MGMT_S", false)))
     goto done;
+  stage = "dns-ssh-finalize";
   if (platform_write("/etc/dnsmasq-policy.conf", dns, d.used, 0600) ||
       restart("dnsmasq") || administration_firewall() || force_guard(false))
     goto done;
   result = 0;
 done:
+  if (result) {
+    int saved_errno = errno;
+    safe_log("policy", stage, 500, 0);
+    fprintf(stderr, "policy: %s failed (errno %d)\n", stage, saved_errno);
+    errno = saved_errno;
+  }
   free(filter);
   free(nat);
   free(mangle);
@@ -1516,7 +1540,23 @@ int policy_interface_used(const char *interface) {
   return used;
 }
 
-int policy_reconcile(void) {
+/* Startup may overlap the independent LAN SSH firewall transaction. Only the
+ * boot caller waits; API/event-loop callers retain nonblocking contention.
+ */
+static int policy_lock(int fd, unsigned wait_ms) {
+  uint64_t deadline = boottime_ms() + wait_ms;
+  for (;;) {
+    if (!flock(fd, LOCK_EX | LOCK_NB)) return 0;
+    int error = errno;
+    if (!wait_ms || (error != EWOULDBLOCK && error != EAGAIN && error != EINTR)) {
+      errno = error;
+      return -1;
+    }
+    if (boottime_ms() >= deadline) { errno = ETIMEDOUT; return -1; }
+    usleep(20000);
+  }
+}
+static int policy_reconcile_wait(unsigned wait_ms) {
   if (mgmt_boot_restore) return 0;
   struct policy_model *model = calloc(1, sizeof(*model));
   if (!model)
@@ -1526,14 +1566,21 @@ int policy_reconcile(void) {
   struct stat st;
   if (lock < 0 || fstat(lock, &st) || !S_ISREG(st.st_mode) ||
       st.st_uid != (mgmt_test ? geteuid() : 0) || (st.st_mode & 0022) ||
-      flock(lock, LOCK_EX | LOCK_NB) || load_model(model))
+      policy_lock(lock, wait_ms) || load_model(model))
     goto done;
   result = reconcile_locked(model);
+  goto finished;
 done:
+  fprintf(stderr, "policy: lock-or-model failed (errno %d)\n", errno);
+  safe_log("policy", "lock-or-model", 500, 0);
+finished:
   close_fd(&lock);
   free(model);
   return result;
 }
+
+int policy_reconcile(void) { return policy_reconcile_wait(0); }
+int policy_reconcile_boot(void) { return policy_reconcile_wait(20000); }
 
 #define ADAPTER(name, label)                                                   \
   static int name##_read(const char *t, char *o, size_t n) {                   \

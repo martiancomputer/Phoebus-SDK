@@ -16,7 +16,7 @@ with tempfile.TemporaryDirectory(prefix='management-tailscale-') as directory:
     (root/'proc/sys/net/ipv6/conf/all').mkdir(parents=True)
     (root/'proc/sys/net/ipv4/ip_forward').write_text('1\n')
     (root/'proc/sys/net/ipv6/conf/all/forwarding').write_text('0\n')
-    status={'BackendState':'NeedsLogin','AuthURL':'','Version':'test-version',
+    status={'BackendState':'Running','AuthURL':'','Version':'test-version',
             'Self':{'HostName':'test-router','DNSName':'test-router.invalid.',
                     'PeerAPIURL':['http://192.0.2.99:22','http://192.0.2.1:40123','http://[2001:db8::1]:40124']},
             'TailscaleIPs':['192.0.2.1','2001:db8::1'], 'CurrentTailnet':{'Name':'fixture.invalid'},
@@ -49,7 +49,18 @@ with tempfile.TemporaryDirectory(prefix='management-tailscale-') as directory:
                     prefs['ExitNodeIP']=''
             result=(prefs if self.path.endswith('prefs') else status if self.path.endswith('status')
                     else {'PrivateField':'PRIVATE_CANARY'})
-            body=json.dumps(result).encode()
+            mode_path=root/'peerapi-mode'
+            mode=mode_path.read_text().strip() if mode_path.exists() else ''
+            if mode and self.path.endswith('prefs'):
+                result={**prefs,'WantRunning':True,'AdvertiseRoutes':['0.0.0.0/0','::/0']}
+            if mode and self.path.endswith('status'):
+                result=json.loads(json.dumps(status))
+                if mode=='offline':
+                    result['BackendState']='NoState'
+                    result['Self']['PeerAPIURL']=None
+                elif mode=='changed':
+                    result['Self']['PeerAPIURL']=['http://192.0.2.1:40125']
+            body=(b'{' if mode=='malformed' and self.path.endswith('status') else json.dumps(result).encode())
             self.send_response(200)
             self.send_header('Transfer-Encoding','chunked')
             self.end_headers()
@@ -68,7 +79,7 @@ with tempfile.TemporaryDirectory(prefix='management-tailscale-') as directory:
                         '-fsanitize=address,undefined','-fno-omit-frame-pointer','-g',
                         str(SOURCE/'tests/tailscale.c'),str(SOURCE/'tailscale.c'),
                         str(SOURCE/'platform.c'),str(SOURCE/'settings.c'),str(SOURCE/'common.c'),
-                        '-lcrypto','-o',str(binary)],check=True)
+                        '-Wl,--wrap=settings_busy,--wrap=settings_recovery_required','-lcrypto','-o',str(binary)],check=True)
         subprocess.run([str(binary),str(root)],check=True,timeout=10)
         assert prefs['ExitNodeID']=='n-fixture-exit' and prefs['ExitNodeIP']==''
         server.shutdown()

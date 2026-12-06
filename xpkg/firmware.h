@@ -12,6 +12,7 @@ struct rpk_firmware_manifest {
 };
 int rpk_firmware_manifest_parse(const void *, size_t,
                                 struct rpk_firmware_manifest *, char *, unsigned);
+int rpk_firmware_image_check_fd(int, uint64_t, char *, unsigned);
 int rpk_firmware_image_check(const char *, uint64_t, char *, unsigned);
 int rpk_firmware_download(const char *, char *, unsigned);
 int rpk_firmware_install(const char *, int reboot_after, char *, unsigned);

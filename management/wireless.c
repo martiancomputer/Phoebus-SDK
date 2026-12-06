@@ -16,6 +16,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/file.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
@@ -43,7 +44,8 @@ struct wifi_config {
 };
 struct radio_config {
   bool enabled;
-  unsigned width, operating_width;
+  unsigned width, operating_width, operating_channel, center;
+  int secondary;
   char channel[8], power[12];
   unsigned percentage;
 };
@@ -674,6 +676,7 @@ static int wifi_apply(const char *target, const char *directory,
   struct wifi_config value;
   if (zone < 0 || desired_wifi(directory, rollback, &value))
     return -1;
+  if (mgmt_boot_restore && load_wifi((unsigned)zone, &value)) return -1;
   int result = 0;
   char mask_text[8];
   if (settings_get(directory, "wifi-mask", mask_text, sizeof(mask_text)) <= 0)
@@ -690,7 +693,7 @@ static int wifi_apply(const char *target, const char *directory,
     char path[128], name[32];
     config_path((unsigned)zone, band, path, sizeof(path));
     snprintf(name, sizeof(name), rollback ? "wifi-old%u" : "wifi-new%u", band);
-    int rc = rollback ? settings_restore_file(directory, name, path)
+    int rc = mgmt_boot_restore ? 0 : rollback ? settings_restore_file(directory, name, path)
                       : settings_install(directory, name, path, 0600);
     if (rc)
       result = -1;
@@ -730,6 +733,119 @@ static int zone_read(const char *, char *, size_t);
 static int zone_prepare(const struct json *, int, const char *, const char *);
 static int zone_apply(const char *, const char *, bool);
 
+/* One capability source is shared with ACS: the running wiphy, after its
+ * regulatory flags and every occupied 20 MHz subchannel have been checked. */
+struct channel_option {
+  unsigned channel, mask, center[3];
+  int secondary[3];
+};
+struct radio_channels {
+  struct channel_option option[64];
+  unsigned count;
+  bool live;
+};
+static int channel_number(const char *text, unsigned *number) {
+  if (!text || !*text || *text == '0') return -1;
+  for (const char *p = text; *p; p++)
+    if (*p < '0' || *p > '9') return -1;
+  char *end;
+  errno = 0;
+  unsigned long n = strtoul(text, &end, 10);
+  if (errno || *end || n > 196 || !n) return -1;
+  *number = (unsigned)n;
+  return 0;
+}
+static int channel_rows(struct radio_channels *caps, unsigned band,
+                        unsigned width, const char *rows) {
+  unsigned slot = width == 80 ? 2 : width == 40 ? 1 : 0;
+  while (*rows) {
+    unsigned channel, frequency, center;
+    int secondary, consumed = 0;
+    if (sscanf(rows, "%u %u %u %d%n", &channel, &frequency, &center,
+               &secondary, &consumed) != 4 || consumed <= 0 ||
+        (rows[consumed] && rows[consumed] != '\n') ||
+        secondary < -1 || secondary > 1 ||
+        (!band && (channel < 1 || channel > 13 ||
+                   frequency != 2407 + channel * 5)) ||
+        (band && !((channel >= 36 && channel <= 48 && !(channel % 4)) ||
+                   (channel >= 149 && channel <= 177 && channel % 4 == 1))) ||
+        (band && frequency != 5000 + channel * 5) ||
+        (width == 20 && (center != frequency || secondary)) ||
+        (width != 20 && !secondary) ||
+        (width == 40 && center != (unsigned)((int)frequency + secondary * 10)) ||
+        (width == 80 && (center < frequency ? frequency - center : center - frequency) != 10 &&
+                        (center < frequency ? frequency - center : center - frequency) != 30))
+      return -1;
+    unsigned i;
+    for (i = 0; i < caps->count && caps->option[i].channel != channel; i++);
+    if (i == caps->count) {
+      if (i == 64) return -1;
+      caps->option[i].channel = channel;
+      caps->count++;
+    }
+    caps->option[i].mask |= 1u << slot;
+    caps->option[i].center[slot] = center;
+    caps->option[i].secondary[slot] = secondary;
+    rows += consumed;
+    if (*rows == '\n') rows++;
+  }
+  return 0;
+}
+static int discover_channels(unsigned band, struct radio_channels *caps) {
+  char info[2048], phy[24], rows[4096];
+  char *text = malloc(32768);
+  unsigned index;
+  const char *const device[] = {"/usr/sbin/iw", "dev", root_interfaces[band], "info", NULL};
+  memset(caps, 0, sizeof(*caps));
+  if (!text) return -1;
+  int count = platform_run(device, NULL, 0, info, sizeof(info), 1500);
+  char *wiphy = count > 0 ? strstr(info, "wiphy ") : NULL;
+  int used = 0;
+  if (!wiphy || sscanf(wiphy, "wiphy %u%n", &index, &used) != 1 || index > 255 ||
+      (wiphy[used] && wiphy[used] != '\n' && wiphy[used] != '\r')) goto fail;
+  snprintf(phy, sizeof(phy), "phy%u", index);
+  const char *const query[] = {"/usr/sbin/iw", "phy", phy, "info", NULL};
+  count = platform_run(query, NULL, 0, text, 32768, 1500);
+  if (count <= 0 || count >= 32767) goto fail;
+  for (unsigned slot = 0; slot < (band ? 3u : 2u); slot++) {
+    const char *width = slot == 2 ? "width=80" : slot == 1 ? "width=40" : "width=20";
+    const char *const parse[] = {"/bin/busybox", "awk", "-v", "mode=channels",
+      "-v", band ? "band=5" : "band=2", "-v", width, "-f",
+      "/usr/libexec/wifi-acs.awk", NULL};
+    int n = platform_run(parse, text, (size_t)count, rows, sizeof(rows), 1500);
+    if (n < 0 || n >= (int)sizeof(rows) - 1 ||
+        channel_rows(caps, band, slot == 2 ? 80 : slot == 1 ? 40 : 20, rows)) goto fail;
+  }
+  free(text);
+  if (!caps->count) return -1;
+  caps->live = true;
+  return 0;
+fail:
+  free(text);
+  memset(caps, 0, sizeof(*caps));
+  return -1;
+}
+static void current_channels(unsigned band, const struct radio_config *value,
+                             struct radio_channels *caps) {
+  unsigned channel;
+  memset(caps, 0, sizeof(*caps));
+  if (channel_number(value->channel, &channel)) channel = value->operating_channel;
+  if (!channel ||
+      (!band && channel > 13) ||
+      (band && !((channel >= 36 && channel <= 48 && !(channel % 4)) ||
+                  (channel >= 149 && channel <= 177 && channel % 4 == 1)))) return;
+  caps->count = 1;
+  caps->option[0].channel = channel;
+  caps->option[0].mask = value->width == 80 ? 4 : value->width == 40 ? 2 : 1;
+}
+static struct channel_option *find_channel(struct radio_channels *caps, unsigned channel,
+                                           unsigned width) {
+  unsigned slot = width == 80 ? 2 : width == 40 ? 1 : 0;
+  for (unsigned i = 0; i < caps->count; i++)
+    if ((!channel || caps->option[i].channel == channel) &&
+        (caps->option[i].mask & (1u << slot))) return &caps->option[i];
+  return NULL;
+}
 static int radio_json(const struct radio_config *value, char *output,
                       size_t capacity) {
   struct buffer b;
@@ -849,6 +965,7 @@ static int load_radio(unsigned band, struct radio_config *value) {
     explicit_bzero(text, sizeof(text));
     return -1;
   }
+  if (channel_number(value->channel, &value->operating_channel)) value->operating_channel = 0;
   if (!strcmp(value->channel, "0"))
     strcpy(value->channel, "auto");
   if (config_value(text, "ht_capab", field, sizeof(field)) > 0 &&
@@ -865,10 +982,18 @@ static int load_radio(unsigned band, struct radio_config *value) {
       !json_parse(&j, state, strlen(state)) &&
       settings_boolean(&j, 0, "enabled", &value->enabled))
     return -1;
+  char desired[8];
+  if (existing_state("radio", band ? "r5" : "r24", state, sizeof(state)) > 0 &&
+      !json_parse(&j, state, strlen(state)) &&
+      settings_string(&j, 0, "channel", desired, sizeof(desired), true) >= 0 &&
+      !strcmp(desired, "auto")) strcpy(value->channel, "auto");
   char status[4096];
   if (!mgmt_test &&
-      ap_status(root_interfaces[band], status, sizeof(status)) > 0)
+      ap_status(root_interfaces[band], status, sizeof(status)) > 0) {
     value->operating_width = radio_width_from_status(status);
+    if (config_value(status, "channel", field, sizeof(field)) > 0)
+      (void)channel_number(field, &value->operating_channel);
+  }
   if (radio_percentage(band, &value->percentage, false)) {
     /* Older RTL8192cd builds return -1 for an unregistered MIB name,
      * surfaced as EPERM, even for a CAP_NET_ADMIN caller. Preserve power
@@ -887,9 +1012,29 @@ static int load_radio(unsigned band, struct radio_config *value) {
 static int radio_read(const char *target, char *output, size_t capacity) {
   int band = band_index(target);
   struct radio_config value;
-  return band < 0 || load_radio((unsigned)band, &value)
-             ? -1
-             : radio_json(&value, output, capacity);
+  if (band < 0 || load_radio((unsigned)band, &value)) return -1;
+  struct radio_channels caps;
+  if (discover_channels((unsigned)band, &caps)) current_channels((unsigned)band, &value, &caps);
+  char state[512];
+  int n = radio_json(&value, state, sizeof(state));
+  if (n < 1) return -1;
+  struct buffer b;
+  buffer_init(&b, output, capacity);
+  buffer_printf(&b, "%.*s,\"operatingChannel\":%u,\"channelSource\":\"%s\",\"autoAvailable\":%s,\"channelOptions\":[",
+                n - 1, state, value.operating_channel,
+                caps.live ? "driver-regulatory" : "current-config-only",
+                caps.live && band ? "true" : "false");
+  for (unsigned i = 0; i < caps.count; i++) {
+    buffer_printf(&b, "%s{\"channel\":%u,\"widths\":[", i ? "," : "", caps.option[i].channel);
+    bool comma = false;
+    for (unsigned slot = 0; slot < 3; slot++) if (caps.option[i].mask & (1u << slot)) {
+      buffer_printf(&b, "%s%u", comma ? "," : "", slot == 2 ? 80 : slot == 1 ? 40 : 20);
+      comma = true;
+    }
+    buffer_printf(&b, "]}");
+  }
+  buffer_printf(&b, "]}");
+  return b.failed ? -1 : (int)b.used;
 }
 static int radio_text(const char *source, unsigned band,
                       const struct radio_config *value, char *output,
@@ -918,17 +1063,11 @@ static int radio_text(const char *source, unsigned band,
                          : (unsigned)strtoul(value->channel, NULL, 10);
   buffer_printf(&b, "channel=%u\nht_capab=[SHORT-GI-20]%s\n", channel,
                 value->width > 20
-                    ? (!band && channel >= 10 ? "[HT40-][SHORT-GI-40]"
+                    ? (value->secondary < 0 ? "[HT40-][SHORT-GI-40]"
                                               : "[HT40+][SHORT-GI-40]")
                     : "");
   if (band) {
-    unsigned center = value->width == 80   ? (channel < 100   ? 42
-                                              : channel < 149 ? 106
-                                                              : 155)
-                      : value->width == 40 ? channel + 2
-                                           : channel;
-    if (!channel)
-      center = 0;
+    unsigned center = value->center ? value->center : channel;
     buffer_printf(&b,
                   "vht_oper_chwidth=%u\nvht_oper_centr_freq_seg0_idx=%u\nhe_"
                   "oper_chwidth=%u\nhe_oper_centr_freq_seg0_idx=%u\n",
@@ -942,8 +1081,6 @@ static int radio_prepare(const struct json *j, int params, const char *target,
   const char *const keys[] = {"enabled", "channel", "width", "power",
                               "txpowerPercent"};
   const char *const powers[] = {"low", "medium", "high", "unchanged", "custom"};
-  const char *const channels2[] = {"1", "6", "11"}, *const channels5[] = {
-                                                        "36", "44", "149"};
   int band = band_index(target);
   struct radio_config old, value;
   memset(&value, 0, sizeof(value));
@@ -957,10 +1094,28 @@ static int radio_prepare(const struct json *j, int params, const char *target,
                       true) < 0 ||
       settings_integer(j, params, "width", 20, 80, &value.width) ||
       !settings_enum(value.power, powers, 5) ||
-      !settings_enum(value.channel, band ? channels5 : channels2, 3) ||
       (value.width != 20 && value.width != 40 && value.width != 80) ||
       (!band && value.width == 80))
     return -1;
+  struct radio_channels caps;
+  bool live = !discover_channels((unsigned)band, &caps);
+  unsigned channel = 0, slot = value.width == 80 ? 2 : value.width == 40 ? 1 : 0;
+  bool automatic = !strcmp(value.channel, "auto");
+  if ((!automatic && channel_number(value.channel, &channel)) ||
+      (automatic && (!band || (!live && strcmp(old.channel, "auto"))))) return -1;
+  if (!live) {
+    /* An unavailable probe permits preserving the current geometry only. */
+    if ((strcmp(value.channel, old.channel) && channel != old.operating_channel) ||
+        value.width != old.width) return -1;
+  } else {
+    if (automatic && old.operating_channel &&
+        find_channel(&caps, old.operating_channel, value.width)) channel = old.operating_channel;
+    struct channel_option *option = find_channel(&caps, channel, value.width);
+    if (!option) return -1;
+    value.operating_channel = option->channel;
+    value.secondary = option->secondary[slot];
+    value.center = band ? (option->center[slot] - 5000) / 5 : 0;
+  }
   bool custom = !strcmp(value.power, "custom");
   if (custom != (json_get(j, params, "txpowerPercent") >= 0))
     return -1;
@@ -993,9 +1148,19 @@ static int radio_prepare(const struct json *j, int params, const char *target,
     snprintf(name, sizeof(name), "radio-old%u", zone);
     if (settings_snapshot_file(directory, name, path))
       return -1;
-    if (settings_read_file(path, source, sizeof(source)) <= 0)
-      continue;
-    n = radio_text(source, (unsigned)band, &value, candidate,
+    int count = settings_read_file(path, source, sizeof(source));
+    if (count <= 0) {
+      if (zone && count < 0 && errno == ENOENT) continue;
+      explicit_bzero(source, sizeof(source));
+      return -1;
+    }
+    struct radio_config concrete = value;
+    if (automatic) snprintf(concrete.channel, sizeof(concrete.channel), "%u", value.operating_channel);
+    if (!live) {
+      /* Preserve validated existing PHY parameters when capability discovery fails. */
+      n = (int)strlen(source);
+      memcpy(candidate, source, (size_t)n + 1);
+    } else n = radio_text(source, (unsigned)band, &concrete, candidate,
                    sizeof(candidate));
     snprintf(name, sizeof(name), "radio-new%u", zone);
     if (n < 0 || settings_put(directory, name, candidate, (size_t)n, 0600)) {
@@ -1008,7 +1173,7 @@ static int radio_prepare(const struct json *j, int params, const char *target,
   explicit_bzero(candidate, sizeof(candidate));
   return 0;
 }
-static int radio_apply(const char *target, const char *directory,
+static int radio_apply_locked(const char *target, const char *directory,
                        bool rollback) {
   int band = band_index(target);
   char state[512], path[128], name[40], candidate[CONF_MAX];
@@ -1033,8 +1198,8 @@ static int radio_apply(const char *target, const char *directory,
     if (!rollback &&
         settings_get(directory, name, candidate, sizeof(candidate)) < 0)
       continue;
-    if (rollback ? settings_restore_file(directory, name, path)
-                 : settings_install(directory, name, path, 0600))
+    if (!mgmt_boot_restore && (rollback ? settings_restore_file(directory, name, path)
+                 : settings_install(directory, name, path, 0600)))
       result = -1;
   }
   explicit_bzero(candidate, sizeof(candidate));
@@ -1073,6 +1238,16 @@ static int radio_apply(const char *target, const char *directory,
   if (power &&
       (radio_percentage((unsigned)band, &observed, false) || observed != power))
     result = -1;
+  return result;
+}
+
+static int radio_apply(const char *target, const char *directory, bool rollback) {
+  int lock = fixed_open(RUNTIME "/radio-control.lock", O_RDWR | O_CREAT, 0600);
+  if (lock < 0) return -1;
+  if (flock(lock, LOCK_EX | LOCK_NB)) { close_fd(&lock); return -1; }
+  int result = radio_apply_locked(target, directory, rollback);
+  flock(lock, LOCK_UN);
+  close_fd(&lock);
   return result;
 }
 

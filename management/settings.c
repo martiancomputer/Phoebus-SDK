@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 #include "settings.h"
+#include "config-store.h"
 #include "platform.h"
 #include "network.h"
 #include "wireless.h"
@@ -167,6 +168,8 @@ done:
 }
 
 static int remove_ram_file(const char *path) {
+  bool durable_etc = !strncmp(path,"/etc/",5) && !access("/run/persistent-config-v2",F_OK);
+  if (mgmt_boot_restore && durable_etc) return 0;
   char directory[192];
   if (strlen(path) >= sizeof(directory))
     return -1;
@@ -182,7 +185,8 @@ static int remove_ram_file(const char *path) {
   if (fd >= 0 && !fstat(fd, &st) && st.st_uid == (mgmt_test ? geteuid() : 0) &&
       !(st.st_mode & 0022) && !fstatfs(fd, &fs) &&
       (mgmt_test || (unsigned long)fs.f_type == (unsigned long)TMPFS_MAGIC ||
-       (unsigned long)fs.f_type == (unsigned long)RAMFS_MAGIC)) {
+       (unsigned long)fs.f_type == (unsigned long)RAMFS_MAGIC ||
+       (durable_etc && (unsigned long)fs.f_type == 0x24051905UL))) {
     if ((!unlinkat(fd, name, 0) || errno == ENOENT) && !fsync(fd))
       result = 0;
   }
@@ -692,6 +696,7 @@ bool settings_reaped(pid_t pid, int status) {
     transaction.phase = success ? SETTINGS_REVERTED : SETTINGS_FAILED;
     transaction.deadline = 0;
     int saved = save_journal();
+    if (success && persistent_configuration() && config_store_end(mgmt_test ? mgmt_prefix : "/")) saved = -1;
     healthy = success && !saved;
   }
   return true;
@@ -1026,7 +1031,7 @@ void settings_request(int fd, enum role role, const struct request *request) {
     hex_encode(random, 16, transaction.transaction_id + 3);
     memcpy(transaction.owner, owner, 32);
     memcpy(transaction.request_digest, digest, 32);
-    if (save_journal() || rotate_revision_nonce() || launch_worker(false)) {
+    if ((persistent_configuration() && config_store_begin(mgmt_test ? mgmt_prefix : "/")) || save_journal() || rotate_revision_nonce() || launch_worker(false)) {
       transaction.phase = SETTINGS_FAILED;
       healthy = false;
       (void)save_journal();
@@ -1127,6 +1132,7 @@ finish:
  * Each adapter keeps its existing schema and fixed executable allowlist.
  */
 int tailscale_boot_restore(void);
+int tailscale_boot_start(void);
 /* Restore only the uplink before the DHCP worker is released. Remaining
  * adapters and policy still complete before forwarding is enabled.
  */
@@ -1183,10 +1189,27 @@ int settings_boot_restore(void) {
     previous_mode = early_mode[0] - '0';
   else if (early_length >= 0 || errno != ENOENT) return -1;
   if (settings_offload_quiesce()) return -1;
+  if (!mgmt_test && !access("/run/router-mgmt/boot-replay", F_OK)) {
+    uint64_t started = boottime_ms();
+    if (tailscale_boot_start()) return -1;
+    safe_log("boot", "tailscale-start", 200, boottime_ms() - started);
+  }
   char parameters[SETTINGS_FILE_MAX];
   for (unsigned i = 0; i < sizeof(order) / sizeof(order[0]); i++) {
     if (!strcmp(order[i].component, "__vpn")) {
-      if (vpn_boot_restore() || tailscale_boot_restore()) return -1;
+      /* Wireless/zone state is now final. Release LAN-only services in
+       * parallel with VPN/policy replay; the boot forwarding guard remains. */
+      if (!mgmt_test && !access("/run/router-mgmt/boot-replay",F_OK)) {
+        char output[256];
+        const char *const start[]={"/bin/sh","/etc/s6/scripts/boot-local-services",NULL};
+        if(platform_run(start,NULL,0,output,sizeof(output),10000)<0)return -1;
+      }
+      uint64_t started = boottime_ms();
+      if (vpn_boot_restore()) return -1;
+      safe_log("boot", "wireguard", 200, boottime_ms() - started);
+      started = boottime_ms();
+      if (tailscale_boot_restore()) return -1;
+      safe_log("boot", "tailscale", 200, boottime_ms() - started);
       continue;
     }
     if (!strcmp(order[i].component, "wan") || !strcmp(order[i].component, "ipv6")) {
@@ -1206,14 +1229,19 @@ int settings_boot_restore(void) {
     path_name(full, sizeof(full), directory);
     if (mkdir(full, 0700) && errno != EEXIST) return -1;
     const struct settings_adapter *adapter = find_adapter(order[i].component);
+    uint64_t started=boottime_ms();
+    safe_log("boot",order[i].component,100,0);
     if (!adapter || adapter->prepare(&json, 0, order[i].target, directory)) return -1;
     if (!strcmp(order[i].component, "wifi") &&
         settings_put(directory, "wifi-mask", "3", 1, 0600)) return -1;
     if (adapter->apply(order[i].target, directory, false)) return -1;
+    safe_log("boot",order[i].component,200,boottime_ms()-started);
     explicit_bzero(parameters, sizeof(parameters));
   }
   mgmt_boot_restore = false;
-  if (policy_reconcile()) return -1;
+  uint64_t policy_started = boottime_ms();
+  if (policy_reconcile_boot()) return -1;
+  safe_log("boot", "policy", 200, boottime_ms() - policy_started);
   int saved_mode = previous_mode;
   int length = settings_read_file(RUNTIME "/mgmtd/restore-accelerator-router.json",
                                   parameters, sizeof(parameters));

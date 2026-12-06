@@ -1,0 +1,78 @@
+#!/bin/sh
+# One-shot s6 worker, independent of the requesting SSH/HTTP connection.
+# Never force/lazy-unmount or detach a busy UBI. Failure leaves console recovery.
+set -eu
+umask 077
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+cd /run
+trap 'rmdir /run/power/active 2>/dev/null || :' EXIT
+read -r action < /run/power/action
+case "$action" in reboot|halt|poweroff) ;; *) exit 2 ;; esac
+mark() { /usr/libexec/boot-mark "shutdown-$1"; }
+stop_service() {
+ [ -p "$1/supervise/control" ] || return 0
+ /bin/s6-svc -d "$1"
+}
+wait_service() {
+ [ -p "$1/supervise/control" ] || return 0
+ read -r now _ < /proc/uptime
+ remaining=$((deadline - ${now%%.*}))
+ [ "$remaining" -gt 0 ] || { echo 'Shutdown deadline exceeded; not resetting' >&2; exit 1; }
+ /bin/s6-svwait -d -t "$((remaining * 1000))" "$1"
+}
+mark begin
+# Existing package transactions must complete before services are stopped.
+if [ -d /run/rpk ]; then
+ exec 9<>/run/rpk/lock
+ /bin/busybox flock -n 9 || { echo 'Package transaction active; shutdown cancelled' >&2; exit 1; }
+fi
+# Let management resolve an active transaction before stopping its dependencies.
+read -r now _ < /proc/uptime; deadline=$((${now%%.*} + 30))
+stop_service /run/service/mgmtd
+wait_service /run/service/mgmtd
+for service in /run/service/*; do
+ case "${service##*/}" in power-control|getty-console) continue ;; esac
+ stop_service "$service"
+done
+read -r now _ < /proc/uptime; deadline=$((${now%%.*} + 30))
+for service in /run/service/*; do
+ case "${service##*/}" in power-control|getty-console) continue ;; esac
+ wait_service "$service"
+done
+exec 9>&-
+mark services-stopped
+if [ -e /etc/persistent-config-required ]; then
+ source=$(awk '$2=="/data" && $3=="ubifs" {print $1}' /proc/mounts)
+ case "$source" in ubi[0-9]*:rootdata) ;; *) echo 'Unexpected rootdata mount; not resetting' >&2; exit 1 ;; esac
+ ubi=${source%%:*}; number=${ubi#ubi}
+ case "$number" in ''|*[!0-9]*) exit 1 ;; esac
+ mtd=$(cat "/sys/class/ubi/$ubi/mtd_num")
+ case "$(cat "/sys/class/mtd/mtd$mtd/name")" in system|ubi_device_1) ;; *) exit 1 ;; esac
+ # Stop remaining sessions holding persistent homes/configuration open. The
+ # worker and PID 1 are excluded; all supervisors have RAM working directories.
+ for signal in TERM KILL; do
+  pids=$(/bin/busybox fuser -m /data 2>/dev/null || :)
+  for pid in $pids; do
+   case "$pid" in 0|1|"$$"|*[!0-9]*) continue ;; esac
+   kill -"$signal" "$pid" 2>/dev/null || :
+  done
+  [ -z "$pids" ] || sleep 1
+ done
+ sync
+ # Deepest bind mounts first; this includes credentials, packages, /etc,
+ # /etc/dropbear and persistent homes. /data is detached last.
+ mounts=$(awk -v src="$source" '$1==src && $3=="ubifs" && $2!="/data" {print length($2),$2}' /proc/mounts | sort -rn)
+ printf '%s\n' "$mounts" | while read -r length target; do
+  [ -z "$target" ] || umount "$target"
+ done
+ umount /data
+ mark rootdata-unmounted
+ ubidetach -d "$number" /dev/ubi_ctrl
+ [ ! -e "/sys/class/ubi/$ubi/mtd_num" ] || { echo 'UBI still attached; not resetting' >&2; exit 1; }
+ mark ubi-detached
+else
+ sync
+fi
+mark reset
+/bin/busybox "$action" -f

@@ -17,6 +17,7 @@ unsigned platform_authorize(const struct request *request, bool mutation,
                             char session[65]);
 void platform_request(int fd, enum role role, const struct request *request);
 uint64_t platform_tick(void);
+void tailscale_network_event(void);
 int tailscale_home_route(char *output, size_t capacity);
 int tailscale_advertises_exit(void);
 int tailscale_peerapi_endpoint(int family, char *address, size_t capacity);

@@ -100,10 +100,9 @@ static uint32_t crc_update(uint32_t crc, const unsigned char *bytes, size_t leng
     for (size_t i = 0; i < length; i++) crc = table[(crc ^ bytes[i]) & 255] ^ (crc >> 8);
     return crc;
 }
-int rpk_firmware_image_check(const char *path, uint64_t expected,
+int rpk_firmware_image_check_fd(int fd, uint64_t expected,
                               char *error, unsigned error_size)
 {
-    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
     struct stat st;
     unsigned char header[64], buffer[65536];
     int result = -1;
@@ -133,6 +132,13 @@ int rpk_firmware_image_check(const char *path, uint64_t expected,
     if ((crc ^ UINT32_MAX) != data_crc) goto out;
     result = 0;
 out:
-    close(fd);
     return result ? fail(error, error_size, "firmware image format, size or CRC invalid") : 0;
+}
+
+int rpk_firmware_image_check(const char *path, uint64_t expected, char *error, unsigned size)
+{
+ int fd=open(path,O_RDONLY|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC);
+ if(fd<0)return fail(error,size,"firmware image unavailable");
+ int rc=rpk_firmware_image_check_fd(fd,expected,error,size);
+ close(fd);return rc;
 }

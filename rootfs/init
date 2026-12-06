@@ -34,6 +34,8 @@ for arg in $(cat /proc/cmdline); do
  fi
 done
 
+/usr/libexec/boot-mark runtime-mounts-ready
+
 # Restore confirmed configuration before any network or management service starts.
 if [ -e /etc/persistent-config-required ]; then
  if ! /bin/sh /sbin/config-storage-init; then
@@ -41,6 +43,24 @@ if [ -e /etc/persistent-config-required ]; then
   exec setsid -c /bin/sh -l 0<>/dev/console 1>&0 2>&0
  fi
 fi
+
+# Explicit development RAM boots retain SSH without pretending it is durable.
+if [ ! -e /etc/persistent-config-required ]; then
+ mkdir -p /ssh /run/ssh /etc/dropbear
+ chmod 0700 /ssh
+ for entry in /etc/dropbear/*; do
+  [ -e "$entry" ] || [ -L "$entry" ] || continue
+  target=/ssh/${entry##*/}
+  if [ ! -e "$target" ] && [ ! -L "$target" ]; then cp -a "$entry" "$target"; fi
+ done
+ cp /usr/share/ssh/server.conf /ssh/server.conf
+ chmod 0600 /ssh/server.conf
+ cp /ssh/server.conf /run/ssh/server.conf
+ mount -o bind /ssh /etc/dropbear
+ echo 'init: explicit RAM trial; SSH identity and configuration are ephemeral'
+fi
+
+/usr/libexec/boot-mark persistent-config-ready
 
 # Mount the persistent package store, or a bounded RAM workspace for trials.
 if [ -x /usr/bin/xpkg ]; then
@@ -81,10 +101,16 @@ echo
 
 # --- compile the s6-rc service database (on-target; the tools are MIPS bins) ---
 # Output to tmpfs; rc-bootstrap (in the scandir) loads it once s6-svscan is up.
-if s6-rc-compile /run/s6-rc/compiled /etc/s6/source 2>&1; then
-	echo "init: s6-rc database compiled"
+if /usr/sbin/service-reload --boot 2>&1; then
+ echo "init: persistent s6 definitions validated and compiled"
 else
-	echo "init: WARNING s6-rc-compile failed (direct scandir services still run)"
+ echo "init: invalid service overrides; using immutable firmware service defaults"
+ mkdir -p /run/s6-recovery
+ cp -a /usr/share/factory/etc/s6/. /run/s6-recovery/
+ mount -o bind /run/s6-recovery /etc/s6
+ rm -rf /run/s6-rc/candidate /run/s6-rc/compiled
+ /usr/sbin/service-reload --boot || exec setsid -c /bin/sh -l 0<>/dev/console 1>&0 2>&0
+ : > /run/service-recovery-mode
 fi
 
 # --- assemble the live scandir (tmpfs) from the read-only service repo ---
@@ -93,6 +119,7 @@ fi
 cp -a /etc/s6/sv/. /run/service/ 2>/dev/null
 
 # --- hand PID 1 to s6-svscan (supervises /run/service forever) ---
+/usr/libexec/boot-mark supervisor-start
 echo "init: handing off to s6-svscan"
 exec s6-svscan -t0 /run/service
 

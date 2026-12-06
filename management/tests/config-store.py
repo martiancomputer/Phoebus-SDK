@@ -41,6 +41,9 @@ with tempfile.TemporaryDirectory() as temporary:
     assert store.config_store_matches(argument,b'run/router-mgmt/mgmtd/settings-commit-id',b'tx-confirmed') == 1
     snapshot = root / 'data/config/confirmed.bin'
     original = snapshot.read_bytes()
+    inode=snapshot.stat().st_ino
+    assert store.config_store_save(argument)==0
+    assert snapshot.stat().st_ino==inode
     assert b'pending transaction' not in original
     assert b'ephemeral lease' not in original
     assert b'fixture-private-key' in original
@@ -54,6 +57,24 @@ with tempfile.TemporaryDirectory() as temporary:
     assert ssid.read_bytes() == b'ssid=confirmed\n'
     assert vpn.read_bytes() == b'fixture-private-key\n'
     assert not transient.exists() and not lease.exists()
+    # Persistent /etc must retain CLI edits, but an unconfirmed transaction
+    # still restores its durable pre-apply generation after a cold boot.
+    store.config_store_begin.argtypes=[ctypes.c_char_p]
+    store.config_store_end.argtypes=[ctypes.c_char_p]
+    marker_v2=write('run/persistent-config-v2', b'')
+    ssid.write_bytes(b'ssid=cli-edited\n')
+    assert store.config_store_restore(argument)==0
+    assert ssid.read_bytes()==b'ssid=cli-edited\n'
+    assert store.config_store_begin(argument)==0
+    ssid.write_bytes(b'ssid=unconfirmed-new\n')
+    assert store.config_store_restore(argument)==0
+    assert ssid.read_bytes()==b'ssid=cli-edited\n'
+    assert not (root/'data/config/pending').exists()
+    marker_v2.unlink()
+    # Restore the original fixture used by the fault-injection checks below.
+    ssid.write_bytes(b'ssid=confirmed\n')
+    assert store.config_store_save(argument)==0
+    original=snapshot.read_bytes()
     # A failed data sync preserves the old generation. A failed directory sync
     # is reported distinctly, so the caller can recover the committed identity.
     marker = root / 'run/router-mgmt/mgmtd/settings-commit-id'

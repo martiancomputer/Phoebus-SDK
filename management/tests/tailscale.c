@@ -6,11 +6,35 @@
 #include <unistd.h>
 #include <sys/stat.h>
 #include <sys/socket.h>
-int policy_reconcile(void) { return 0; }
+int tailscale_boot_start(void);
+static unsigned policy_calls;
+static bool policy_failure, retry_busy, retry_recovery;
+int policy_reconcile(void) { policy_calls++; return policy_failure ? -1 : 0; }
+bool wifi_busy(void) { return false; }
+bool __wrap_settings_busy(void) { return retry_busy; }
+bool __wrap_settings_recovery_required(void) { return retry_recovery; }
+void tailscale_test_network_event(uint64_t now);
+uint64_t tailscale_test_network_tick(uint64_t now);
 int main(int argc,char **argv) {
   assert(argc==2&&strlen(argv[1])<sizeof(mgmt_prefix));
   strcpy(mgmt_prefix,argv[1]);
   mgmt_test=true;
+  assert(tailscale_boot_start()<0);
+  mgmt_boot_restore=true;
+  assert(tailscale_boot_start()<0); /* No replay barrier/uplink: never warm. */
+  char fixture[768];
+  path_name(fixture,sizeof(fixture),RUNTIME);assert(!mkdir(fixture,0700));
+  path_name(fixture,sizeof(fixture),RUNTIME "/mgmtd");assert(!mkdir(fixture,0700));
+  assert(!platform_write(RUNTIME "/boot-replay","",0,0600));
+  assert(!platform_write(RUNTIME "/mgmtd/uplink-restored","1",1,0600));
+  assert(tailscale_boot_start()<0); /* IPv4 forwarding still enabled. */
+  assert(!platform_write("/proc/sys/net/ipv4/ip_forward","0\n",2,0600));
+  assert(!tailscale_boot_start() && mgmt_boot_restore);
+  assert(!platform_write("/proc/sys/net/ipv6/conf/all/forwarding","1\n",2,0600));
+  assert(tailscale_boot_start()<0);
+  assert(!platform_write("/proc/sys/net/ipv6/conf/all/forwarding","0\n",2,0600));
+  assert(!platform_write("/proc/sys/net/ipv4/ip_forward","1\n",2,0600));
+  mgmt_boot_restore=false;
   struct json json;
   assert(!json_parse(&json,"{}",2));
   char output[8192];
@@ -62,5 +86,45 @@ int main(int argc,char **argv) {
   assert(strstr(output,"\"online\":true")&&strstr(output,"\"exit\":true"));
   assert(!strstr(output,"PRIVATE_CANARY"));
   assert(tailscale_operation("tailscale.logout",&json,0,output,sizeof(output))>0);
-  puts("Tailscale bounded LocalAPI, registration, peer projection and secret redaction passed");
+  /* Replay done while WAN is offline; only event-triggered finite retries run. */
+  assert(!platform_write("/peerapi-mode", "offline", 7, 0600));
+  unsigned before = policy_calls;
+  tailscale_test_network_event(1000);
+  assert(tailscale_test_network_tick(1000)==3000); /* boot marker not present */
+  assert(policy_calls==before);
+  assert(!platform_write(RUNTIME "/config-restored", "", 0, 0600));
+  assert(tailscale_test_network_tick(3000)==5000); /* null PeerAPI needs no policy mutation */
+  assert(policy_calls==before);
+  assert(!platform_write("/peerapi-mode", "online", 6, 0600));
+  retry_busy=true;
+  assert(tailscale_test_network_tick(5000)==7000 && policy_calls==before);
+  retry_busy=false; retry_recovery=true;
+  assert(tailscale_test_network_tick(7000)==9000 && policy_calls==before);
+  retry_recovery=false; policy_failure=true;
+  assert(tailscale_test_network_tick(9000)==11000 && policy_calls==before+1);
+  policy_failure=false;
+  assert(tailscale_test_network_tick(11000)==UINT64_MAX && policy_calls==before+2);
+  tailscale_test_network_event(12000);
+  assert(tailscale_test_network_tick(12000)==UINT64_MAX && policy_calls==before+2); /* unchanged tuple */
+  assert(!platform_write("/peerapi-mode", "changed", 7, 0600));
+  tailscale_test_network_event(13000);
+  assert(tailscale_test_network_tick(13000)==UINT64_MAX && policy_calls==before+3);
+  assert(!platform_write("/peerapi-mode", "malformed", 9, 0600));
+  tailscale_test_network_event(14000);
+  assert(tailscale_test_network_tick(14000)==16000 && policy_calls==before+3);
+  /* Repeated events coalesce, cannot extend the window indefinitely. */
+  tailscale_test_network_event(43000);
+  assert(tailscale_test_network_tick(44000)==UINT64_MAX && policy_calls==before+3);
+  assert(!platform_write("/peerapi-mode", "offline", 7, 0600));
+  tailscale_test_network_event(50000);
+  assert(tailscale_test_network_tick(50000)==52000 && policy_calls==before+4); /* revoke stale listener */
+  for (uint64_t now=52000; now<80000; now+=2000)
+    (void)tailscale_test_network_tick(now);
+  assert(tailscale_test_network_tick(80000)==UINT64_MAX);
+  assert(policy_calls==before+4);
+  /* The boot-ready inotify event can arm a fresh window after an early one expired. */
+  assert(!platform_write("/peerapi-mode", "online", 6, 0600));
+  tailscale_test_network_event(90000);
+  assert(tailscale_test_network_tick(90000)==UINT64_MAX && policy_calls==before+5);
+  puts("Tailscale LocalAPI, redaction and bounded event-driven PeerAPI recovery passed");
 }

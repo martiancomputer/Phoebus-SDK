@@ -9,5 +9,50 @@
 # and the tracked parent exits, so s6 respawns endlessly while orphaned shells pile
 # up. cttyhack execs (no fork), grabs the ctty if it can, and the tracked pid stays
 # the shell -> one clean, supervised shell.
+# Follow the kernel console through the bootloader -> Linux -> shell handoff.
+# Only accept the supported rates (and the normal optional 8N1 suffix).
+# Keep the recovery default when the command line is missing or malformed.
+baud=115200
+cmdline=
+IFS= read -r cmdline < /proc/cmdline || :
+for arg in $cmdline; do
+	case "$arg" in
+		console=ttyS0,*)
+			rate=${arg#console=ttyS0,}
+			rate=${rate%n8}
+			baud=115200
+			case "$rate" in 9600|19200|38400|57600|115200|230400|460800|921600) baud=$rate ;; esac
+			;;
+	esac
+done
 exec 0<>/dev/ttyS0 1>&0 2>&0
+stty "$baud"
+# A 16-byte FIFO has little scheduling margin at high rates. Keep the
+# standard low-rate policy intact; high-rate console transfers need an early
+# RX interrupt and an online CPU away from the default CPU0 interrupt load.
+if [ "$baud" -ge 460800 ]; then
+	if ! (printf '1\n' > /sys/class/tty/ttyS0/rx_trig_bytes) 2>/dev/null; then
+		echo 'getty-console: warning: cannot lower UART RX trigger' >&2
+	fi
+	cpu=${SERIAL_RX_CPU:-2}
+	case "$cpu" in
+		-) ;; # Disable affinity tuning while retaining the high-rate RX trigger.
+		*[!0-9]*|'') echo 'getty-console: warning: invalid SERIAL_RX_CPU' >&2 ;;
+		*)
+			online=$(cat "/sys/devices/system/cpu/cpu$cpu/online" 2>/dev/null)
+			# CPU0 may omit its online file because it cannot be hot-unplugged.
+			if [ "$online" = 1 ] || { [ "$cpu" = 0 ] && [ -d /sys/devices/system/cpu/cpu0 ]; }; then
+				irq=$(cat /sys/class/tty/ttyS0/irq 2>/dev/null)
+				case "$irq" in
+					*[!0-9]*|''|0) echo 'getty-console: warning: UART IRQ unavailable' >&2 ;;
+					*)
+						if ! (printf '%s\n' "$cpu" > "/proc/irq/$irq/smp_affinity_list") 2>/dev/null; then
+							echo 'getty-console: warning: cannot set UART IRQ affinity' >&2
+						fi ;;
+				esac
+			else
+				echo 'getty-console: warning: UART RX CPU is unavailable' >&2
+			fi ;;
+	esac
+fi
 exec cttyhack /bin/sh -l

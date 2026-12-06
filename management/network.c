@@ -5,6 +5,7 @@
 #include <arpa/inet.h>
 #include <ctype.h>
 #include <errno.h>
+#include <unistd.h>
 #include <fcntl.h>
 #include <ifaddrs.h>
 #include <net/if.h>
@@ -527,6 +528,7 @@ static int parse_dns(const struct json *json, int params,
              ? -1
              : 0;
 }
+static const char *resolver_file(bool learned);
 static int dns_prepare(const struct json *json, int params, const char *target,
                        const char *directory) {
   struct dns_config config = {0};
@@ -549,7 +551,7 @@ static int dns_prepare(const struct json *json, int params, const char *target,
   return b.failed || r.failed ||
                  state_prepare("dns", directory, state, b.used) ||
                  settings_snapshot_file(directory, "network-old-resolv",
-                                        "/etc/resolv.conf") ||
+                                        resolver_file(false)) ||
                  settings_snapshot_file(directory, "network-old-manual",
                                         "/etc/resolv.manual") ||
                  settings_put(directory, "network-new-resolv", resolver, r.used,
@@ -557,13 +559,18 @@ static int dns_prepare(const struct json *json, int params, const char *target,
              ? -1
              : 0;
 }
+static const char *resolver_file(bool learned) {
+  if (!access("/run/persistent-config-v2",F_OK))
+    return learned ? "/run/resolver/resolv.wan" : "/run/resolver/resolv.conf";
+  return learned ? "/etc/resolv.wan" : "/etc/resolv.conf";
+}
 static int dns_apply(const char *target, const char *directory, bool rollback) {
   (void)target;
   if (state_apply("dns", directory, rollback))
     return -1;
   if (rollback) {
     if (settings_restore_file(directory, "network-old-resolv",
-                              "/etc/resolv.conf") ||
+                              resolver_file(false)) ||
         settings_restore_file(directory, "network-old-manual",
                               "/etc/resolv.manual"))
       return -1;
@@ -575,15 +582,15 @@ static int dns_apply(const char *target, const char *directory, bool rollback) {
         platform_write("/etc/resolv.manual", resolver, (size_t)count, 0644))
       return -1;
     if (count) {
-      if (platform_write("/etc/resolv.conf", resolver, (size_t)count, 0644))
+      if (platform_write(resolver_file(false), resolver, (size_t)count, 0644))
         return -1;
     } else {
       char learned[1024];
       int bytes =
-          settings_read_file("/etc/resolv.wan", learned, sizeof(learned));
+          settings_read_file(resolver_file(true), learned, sizeof(learned));
       if (bytes < 0 && errno != ENOENT)
         return -1;
-      if (platform_write("/etc/resolv.conf", bytes < 0 ? "" : learned,
+      if (platform_write(resolver_file(false), bytes < 0 ? "" : learned,
                          bytes < 0 ? 0 : (size_t)bytes, 0644))
         return -1;
     }

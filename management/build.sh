@@ -60,3 +60,30 @@ for asset in index.html app.js monitor.js admin.js style.css login.css; do
 	[ "$(wc -c < "$OUT/usr/share/router-mgmt/$asset")" -le 307200 ] || { echo 'Static management asset exceeds streaming limit' >&2; exit 1; }
 done
 "${CROSS_COMPILE}readelf" -h "$OUT/usr/libexec/management-runtime" | sed -n '/Class:/p;/Data:/p;/Machine:/p'
+for helper in persistent-tree ssh-config; do
+ "${CROSS_COMPILE}gcc" -Os -Wall -Wextra -Werror "$HERE/../rootfs/$helper.c" -o "$OUT/usr/libexec/$helper"
+ "${CROSS_COMPILE}strip" "$OUT/usr/libexec/$helper"
+done
+cp "$HERE/../rootfs/usr/libexec/persistent-config" "$HERE/../rootfs/usr/libexec/ssh-start" "$OUT/usr/libexec/"
+cp "$HERE/../rootfs/config-storage-init.sh" "$OUT/sbin/config-storage-init"
+cp "$HERE/../rootfs/etc/s6/source/dropbear/run" "$OUT/etc/s6/source/dropbear/run"
+cp "$HERE/../rootfs/etc/s6/scripts/ssh-policy" "$OUT/etc/s6/scripts/ssh-policy"
+cp "$HERE/../rootfs/usr/sbin/service-reload" "$OUT/usr/sbin/"
+cp "$HERE/../rootfs/init" "$OUT/init"
+for helper in ssh-reload persistent-config-recover storage-writes; do
+ cp "$HERE/../rootfs/usr/sbin/$helper" "$OUT/usr/sbin/"
+done
+mkdir -p "$OUT/usr/share/ssh"
+cp "$HERE/../rootfs/usr/share/ssh/server.conf" "$OUT/usr/share/ssh/"
+# Boot diagnostics and orderly shutdown stay in immutable program storage.
+for helper in boot-mark power-down; do cp "$HERE/../rootfs/usr/libexec/$helper" "$OUT/usr/libexec/"; done
+cp "$HERE/../rootfs/usr/sbin/powerctl" "$OUT/usr/sbin/"
+for action in reboot halt poweroff; do ln -sfn ../usr/sbin/powerctl "$OUT/sbin/$action"; done
+mkdir -p "$OUT/etc/s6/sv/power-control"
+cp "$HERE/../rootfs/etc/s6/sv/power-control/"* "$OUT/etc/s6/sv/power-control/"
+cp "$HERE/../rootfs/etc/s6/scripts/boot-local-services" "$HERE/../rootfs/etc/s6/scripts/restore-confirmed" "$OUT/etc/s6/scripts/"
+
+for helper in network-up ethernet-up nat-up wan-boot-guard; do
+ cp "$HERE/../rootfs/etc/s6/scripts/$helper" "$OUT/etc/s6/scripts/"
+done
+cp "$HERE/../rootfs/etc/s6/source/wan/run" "$HERE/../rootfs/etc/s6/source/wan/dependencies" "$OUT/etc/s6/source/wan/"

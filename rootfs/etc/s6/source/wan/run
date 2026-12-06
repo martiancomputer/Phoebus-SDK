@@ -4,7 +4,11 @@ if ! /usr/sbin/config-store --wan-dhcp; then
  exit 0
 fi
 # DHCP client on the WAN port. -f foreground (s6 supervises), -S log to syslog.
-WAN=$(cat /run/wan_iface 2>/dev/null); [ -n "$WAN" ] || WAN=nas0
+WAN=; IFS= read -r WAN < /run/wan_iface || :; [ -n "$WAN" ] || WAN=nas0
+case "$WAN" in *[!A-Za-z0-9_.-]*|????????????????*) exit 1 ;; esac
+# Shared MAC/topology setup and the persistent uplink restore precede startup.
+# Open only this port here; LAN opening runs independently.
+ip link set dev "$WAN" up || exit 1
 read -r uptime _ < /proc/uptime
 printf '[boot %ss] wan: DHCP armed on %s; waiting for physical carrier\n' "$uptime" "$WAN"
 exec /usr/libexec/wan-exec --interface "$WAN" -- /sbin/udhcpc -f -R -t 3 -T 2 -A 3 -i "$WAN" -s /usr/share/udhcpc/default.script

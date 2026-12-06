@@ -23,7 +23,11 @@ Major Change History:
 #elif (CONFIG_WLAN_CONF_TXT_EXIST==0)
 #if IS_EXIST_PCI
 #include "../../../data_rtl8192Ffw.c"
+/* The paired normal/MP firmware payloads are identical. Keep one resident
+ * copy on RTL9607C; recovery still has permanent backing after init. */
+#if !defined(CONFIG_RTL9607C)
 #include "../../../data_rtl8192FfwMP.c"
+#endif
 #endif
 #define VAR_MAPPING(dst,src) \
 	u1Byte *data_##dst##_start = &data_##src[0]; \
@@ -31,7 +35,11 @@ Major Change History:
 
 #if IS_EXIST_PCI
 VAR_MAPPING(rtl8192Ffw, rtl8192Ffw);
+#if defined(CONFIG_RTL9607C)
+VAR_MAPPING(rtl8192FfwMP, rtl8192Ffw);
+#else
 VAR_MAPPING(rtl8192FfwMP, rtl8192FfwMP);
+#endif
 #endif
 
 #else
@@ -115,7 +123,11 @@ VAR_MAPPING(rtl8192FfwMP, rtl8192FfwMP);
 #include "../../../data_PHY_REG_MP_8192Fmp.c"
 #include "../../../data_PHY_REG_PG_8192Fmp.c"
 #if IS_EXIST_PCI
+/* The paired normal/MP firmware payloads are identical. Keep one resident
+ * copy on RTL9607C; recovery still has permanent backing after init. */
+#if !defined(CONFIG_RTL9607C)
 #include "../../../data_rtl8192FfwMP.c"
+#endif
 #endif
 #if IS_EXIST_SDIO
 #include "../../../data_rtl8192FSfwMP.c"
@@ -244,7 +256,11 @@ VAR_MAPPING(PHY_REG_8192Fmp, PHY_REG_8192Fmp);
 VAR_MAPPING(PHY_REG_PG_8192Fmp, PHY_REG_PG_8192Fmp);
 VAR_MAPPING(PHY_REG_MP_8192Fmp, PHY_REG_MP_8192Fmp);
 #if IS_EXIST_PCI
+#if defined(CONFIG_RTL9607C)
+VAR_MAPPING(rtl8192FfwMP, rtl8192Ffw);
+#else
 VAR_MAPPING(rtl8192FfwMP, rtl8192FfwMP);
+#endif
 #endif
 #if IS_EXIST_SDIO
 VAR_MAPPING(rtl8192FSfwMP, rtl8192FSfwMP);

@@ -29,8 +29,7 @@ MODULE_FIRMWARE("realtek/rtl8192xb/RTL8192XBfw_ap_u2.bin");
 /* Return 1 only when the optional external image is absent. Existing internal
  * firmware remains a recovery fallback during the bundle migration.
  */
-static int bsp_ap_firmware_8192xb(struct hal_info_t *hal,
-                                struct rtw_fw_info_t *info)
+static int bsp_ap_firmware_8192xb(struct hal_info_t *hal)
 {
     const struct firmware *fw;
     const char *name;
@@ -69,19 +68,12 @@ static int bsp_ap_firmware_8192xb(struct hal_info_t *hal,
         release_firmware(fw);
         return -EINVAL;
     }
-    if (!info->ram_buff)
-        info->ram_buff = hal_mem_alloc(hal->hal_com, RTW_MAX_FW_SIZE);
-    if (!info->ram_buff) {
-        release_firmware(fw);
-        return -ENOMEM;
-    }
-    /* ram_buff is owned/freed by the existing HAL lifecycle, including reset.
-     * No pointer into the firmware loader allocation escapes this function.
+    /* The file has just been proved byte-identical to resident firmware.
+     * Let the existing internal path select those exact bytes. Allocating a
+     * second RTW_MAX_FW_SIZE staging buffer cannot change the uploaded image.
+     * Explicit external-fw mode and atomic-context recovery remain unchanged.
      */
-    memcpy(info->ram_buff, fw->data, size);
-    info->ram_size = size;
-    info->fw_src = RTW_FW_SRC_EXTNAL;
-    printk(KERN_INFO "rtl8192xb: loaded paired BSP firmware %s\n", name);
+    printk(KERN_INFO "rtl8192xb: verified paired BSP firmware %s; using resident bytes\n", name);
     release_firmware(fw);
     return 0;
 }
@@ -485,13 +477,11 @@ enum rtw_hal_status hal_cfg_fw_8192xb(struct rtw_phl_com_t *phl_com,
 #if defined(CONFIG_RTL9607C) && defined(CONFIG_FW_LOADER) && defined(PHL_FEATURE_AP)
     if (fw_type == RTW_FW_AP && fw_cap->fw_src == RTW_FW_SRC_INTNAL &&
         fw_cap->dlram_en && !fw_cap->dlrom_en) {
-        int ret = bsp_ap_firmware_8192xb(hal, fw_info);
+        int ret = bsp_ap_firmware_8192xb(hal);
         if (ret < 0) {
             printk(KERN_ERR "rtl8192xb: BSP firmware rejected: %d\n", ret);
             goto init_fw_fail;
         }
-        if (!ret)
-            goto bsp_fw_ready;
     }
 #endif
 
@@ -544,9 +534,6 @@ enum rtw_hal_status hal_cfg_fw_8192xb(struct rtw_phl_com_t *phl_com,
 		goto init_fw_fail;
 	}
 
-#if defined(CONFIG_RTL9607C) && defined(CONFIG_FW_LOADER) && defined(PHL_FEATURE_AP)
-bsp_fw_ready:
-#endif
 	fw_info->fw_type = fw_type;
 	fw_info->fw_en = true;
 	fw_info->dlram_en = fw_cap->dlram_en;

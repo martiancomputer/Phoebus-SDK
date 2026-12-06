@@ -1,0 +1,87 @@
+#!/bin/sh
+# Configuration is data, never sourced. A fixed validated RAM snapshot is used
+# by both firewall families and Dropbear for this activation.
+set -eu
+umask 077
+mkdir -p /run/ssh
+[ -d /ssh ] && [ ! -L /ssh ] && [ "$(stat -c %u /ssh)" = 0 ] || exit 1
+[ "$(stat -c %a /ssh)" = 700 ] || chmod 0700 /ssh
+if [ ! -e /ssh/server.conf ] && [ ! -L /ssh/server.conf ]; then
+ cp /usr/share/ssh/server.conf /ssh/server.conf.new
+ chmod 0600 /ssh/server.conf.new
+ /usr/libexec/persistent-tree sync /ssh/server.conf.new
+ mv /ssh/server.conf.new /ssh/server.conf
+ /usr/libexec/persistent-tree sync /ssh
+fi
+selected=/ssh/server.conf
+if ! /usr/libexec/ssh-config --check "$selected"; then
+ echo 'ssh: invalid server.conf; attempting last known working configuration' >&2
+ selected=/ssh/server.good
+ /usr/libexec/ssh-config --check "$selected" || exit 1
+fi
+# Strict per-account ownership; do not recursively chown unrelated home files.
+for user in admin root; do
+ /usr/libexec/ssh-config --permissions "$user"
+done
+for type in ecdsa ed25519; do
+ key=/ssh/dropbear_${type}_host_key
+ if [ ! -e "$key" ] && [ ! -L "$key" ]; then
+  # Existing valid keys are retained. A corrupt key is never replaced.
+  if [ -e "$key.new" ] || [ -L "$key.new" ]; then
+   [ ! -L "$key.new" ] && dropbearkey -y -f "$key.new" >/dev/null || exit 1
+  else
+   dropbearkey -t "$type" -f "$key.new"
+  fi
+  chmod 0600 "$key.new"
+  /usr/libexec/persistent-tree sync "$key.new"
+  mv "$key.new" "$key"
+  /usr/libexec/persistent-tree sync /ssh
+ fi
+ [ ! -L "$key" ] && [ "$(stat -c %u "$key")" = 0 ] || exit 1
+ [ "$(stat -c %a "$key")" = 600 ] || chmod 0600 "$key"
+ dropbearkey -y -f "$key" >/dev/null || exit 1
+done
+# Proof covers exact authorized key files. Passwordless operation is rejected
+# if an administrator removes/replaces the previously tested keys.
+rm -f /run/ssh/key-access-verified
+if [ -f /ssh/key-access.sha256 ] && (cd / && sha256sum -s -c /ssh/key-access.sha256); then
+ : > /run/ssh/key-access-verified
+fi
+cp "$selected" /run/ssh/server.conf.new
+chmod 0600 /run/ssh/server.conf.new
+mv /run/ssh/server.conf.new /run/ssh/server.conf
+/bin/sh /etc/s6/scripts/ssh-policy
+# Keep a small supervisor guard so a failed bind/daemon startup can return to
+# the last known working policy without leaving SSH in a restart loop.
+child=
+trap '[ -z "$child" ] || kill "$child" 2>/dev/null; exit 0' TERM INT
+start() {
+ /usr/libexec/ssh-config --run /run/ssh/server.conf &
+ child=$!
+ port=$(/usr/libexec/ssh-config --port /run/ssh/server.conf)
+ hex=$(printf '%04X' "$port")
+ for attempt in 1 2 3 4 5 6 7 8 9 10; do
+  sleep 0.1
+  kill -0 "$child" 2>/dev/null || { wait "$child" || :; child=; return 1; }
+  if awk -v p=":$hex" '$2 ~ p"$" && $4 == "0A" {ok=1} END {exit !ok}' /proc/net/tcp /proc/net/tcp6; then return 0; fi
+ done
+ kill "$child" 2>/dev/null || :
+ wait "$child" || :
+ child=
+ return 1
+}
+if ! start; then
+ echo 'ssh: failed startup; trying last known working listener and policy' >&2
+ /usr/libexec/ssh-config --check /ssh/server.good || exit 1
+ cp /ssh/server.good /run/ssh/server.conf
+ /bin/sh /etc/s6/scripts/ssh-policy
+ start || exit 1
+fi
+if ! cmp -s /run/ssh/server.conf /ssh/server.good; then
+ cp /run/ssh/server.conf /ssh/server.good.new
+ chmod 0600 /ssh/server.good.new
+ /usr/libexec/persistent-tree sync /ssh/server.good.new
+ mv /ssh/server.good.new /ssh/server.good
+ /usr/libexec/persistent-tree sync /ssh
+fi
+wait "$child"

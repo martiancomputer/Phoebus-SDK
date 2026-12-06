@@ -2,6 +2,7 @@
 #ifndef RPK_TRUST_H
 #define RPK_TRUST_H
 #include <stdint.h>
+#include <stddef.h>
 #define RPK_MAX_KEYS 16
 #define RPK_MAX_SNAPSHOT_PACKAGES 128
 struct rpk_signer {
@@ -38,6 +39,7 @@ int rpk_trust_load(const char *root_hex, const char *authorization,
                    const char *signature, uint64_t previous_sequence,
                    uint64_t trusted_time, struct rpk_trust *, char *, unsigned);
 int rpk_verify_layout_manifest(const struct rpk_trust *, const char *, const char *, char *, unsigned);
+int rpk_verify_firmware_bytes(const struct rpk_trust *, const void *, size_t, const void *, size_t, char *, unsigned);
 int rpk_verify_firmware_manifest(const struct rpk_trust *, const char *,
                                   const char *, char *, unsigned);
 int rpk_verify_local(const struct rpk_trust *, const char *archive,

@@ -6,6 +6,7 @@ import threading
 import hashlib
 import io
 import os
+import stat
 from pathlib import Path
 import subprocess
 import sys
@@ -42,11 +43,11 @@ auth = ('RPK-AUTH-1\nsequence 1\nexpires 4102444800\nkey package package '+publi
 signature(root,'root',b'RPK-AUTH-v1\n',auth,config/'authorization.sig')
 (config/'abi').write_text('mips mips32 big hard-float-fpxx glibc /lib/ld.so.1 1\n')
 
-def package(name, payload_path=None, depends=None, version="1.0", files=None, backup=None, signer=None, keyid="package", builder=False):
+def package(name, payload_path=None, depends=None, version="1.0", files=None, backup=None, signer=None, keyid="package", builder=False, modes=None, directories=None):
     payload_path = payload_path or 'usr/local/bin/'+name
     payload = ('#!/bin/sh\nprintf "%s\\n" '+name+'\n').encode()
     files = files or {payload_path: payload}
-    info = ('pkgname = '+name+'\npkgver = '+version+'\npkgdesc = Namespace test\narch = mips\nisa = mips32\nendian = big\nfloat_abi = hard-float-fpxx\nlibc = glibc\nloader = /lib/ld.so.1\nos_abi_min = 1\nos_abi_max = 1\ninstalled_bytes = '+str(sum(map(len, files.values())))+'\nfile_count = '+str(len(files))+'\n'+('depend = '+depends+'\n' if depends else '')+('backup = '+backup+'\n' if backup else '')).encode()
+    info = ('pkgname = '+name+'\npkgver = '+version+'\npkgdesc = Namespace test\narch = mips\nisa = mips32\nendian = big\nfloat_abi = hard-float-fpxx\nlibc = glibc\nloader = /lib/ld.so.1\nos_abi_min = 1\nos_abi_max = 1\ninstalled_bytes = '+str(sum(map(len, files.values())))+'\nfile_count = '+str(len(files)+len(directories or {}))+'\n'+('depend = '+depends+'\n' if depends else '')+('backup = '+backup+'\n' if backup else '')).encode()
     mtree = ('RPK-MTREE-1\n'+''.join(hashlib.sha256(data).hexdigest()+' '+str(len(data))+' '+path+'\n' for path,data in sorted(files.items()))).encode()
     if builder:
         source=Path('/tmp/build-'+name);source.mkdir()
@@ -61,7 +62,9 @@ def package(name, payload_path=None, depends=None, version="1.0", files=None, ba
         subprocess.run([sys.executable,str(Path(__file__).resolve().parent.parent/'package.py'),'--root',str(source),'--metadata',str(metadata),'--output',str(dest),'--key',str(private),'--key-id',keyid],check=True)
         return str(dest)
     with tarfile.open('/tmp/package.tar','w',format=tarfile.USTAR_FORMAT) as archive:
-        for path,data,mode in [('.PKGINFO',info,0o644),('.MTREE',mtree,0o644)]+[(path,data,0o644 if '/etc/' in path else 0o755) for path,data in sorted(files.items())]:
+        for path,mode in (directories or {}).items():
+            member=tarfile.TarInfo(path);member.type=tarfile.DIRTYPE;member.mode=mode;member.uid=member.gid=member.mtime=0;archive.addfile(member)
+        for path,data,mode in [('.PKGINFO',info,0o644),('.MTREE',mtree,0o644)]+[(path,data,(modes or {}).get(path,0o644 if '/etc/' in path else 0o755)) for path,data in sorted(files.items())]:
             member=tarfile.TarInfo(path)
             member.size,member.mode,member.uid,member.gid,member.mtime=len(data),mode,0,0,0
             archive.addfile(member,io.BytesIO(data))
@@ -71,7 +74,7 @@ def package(name, payload_path=None, depends=None, version="1.0", files=None, ba
     return str(dest)
 
 def cli(*args, ok=True):
-    result=subprocess.run([str(binary),*map(str,args)],text=True,capture_output=True)
+    result=subprocess.run([str(binary),*map(str,args)],text=True,capture_output=True,umask=0o077)
     assert (result.returncode == 0) == ok, ' '.join(map(str,args))+'\n'+result.stdout+result.stderr
     return result.stdout
 
@@ -79,12 +82,31 @@ def current():
     return os.readlink('/run/rpk/current') if Path('/run/rpk/current').is_symlink() else None
 
 dep=package('dep')
-app=package('app',depends='dep>=1.0')
+app=package('app',depends='dep>=1.0',files={
+    'usr/local/bin/app':b'#!/bin/sh\nprintf "app\\n"\n',
+    'usr/local/share/app/public.txt':b'public package data',
+    'usr/local/private/first':b'private first',
+    'usr/local/private/second':b'private second'},
+    modes={'usr/local/share/app/public.txt':0o644,'usr/local/private/first':0o600,'usr/local/private/second':0o600},
+    directories={'usr/local/private':0o700})
 cli('-U','--preview',dep,app)
 assert current() is None, 'preview activated a generation'
 cli('-U',dep,app)
 installed=current()
 assert installed and 'app 1.0' in cli('-Q') and 'dep 1.0' in cli('-Q')
+active_generation=Path('/run/rpk/current').resolve()
+assert stat.S_IMODE(active_generation.stat().st_mode)==0o755
+for relative in ('tree','services','tree/bin','tree/share','tree/share/app'):
+    assert stat.S_IMODE((active_generation/relative).stat().st_mode)==0o755,relative
+assert stat.S_IMODE((active_generation/'manifest').stat().st_mode)==0o644
+assert stat.S_IMODE((active_generation/'tree/private').stat().st_mode)==0o700
+for name in ('first','second'):
+    assert stat.S_IMODE((active_generation/'tree/private'/name).stat().st_mode)==0o600
+assert (active_generation/'tree/share/app/public.txt').read_bytes()==b'public package data'
+# Native activation paths must execute without a privileged extraction umask.
+assert subprocess.check_output(['/run/rpk/current/tree/bin/app'])==b'app\n'
+assert subprocess.check_output(['/run/rpk/bin/app'])==b'app\n'
+assert not list(Path('/run/rpk/generations').glob('.incoming-*'))
 assert 'Name: app' in cli('-Qi','app')
 assert 'owned by app 1.0' in cli('-Qo','/usr/local/bin/app')
 cli('-Qk','app')
@@ -190,17 +212,41 @@ cli('-U',old,ok=False)
 new=package('new-signer',signer=rotated,keyid='rotated')
 cli('-U',new)
 cli('trust','update',config/'authorization',config/'authorization.sig',ok=False)
-# Writer entry collects only generations and objects unreferenced by both
-# current and previous. A repeated identical trust update is a valid writer.
-garbage_store=Path('/run/rpk/store')/('f'*64)
+# Firmware authentication calls trust update. It must preserve all package
+# material, including cached objects not referenced by current or previous.
+orphans=[]
+for digit in ('d','e','f'):
+    orphan=Path('/run/rpk/store')/(digit*64)
+    assert not orphan.exists()
+    for i in range(4):
+        payload=orphan/'payload'/('file'+str(i))
+        payload.parent.mkdir(parents=True,exist_ok=True)
+        payload.write_bytes(('orphan-'+digit+'-'+str(i)).encode())
+    orphans.append(orphan)
 garbage_generation=Path('/run/rpk/generations')/('e'*64)
-assert not garbage_store.exists() and not garbage_generation.exists()
-garbage_store.mkdir();(garbage_store/'discard').write_text('unreferenced')
+assert not garbage_generation.exists()
 garbage_generation.mkdir();(garbage_generation/'discard').write_text('unreferenced')
-retained=[Path('/run/rpk')/os.readlink('/run/rpk/'+ref) for ref in ('current','previous')]
+def package_tree():
+    snapshot={}
+    for base in (Path('/run/rpk/store'),Path('/run/rpk/generations')):
+        for path in sorted(base.rglob('*')):
+            relative=str(path.relative_to('/run/rpk'))
+            if path.is_symlink():snapshot[relative]=('symlink',os.readlink(path))
+            elif path.is_file():snapshot[relative]=('file',hashlib.sha256(path.read_bytes()).hexdigest())
+            else:snapshot[relative]=('directory',)
+    for ref in ('current','previous'):
+        snapshot[ref]=('symlink',os.readlink('/run/rpk/'+ref))
+    return snapshot
+before_authorization=package_tree()
 cli('trust','update','/tmp/auth2','/tmp/auth2.sig')
-assert not garbage_store.exists() and not garbage_generation.exists()
-assert all(path.is_dir() for path in retained)
+assert package_tree()==before_authorization, 'firmware authorization changed package store/generations'
+# Invalid authorization is equally forbidden from collecting package objects.
+cli('trust','update',config/'authorization',config/'authorization.sig',ok=False)
+assert package_tree()==before_authorization
+# Ordinary package writer entry retains its existing garbage collection policy.
+cli('-U','--preview',new)
+assert all(not orphan.exists() for orphan in orphans)
+assert not garbage_generation.exists()
 cli('-Qk','new-signer')
 active=Path('/run/rpk/current').resolve()
 manifest=active/'manifest';saved_manifest=manifest.read_bytes()

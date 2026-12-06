@@ -629,7 +629,60 @@ const struct settings_adapter tailscale_adapters[] = {
 const size_t tailscale_adapters_count =
     sizeof(tailscale_adapters) / sizeof(tailscale_adapters[0]);
 
-uint64_t platform_tick(void) {
+/* Coalesced network events arm a finite retry window, never an idle poller.
+ * Only the existing supervisor calls this tick, after transaction recovery.
+ */
+static unsigned peerapi_attempts;
+static uint64_t peerapi_next, peerapi_deadline;
+static char peerapi_applied[256];
+static void peerapi_event(uint64_t now) {
+  if (peerapi_attempts && now < peerapi_deadline) return;
+  peerapi_attempts = 15;
+  peerapi_next = now;
+  peerapi_deadline = now + 30000;
+}
+void tailscale_network_event(void) { peerapi_event(boottime_ms()); }
+static uint64_t peerapi_tick(uint64_t now) {
+  if (!peerapi_attempts) return UINT64_MAX;
+  if (now >= peerapi_deadline) { peerapi_attempts = 0; return UINT64_MAX; }
+  if (now < peerapi_next) return peerapi_next;
+  peerapi_attempts--;
+  peerapi_next = now + 2000;
+  char ready[2];
+  if (read_small(RUNTIME "/config-restored", ready, sizeof(ready)) < 0 ||
+      settings_busy() || wifi_busy() || settings_recovery_required())
+    goto retry;
+  int enabled = tailscale_advertises_exit();
+  if (!enabled) {
+    peerapi_applied[0] = 0;
+    peerapi_attempts = 0;
+    return UINT64_MAX;
+  }
+  if (enabled < 0) goto retry;
+  char address4[INET_ADDRSTRLEN] = "", address6[INET6_ADDRSTRLEN] = "";
+  int port4 = tailscale_peerapi_endpoint(AF_INET, address4, sizeof(address4));
+  int port6 = tailscale_peerapi_endpoint(AF_INET6, address6, sizeof(address6));
+  if (port4 < 0 || port6 < 0) goto retry;
+  char current[256] = "";
+  if (port4 || port6)
+    snprintf(current, sizeof(current), "%s:%d/%s:%d", address4, port4, address6, port6);
+  if (strcmp(current, peerapi_applied)) {
+    /* Existing firewall locking serializes with all other policy writers.
+     * Failed reconciliation must not cache an endpoint; retries remain bounded.
+     */
+    if (policy_reconcile()) goto retry;
+    strcpy(peerapi_applied, current);
+  }
+  if (port4 || port6) { peerapi_attempts = 0; return UINT64_MAX; }
+retry:
+  return peerapi_attempts ? peerapi_next : UINT64_MAX;
+}
+#ifdef MGMT_TEST
+void tailscale_test_network_event(uint64_t now) { peerapi_event(now); }
+uint64_t tailscale_test_network_tick(uint64_t now) { return peerapi_tick(now); }
+#endif
+
+static uint64_t registration_tick(void) {
   if (!registration_step)
     return UINT64_MAX;
   uint64_t now = boottime_ms();
@@ -670,6 +723,12 @@ uint64_t platform_tick(void) {
   }
   registration_next = boottime_ms() + 250;
   return registration_step ? registration_next : UINT64_MAX;
+}
+
+uint64_t platform_tick(void) {
+  uint64_t registration = registration_tick();
+  uint64_t network = peerapi_tick(boottime_ms());
+  return registration < network ? registration : network;
 }
 
 static void copy_string(const struct json *j, int object, const char *key,
@@ -968,6 +1027,28 @@ int tailscale_peerapi_endpoint(int family, char *address, size_t capacity) {
 done:
   explicit_bzero(raw, TS_RESPONSE_MAX);
   free(raw);
+  return result;
+}
+
+/* Warm the daemon while zone/radio replay runs. The patched WAN monitor keeps
+ * control/transport offline until config-restored; forwarding remains disabled.
+ * Preferences are still synchronously replayed before that barrier is released.
+ */
+int tailscale_boot_start(void) {
+  char value[32];
+  if (!mgmt_boot_restore ||
+      read_small(RUNTIME "/boot-replay", value, sizeof(value)) < 0 ||
+      settings_read_file(RUNTIME "/mgmtd/uplink-restored", value, sizeof(value)) != 1 ||
+      value[0] != '1' ||
+      read_small("/proc/sys/net/ipv4/ip_forward", value, sizeof(value)) < 1 ||
+      value[0] != '0') return -1;
+  int length = read_small("/proc/sys/net/ipv6/conf/all/forwarding", value, sizeof(value));
+  if ((length >= 0 && (length < 1 || value[0] != '0')) ||
+      (length < 0 && errno != ENOENT)) return -1;
+  bool previous = mgmt_boot_restore;
+  mgmt_boot_restore = false;
+  int result = platform_service("tailscaled", true);
+  mgmt_boot_restore = previous;
   return result;
 }
 

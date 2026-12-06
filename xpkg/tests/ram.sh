@@ -21,3 +21,5 @@ ln -s /run /run/rpk
 if "$1" --prepare-ram; then exit 1; fi
 NAMESPACE
 printf '%s\n' 'PASS RAM workspace idempotence, occupied mountpoint, mount size/flags and symlink rejection'
+
+python3 "$(dirname "$0")/persistent-workspace.py"

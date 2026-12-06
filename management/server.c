@@ -25,6 +25,7 @@
 #include <string.h>
 #include <sys/epoll.h>
 #include <sys/file.h>
+#include <sys/inotify.h>
 #include <sys/prctl.h>
 #include <sys/signalfd.h>
 #include <sys/socket.h>
@@ -304,7 +305,7 @@ int mgmtd_main(void) {
     return 1;
   (void)prctl(PR_SET_CHILD_SUBREAPER, 1);
   int ep = epoll_create1(EPOLL_CLOEXEC), local = ipc_listen(SUPERVISOR),
-      signals = signal_fd(), timer = timer_fd(0), net = -1, listener = -1;
+      signals = signal_fd(), timer = timer_fd(0), net = -1, listener = -1, boot_watch = -1;
   if (ep < 0 || local < 0 || signals < 0 || timer < 0)
     return 1;
   struct service_state services[ROLES] = {0};
@@ -335,6 +336,13 @@ int mgmtd_main(void) {
     if (net < 0 || bind(net, (void *)&nl, sizeof(nl)))
       return 1;
     epoll_add(ep, net, 4, EPOLLIN);
+    boot_watch = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    char runtime_path[768];
+    path_name(runtime_path, sizeof(runtime_path), RUNTIME);
+    if (boot_watch < 0 || inotify_add_watch(boot_watch, runtime_path,
+        IN_CREATE | IN_MOVED_TO | IN_CLOSE_WRITE) < 0 ||
+        epoll_add(ep, boot_watch, 7, EPOLLIN)) return 1;
+    tailscale_network_event();
   }
   bool running = true, watching = false, scan_network = true;
   if (mgmt_notify_fd >= 0) {
@@ -443,8 +451,21 @@ int mgmtd_main(void) {
       } else if (tag == 3) {
         uint64_t value;
         (void)read(timer, &value, sizeof(value));
+      } else if (tag == 7) {
+        char events[4096] __attribute__((aligned(__alignof__(struct inotify_event))));
+        ssize_t length;
+        while ((length = read(boot_watch, events, sizeof(events))) > 0) {
+          for (char *p = events; p + sizeof(struct inotify_event) <= events + length;) {
+            const struct inotify_event *event = (const void *)p;
+            if (p + sizeof(*event) + event->len > events + length) break;
+            if (event->len && !strcmp(event->name, "config-restored"))
+              tailscale_network_event();
+            p += sizeof(*event) + event->len;
+          }
+        }
       } else if (tag == 4) {
         scan_network = true;
+        tailscale_network_event();
         char buffer[8192];
         for (unsigned k = 0;
              k < 8 && recv(net, buffer, sizeof(buffer), MSG_DONTWAIT) > 0; k++)

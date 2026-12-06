@@ -3,7 +3,10 @@
 set -eu
 . "${PHOEBUS_FIREWALL_COMMON:-/etc/s6/scripts/firewall-lock}"
 
-LAN=${LAN_IFACE:-br0}
+CONFIG=/run/ssh/server.conf
+[ -f "$CONFIG" ] || CONFIG=/ssh/server.conf
+PORT=$(/usr/libexec/ssh-config --port "$CONFIG")
+LAN=$(/usr/libexec/ssh-config --lan "$CONFIG")
 WAN=${WAN_IFACE:-$(cat /run/wan_iface 2>/dev/null || true)}
 [ -n "$WAN" ] || WAN=nas0
 [ "$WAN" != "$LAN" ] || { echo 'ssh-policy: WAN equals LAN' >&2; exit 1; }
@@ -29,35 +32,15 @@ rules()
 		printf '%s\n' "-A $chain -i $LAN -s $prefix -j ACCEPT"
 	done
 	printf '%s\n' "-A $chain -j DROP"
-	# Reposition an existing jump ahead of ESTABLISHED and broad LAN accepts.
-	if [ "$existing" = 1 ]; then
-		printf '%s\n' "-D INPUT -p tcp --dport 22 -j $chain"
-	fi
-	printf '%s\n' "-I INPUT 1 -p tcp --dport 22 -j $chain" COMMIT
+	# Remove prior port jumps as well as the current one, atomically.
+	printf '%s\n' "$existing" | sed -n "s/^-A INPUT \(.* -j $chain\)$/-D INPUT \1/p"
+	printf '%s\n' "-I INPUT 1 -p tcp --dport $PORT -j $chain" COMMIT
 }
 
 # Check before starting restore: querying from its stdin producer can deadlock
 # against restore's own xtables lock. The transaction lock protects this check.
-existing_jump()
-{
-	# Legacy iptables returns 2 (unknown target), not 1 (missing rule), when
-	# -C names a chain not created yet. List first so a fresh boot is normal,
-	# without treating real syntax/lock/kernel errors as an absent rule.
-	filter_rules=$("$1" -w 10 -S) || return "$?"
-	if ! printf '%s\n' "$filter_rules" | grep -Fqx -- "-N $2"; then
-		printf '0\n'
-		return 0
-	fi
-	if "$1" -w 10 -C INPUT -p tcp --dport 22 -j "$2" 2>/dev/null; then
-		printf '1\n'
-	else
-		rc=$?
-		[ "$rc" = 1 ] || return "$rc"
-		printf '0\n'
-	fi
-}
-existing4=$(existing_jump iptables PHOEBUS_SSH4)
-existing6=$(existing_jump ip6tables PHOEBUS_SSH6)
+existing4=$(iptables -w 10 -S INPUT)
+existing6=$(ip6tables -w 10 -S INPUT)
 # Render the complete payload first; no commands run while restore reads it.
 payload4=$(rules PHOEBUS_SSH4 "$LAN4" "$existing4")
 payload6=$(rules PHOEBUS_SSH6 "$LAN6" "$existing6")

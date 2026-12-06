@@ -1,0 +1,14 @@
+#!/bin/sh
+# Explicit local-console recovery. Keep administrator files for manual merging.
+set -eu
+[ "$(id -u)" = 0 ] || exit 1
+[ "${1:-}" = --factory-services ] || {
+ echo 'usage: persistent-config-recover --factory-services' >&2; exit 2;
+}
+base=/data/config-v2
+[ -d "$base/etc/s6" ] && [ ! -L "$base/etc/s6" ] || exit 1
+[ ! -e "$base/s6.saved" ] || { echo 'Existing s6.saved must be reviewed first' >&2; exit 1; }
+mv "$base/etc/s6" "$base/s6.saved"
+cp -a /usr/share/factory/etc/s6 "$base/etc/s6"
+/usr/libexec/persistent-tree sync "$base/etc"
+echo 'Factory service definitions restored; administrator copy retained as s6.saved. Reboot to activate.'

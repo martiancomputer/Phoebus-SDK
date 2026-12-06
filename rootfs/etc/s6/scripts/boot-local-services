@@ -1,0 +1,13 @@
+#!/bin/sh
+# Called after zones and wireless configuration restore, before optional VPN
+# work. Forwarding remains blocked until the parent finishes policy restore.
+set -eu
+[ -f /run/router-mgmt/boot-replay ] || exit 1
+[ -f /run/router-mgmt/mgmtd/uplink-restored ] || exit 1
+/usr/libexec/boot-mark local-services-start
+# s6-rc starts independent longruns in parallel, with their normal dependencies.
+# SSH installs its independently validated LAN-only input policy. Keep recovery
+# reachable even if later VPN/policy replay fails; do not release forwarding.
+s6-rc -l /run/s6-rc/live -u change syslogd klogd logging hostapd hostapd-2g udhcpd dnsmasq dropbear
+/usr/sbin/config-store --start-services
+/usr/libexec/boot-mark local-services-launched

@@ -6,4 +6,12 @@
 # the ISP runs a captive portal, and its DNS is what redirects an unregistered
 # client to the sign-in page. Pointing clients at anything else (a public
 # resolver, say) would break that redirect.
+# Resolver content is public configuration. dnsmasq drops to nobody and must
+# traverse its RAM directory and read both boot-created and DHCP-updated files.
+if [ -d /run/resolver ]; then
+ chmod 0755 /run/resolver || exit 1
+ for file in /run/resolver/resolv.conf /run/resolver/resolv.wan; do
+  [ ! -f "$file" ] || chmod 0644 "$file" || exit 1
+ done
+fi
 exec dnsmasq -k -C /etc/dnsmasq.conf

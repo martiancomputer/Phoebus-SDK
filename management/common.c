@@ -842,7 +842,7 @@ static int directory(const char *fixed, mode_t mode, uid_t uid, gid_t gid) {
     close_fd(&fd);
     return -1;
   }
-  if (!mgmt_test && (fchown(fd, uid, gid) || fchmod(fd, mode))) {
+  if (!mgmt_test && (((st.st_uid!=uid||st.st_gid!=gid)&&fchown(fd, uid, gid)) || ((st.st_mode&07777)!=mode&&fchmod(fd, mode)))) {
     close_fd(&fd);
     return -1;
   }
@@ -945,7 +945,10 @@ int persist_confirmed_settings(void)
 {
   if (!persistent_configuration())
     return 0;
-  return config_store_save(mgmt_test ? mgmt_prefix : "/");
+  const char *root=mgmt_test ? mgmt_prefix : "/";
+  int rc=config_store_save(root);
+  if (!rc && config_store_end(root)) return -2;
+  return rc;
 }
 
 int commit_confirmed_settings(const char *marker, const char *id) {

@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 #define _GNU_SOURCE
 #include "rpk.h"
+#include "firmware.h"
 #include "services.h"
 #include "sync.h"
 #include "transaction.h"
@@ -15,7 +16,7 @@ static void usage(void) {
        "rpk -Syu | -Sy | -Ss [SEARCH]\n  xpkg -U [--ephemeral] [--preview] "
        "FILE...\n  xpkg -Q | -Qi NAME | -Qo PATH | -Qk NAME\n  xpkg -Rns "
        "[--preview] NAME...\n  xpkg rollback\n  xpkg repo HTTP_URL\n  xpkg trust update AUTHORIZATION SIGNATURE\n  xpkg "
-       "firmware status\nInstalled packages and trust state persist when "
+       "firmware status | firmware download BASEURL | firmware install STAGEDDIR [--reboot]\nInstalled packages and trust state persist when "
        "persistent storage is configured; RAM trials remain ephemeral.");
 }
 int main(int argc, char **argv) {
@@ -40,17 +41,11 @@ int main(int argc, char **argv) {
     rc = rpk_run_service(argv[2], error, sizeof error);
   else if (!strcmp(argv[1], "firmware") && argc == 3 &&
            !strcmp(argv[2], "status")) {
-    struct utsname u;
-    uname(&u);
-    int persistent = access("/etc/persistent-config-required", F_OK) == 0;
-    printf("Kernel: %s\nPackage storage: %s\nConfiguration storage: %s\n",
-           u.release, persistent ? "persistent (/data/xpkg)" : "RAM (/run/rpk)",
-           persistent ? "persistent" : "ephemeral");
-    rc = 0;
-  } else if (!strcmp(argv[1], "firmware")) {
-    snprintf(error, sizeof error,
-             "NAND firmware installation requires the separately authorized "
-             "flashing phase");
+    rc = rpk_firmware_status(error, sizeof error);
+  } else if (!strcmp(argv[1], "firmware") && argc == 4 && !strcmp(argv[2], "download")) {
+    rc = rpk_firmware_download(argv[3], error, sizeof error);
+  } else if (!strcmp(argv[1], "firmware") && (argc == 4 || (argc == 5 && !strcmp(argv[4], "--reboot"))) && !strcmp(argv[2], "install")) {
+    rc = rpk_firmware_install(argv[3], argc == 5, error, sizeof error);
   } else if (!strcmp(argv[1], "trust") && argc == 5 &&
              !strcmp(argv[2], "update")) {
     rc = rpk_trust_update(argv[3], argv[4], error, sizeof error);
