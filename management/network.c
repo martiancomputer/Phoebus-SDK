@@ -617,13 +617,13 @@ static int parse_ipv6(const struct json *json, int params,
                       struct ipv6_config *config) {
   const char *const keys[] = {"ipv6", "ipv6Mode", "ra", "wanAddress6",
                               "wanGateway6"};
-  const char *const modes[] = {"prefix-delegation", "slaac", "static"};
+  const char *const modes[] = {"prefix-delegation", "slaac", "static", "dhcp6", "pd-only"};
   if (allowed_keys(json, params, keys, 5) ||
       settings_boolean(json, params, "ipv6", &config->enabled) ||
       settings_boolean(json, params, "ra", &config->ra) ||
       settings_string(json, params, "ipv6Mode", config->mode,
                       sizeof(config->mode), true) < 0 ||
-      !settings_enum(config->mode, modes, 3) ||
+      !settings_enum(config->mode, modes, 5) ||
       settings_string(json, params, "wanAddress6", config->address,
                       sizeof(config->address), false) < 0 ||
       settings_string(json, params, "wanGateway6", config->gateway,
@@ -638,7 +638,7 @@ static int parse_ipv6(const struct json *json, int params,
   /* The page does not specify a LAN IPv6 prefix for static/SLAAC mode. Only
    * delegated prefixes can safely be advertised to the Home bridge. */
   if (config->ra &&
-      (!config->enabled || strcmp(config->mode, "prefix-delegation")))
+      (!config->enabled || (strcmp(config->mode, "prefix-delegation") && strcmp(config->mode, "pd-only"))))
     return -1;
   return 0;
 }
@@ -677,6 +677,10 @@ static int ipv6_prepare(const struct json *json, int params, const char *target,
                 wan);
   if (!strcmp(config.mode, "prefix-delegation"))
     buffer_printf(&b, "ia_na 1\nia_pd 1 br0/0/64\n");
+  else if (!strcmp(config.mode, "dhcp6"))
+    buffer_printf(&b, "ia_na 1\n");
+  else if (!strcmp(config.mode, "pd-only"))
+    buffer_printf(&b, "ia_pd 1 br0/0/64\n");
   else
     buffer_printf(&b, "slaac private\n");
   const char *radvd = "interface br0 { AdvSendAdvert on; MinRtrAdvInterval 10; "

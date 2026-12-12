@@ -3,6 +3,7 @@
 #include "common.h"
 #include <arpa/inet.h>
 #include <dirent.h>
+#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <net/if.h>
@@ -10,9 +11,15 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/utsname.h>
 #include <time.h>
 #include <unistd.h>
 
+static bool observed_mac(const char *s){
+  if(strlen(s)!=17)return false;
+  for(unsigned i=0;i<17;i++)if(i%3==2?s[i]!=':':!isxdigit((unsigned char)s[i]))return false;
+  return true;
+}
 static long number(const char *path) {
   char text[96], *end;
   if (read_small(path, text, sizeof(text)) <= 0)
@@ -96,10 +103,14 @@ static void radio(struct buffer *b, const char *iface, const char *path) {
   buffer_printf(b, ",\"width_mhz\":");
   /* Only a configured VHT width of 1 establishes 80 MHz. HT coexistence may
    * narrow other widths, so do not invent an observed width from config. */
-  if (!strcmp(width, "1"))
-    buffer_printf(b, "80");
-  else
-    buffer_printf(b, "null");
+  buffer_printf(b,"null");
+  buffer_printf(b, ",\"configured_width_mhz\":");
+  if(!strcmp(width,"1"))buffer_printf(b,"80");else buffer_printf(b,"null");
+  buffer_printf(b, ",\"bssid\":");
+  snprintf(statepath,sizeof(statepath),"/sys/class/net/%s/address",iface);
+  char mac[32];int length=read_small(statepath,mac,sizeof(mac));
+  if(length>0){mac[strcspn(mac,"\n")]=0;if(observed_mac(mac))buffer_string(b,mac);else buffer_printf(b,"null");}
+  else buffer_printf(b,"null");
   buffer_printf(b, ",\"observed_station_stats\":false}");
 }
 static unsigned long long be(const unsigned char *p, unsigned n) {
@@ -268,6 +279,83 @@ static void devices(struct buffer *output) {
   buffer_printf(output, "],\"truncated\":%s}", truncated ? "true" : "false");
 }
 
+/* These are read-only kernel interfaces. Missing providers stay null. */
+static void text_value(struct buffer *b, const char *path) {
+  char text[256];
+  int n=read_small(path,text,sizeof(text));
+  if(n<=0){buffer_printf(b,"null");return;}
+  while(n>0 && (text[n-1]=='\n'||!text[n-1]))text[--n]=0;
+  buffer_string(b,text);
+}
+static void hardware_inventory(struct buffer *b) {
+  struct utsname u;
+  buffer_printf(b,",\"system\":{\"kernel\":");
+  if(!uname(&u))buffer_string(b,u.release);else buffer_printf(b,"null");
+  buffer_printf(b,",\"architecture\":");
+  if(!uname(&u))buffer_string(b,u.machine);else buffer_printf(b,"null");
+  buffer_printf(b,",\"board\":");text_value(b,"/proc/device-tree/model");
+  buffer_printf(b,",\"compatible\":");text_value(b,"/proc/device-tree/compatible");
+  buffer_printf(b,",\"ports\":[");
+  char mapping[4096];bool first=true;
+  if(read_small("/proc/rtl8686gmac/dev_port_mapping",mapping,sizeof(mapping))>0){
+    for(char *line=mapping;line&&*line;){
+      unsigned port;char name[IFNAMSIZ],extra;
+      char *next=strchr(line,'\n');if(next)*next++=0;
+      if(sscanf(line,"port%u -> %15s %c",&port,name,&extra)==2&&port<32&&
+         !name[strspn(name,"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-")]){
+        buffer_printf(b,"%s{\"interface\":",first?"":",");buffer_string(b,name);
+        buffer_printf(b,",\"switch_port\":%u}",port);first=false;
+      }
+      line=next;
+    }
+  }
+  buffer_printf(b,"],\"mtd\":[");first=true;
+  for(unsigned i=0;i<16;i++){
+    char path[96],name[64];
+    snprintf(path,sizeof(path),"/sys/class/mtd/mtd%u/name",i);
+    int n=read_small(path,name,sizeof(name));if(n<=0)continue;
+    name[strcspn(name,"\n")]=0;
+    /* UBI volume emulations are not physical flash partitions. */
+    if(!strcmp(name,"kernel")||!strcmp(name,"rootdata"))continue;
+    snprintf(path,sizeof(path),"/sys/class/mtd/mtd%u/size",i);
+    long size=number(path);if(size<0)continue;
+    buffer_printf(b,"%s{\"name\":",first?"":",");buffer_string(b,name);
+    buffer_printf(b,",\"bytes\":%ld}",size);first=false;
+  }
+  buffer_printf(b,"],\"leds\":[");
+  char directory[768];path_name(directory,sizeof(directory),"/sys/class/leds");
+  DIR *dir=opendir(directory);struct dirent *entry;first=true;unsigned count=0;
+  while(dir&&(entry=readdir(dir))&&count<16){
+    if(entry->d_name[0]=='.'||strlen(entry->d_name)>63)continue;
+    char path[128];snprintf(path,sizeof(path),"/sys/class/leds/%.63s/brightness",entry->d_name);
+    long level=number(path);if(level<0)continue;
+    buffer_printf(b,"%s{\"name\":",first?"":",");buffer_string(b,entry->d_name);
+    buffer_printf(b,",\"brightness\":%ld}",level);first=false;count++;
+  }
+  if(dir)closedir(dir);
+  buffer_printf(b,"],\"bsses\":[");first=true;
+  const char *const ifaces[]={"wlan1","wlan0","wlan1-vap0","wlan0-iot","wlan1-vap1","wlan0-guest"};
+  const char *const zones[]={"home","iot","guest"};
+  for(unsigned i=0;i<6;i++){
+    char path[128],mac[32];snprintf(path,sizeof(path),"/sys/class/net/%s/address",ifaces[i]);
+    if(read_small(path,mac,sizeof(mac))<=0)continue;
+    mac[strcspn(mac,"\n")]=0;if(!observed_mac(mac))continue;
+    snprintf(path,sizeof(path),"/sys/class/net/%s/carrier",ifaces[i]);long carrier=number(path);
+    buffer_printf(b,"%s{\"zone\":\"%s\",\"band\":\"%s\",\"interface\":\"%s\",\"bssid\":",first?"":",",zones[i/2],i%2?"5 GHz":"2.4 GHz",ifaces[i]);buffer_string(b,mac);
+    buffer_printf(b,",\"carrier\":%s}",carrier<0?"null":carrier?"true":"false");first=false;
+  }
+  buffer_printf(b,"]},\"flow_counters\":{");
+  unsigned flows,cache1,cache2;char counters[1024];
+  int n=read_small("/proc/fc/hw_dump/flow_statistic",counters,sizeof(counters));
+  char *line=n>0?strstr(counters,"Hw flow (dram) usage:"):NULL;
+  buffer_printf(b,"\"hardware_flows\":");
+  if(line&&sscanf(line,"Hw flow (dram) usage: %u",&flows)==1)buffer_printf(b,"%u",flows);else buffer_printf(b,"null");
+  line=n>0?strstr(counters,"Hw cache usage:"):NULL;
+  buffer_printf(b,",\"cache_entries\":");
+  if(line&&sscanf(line,"Hw cache usage: 1st cache: %u  2nd cache: %u",&cache1,&cache2)==2)buffer_printf(b,"%llu",(unsigned long long)cache1+cache2);else buffer_printf(b,"null");
+  buffer_printf(b,"}");
+}
+
 int inventory_json(char *out, size_t cap) {
   struct buffer b;
   buffer_init(&b, out, cap);
@@ -335,12 +423,12 @@ int inventory_json(char *out, size_t cap) {
   }
   buffer_printf(&b,
                 "],\"ssh\":{\"lease_adapter\":true},\"logs\":{\"available\":"
-                "false,\"reason\":\"Redacted paginated journal adapter not "
-                "implemented\"},\"diagnostics\":{\"available\":true},"
+                "true,\"paging\":true},\"supervision\":true,\"network_options\":{\"dhcp6Modes\":true,\"clientLinks\":true},\"diagnostics\":{\"available\":true},"
                 "\"wireguard\":{\"adapter\":true},\"tailscale\":{\"adapter\":"
                 "true},\"wifi_edit\":%s,\"operations\":%s}",
                 editable ? editing : "{\"available\":false}",
                 "[\"settings.read\",\"settings.apply\",\"settings.confirm\","
                 "\"settings.revert\",\"tailscale.login\"]");
+  if(!b.failed){b.used--;b.s[b.used]=0;hardware_inventory(&b);buffer_printf(&b,"}");}
   return b.failed ? -1 : (int)b.used;
 }

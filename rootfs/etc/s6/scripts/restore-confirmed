@@ -2,6 +2,7 @@
 set -eu
 if [ -e /etc/persistent-config-required ]; then
  # Configure interfaces before replay, keeping dependent services stopped.
+ s6-rc -l /run/s6-rc/live -u change syslogd klogd
  /usr/libexec/boot-mark network-start
  s6-rc -l /run/s6-rc/live -u change network
  /usr/libexec/boot-mark network-ready
@@ -11,7 +12,7 @@ if [ -e /etc/persistent-config-required ]; then
  # DHCP opens its selected port while the other wired ports open in parallel.
  s6-rc -l /run/s6-rc/live -u change wan ethernet
  /usr/libexec/boot-mark ethernet-ready
- s6-rc -l /run/s6-rc/live -u change syslogd klogd logging
+ s6-rc -l /run/s6-rc/live -u change logging
  /usr/sbin/config-store --start-uplink
  : > /run/router-mgmt/boot-replay
  s6-rc -l /run/s6-rc/live -u change nat

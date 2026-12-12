@@ -58,7 +58,17 @@ static void validate(void) {
   assert(parse_ipv6(&j, 0, &v6));
   j = parsed("{\"ipv6\":true,\"ipv6Mode\":\"prefix-delegation\",\"ra\":true}");
   assert(!parse_ipv6(&j, 0, &v6));
+  j = parsed("{\"ipv6\":true,\"ipv6Mode\":\"pd-only\",\"ra\":true}");
+  assert(!parse_ipv6(&j, 0, &v6));
+  j = parsed("{\"ipv6\":true,\"ipv6Mode\":\"dhcp6\",\"ra\":true}");
+  assert(parse_ipv6(&j, 0, &v6));
+  j = parsed("{\"ipv6\":true,\"ipv6Mode\":\"dhcp6\",\"ra\":false}");
+  assert(!parse_ipv6(&j, 0, &v6));
   struct routes_config routes = {0};
+  j = parsed("{\"rows\":[{\"id\":\"v6\",\"destination\":\"2001:db8:5::/64\","
+             "\"gateway\":\"\",\"iface\":\"br-iot\",\"metric\":10}]}");
+  assert(!parse_routes(&j, 0, &routes));
+  routes.count = 0;
   j = parsed(
       "{\"rows\":[{\"id\":\"r1\",\"destination\":\"198.51.100.0/"
       "24\",\"gateway\":\"192.0.2.1\",\"iface\":\"testwan\",\"metric\":100}]}");

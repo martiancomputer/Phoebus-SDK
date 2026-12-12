@@ -34,6 +34,13 @@ with tempfile.TemporaryDirectory(prefix='management-inventory-') as directory:
         lease(500, '192.0.2.20', '020000000001', 'test-phone') +
         lease(500, '192.0.2.50', '020000000005', 'test-phone') +
         lease(50, '192.0.2.60', '020000000006', 'expired'))
+    put('proc/device-tree/model', b'Example board\0')
+    put('proc/device-tree/compatible', b'example,soc\0')
+    put('proc/rtl8686gmac/dev_port_mapping', 'port0 -> eth0.2\nport6 -> eth0.8\nport99 -> invalid\n')
+    put('proc/fc/hw_dump/flow_statistic', ' >> Hw flow (dram) usage: 123\n >> Hw cache usage: 1st cache: 90  2nd cache: 2\n')
+    put('sys/class/mtd/mtd0/name', 'boot\n')
+    put('sys/class/mtd/mtd0/size', '1048576\n')
+    put('sys/class/leds/power/brightness', '255\n')
     runner = root / 'runner.c'
     runner.write_text('''#include "common.h"
 #include <stdio.h>
@@ -46,7 +53,16 @@ int main(int argc,char **argv){char out[16384];if(argc!=2||strlen(argv[1])>=size
                     '-Wall', '-Wextra', '-Werror', '-fsanitize=address,undefined',
                     '-I', str(source), str(runner), str(source/'inventory.c'),
                     str(source/'common.c'), str(source/'config-store.c'), '-lcrypto', '-o', str(binary)], check=True)
-    result = json.loads(subprocess.check_output([str(binary), str(root)]))['devices']
+    result_all = json.loads(subprocess.check_output([str(binary), str(root)]))
+    import platform
+    hw=result_all['system']
+    assert hw['kernel']==platform.release() and hw['architecture']==platform.machine()
+    assert hw['board']=='Example board' and hw['compatible']=='example,soc'
+    assert hw['ports']==[dict(interface='eth0.2',switch_port=0),dict(interface='eth0.8',switch_port=6)]
+    assert hw['mtd']==[dict(name='boot',bytes=1048576)]
+    assert hw['leds']==[dict(name='power',brightness=255)]
+    assert result_all['flow_counters']==dict(hardware_flows=123,cache_entries=92)
+    result = result_all['devices']
     items = {item['mac']: item for item in result['items']}
     assert len(items) == len(result['items']) == 3
     assert items['02:00:00:00:00:01']['ip'] == '192.0.2.20'

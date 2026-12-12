@@ -4,6 +4,7 @@
 #include "platform.h"
 #include <arpa/inet.h>
 #include <errno.h>
+#include <dirent.h>
 #include <fcntl.h>
 #include <ifaddrs.h>
 #include <net/if.h>
@@ -760,6 +761,107 @@ static int terminal_apply(const char *target, const char *transaction,
                           rollback ? "terminal-old" : "terminal-new",
                           ADMIN_DIRECTORY "/terminal.json", 0600);
 }
+/* All cursors are offsets into fixed tmpfs segments. An inode change means
+ * rotation, so a reader must restart instead of splicing two generations. */
+static int journal_page(bool events, const char *cursor, char *out, size_t cap) {
+  const char *const system_files[] = {"/run/router-boot", "/run/router-log.1",
+                                      "/run/router-log"};
+  const char *const event_files[] = {"/run/router-events.1", "/run/router-events"};
+  unsigned index = 0, offset = 0;
+  unsigned long long inode = 0;
+  char extra;
+  if (strcmp(cursor, "start") &&
+      (strspn(cursor, "0123456789.") != strlen(cursor) ||
+       sscanf(cursor, "%u.%llu.%u%c", &index, &inode, &offset, &extra) != 3))
+    return -1;
+  unsigned last = events ? 1 : 2;
+  if (index > last || offset > 270000) return -1;
+  char text[3585] = "", next[64] = "";
+  bool reset = false, more = false, available = false;
+  for (; index <= last; index++) {
+    int fd = fixed_open(events ? event_files[index] : system_files[index],
+                        O_RDONLY | O_NONBLOCK, 0);
+    if (fd < 0) {
+      if (errno != ENOENT) return -1;
+      if (inode) { reset = true; break; }
+      continue;
+    }
+    struct stat st;
+    if (fstat(fd, &st) || !S_ISREG(st.st_mode) || (st.st_mode & 077) ||
+        st.st_uid != (mgmt_test ? geteuid() : 0) || st.st_size > 270000) {
+      close_fd(&fd);
+      return -1;
+    }
+    available = true;
+    if ((inode && inode != st.st_ino) || offset > st.st_size) {
+      close_fd(&fd);
+      reset = true;
+      break;
+    }
+    ssize_t length = pread(fd, text, sizeof(text)-1, offset);
+    close_fd(&fd);
+    if (length < 0) return -1;
+    text[length] = 0;
+    offset += length;
+    snprintf(next,sizeof(next),"%u.%llu.%u",index,(unsigned long long)st.st_ino,offset);
+    if (offset < st.st_size) { more = true; break; }
+    if (index == last || (!events && !index && st.st_size < 256*1024)) break;
+    if (length) {
+      snprintf(next,sizeof(next),"%u.0.0",index+1);
+      more = true;
+      break;
+    }
+    offset = 0;
+    inode = 0;
+  }
+  struct buffer b;
+  buffer_init(&b,out,cap);
+  buffer_printf(&b,"{\"output\":");
+  buffer_string(&b,text);
+  buffer_printf(&b,",\"cursor\":\"%s\",\"more\":%s,\"reset\":%s,\"available\":%s}",
+                next,more?"true":"false",reset?"true":"false",available?"true":"false");
+  return b.failed ? -1 : (int)b.used;
+}
+
+/* s6_svstatus_unpack: 24 timestamp bytes, big-endian 64-bit PID,
+ * wait status and flags. Only inspect live scandir entries, never argv. */
+static int supervised_services(char *out, size_t cap) {
+  char path[768];
+  path_name(path,sizeof(path),"/run/service");
+  DIR *dir = opendir(path);
+  if (!dir) return -1;
+  struct buffer b;
+  buffer_init(&b,out,cap);
+  buffer_printf(&b,"{\"services\":[");
+  unsigned count = 0;
+  struct dirent *entry;
+  while ((entry = readdir(dir))) {
+    const char *name = entry->d_name;
+    if (*name == '.' || strlen(name)>63 ||
+        name[strspn(name,"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._@-")]) continue;
+    char status[96];
+    snprintf(status,sizeof(status),"%.63s/supervise/status",name);
+    int fd=openat(dirfd(dir),status,O_RDONLY|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK);
+    if (fd<0) continue;
+    unsigned char bytes[35];
+    struct stat st;
+    bool valid = !fstat(fd,&st) && S_ISREG(st.st_mode) && st.st_size==35 &&
+                 read(fd,bytes,sizeof(bytes))==35;
+    close_fd(&fd);
+    if (!valid) continue;
+    uint64_t pid=0;
+    for (int i=24;i<32;i++) pid=(pid<<8)|bytes[i];
+    if (pid>INT32_MAX) continue;
+    if (b.capacity-b.used<160) break;
+    buffer_printf(&b,"%s{\"name\":\"%s\",\"pid\":%u,\"status\":\"%s\"}",
+                  count++?",":"",name,(unsigned)pid,
+                  bytes[34]&2?"finishing":!pid?"stopped":bytes[34]&1?"paused":"running");
+  }
+  closedir(dir);
+  buffer_printf(&b,"],\"truncated\":%s}",entry?"true":"false");
+  return b.failed?-1:(int)b.used;
+}
+
 int administration_operation(const char *operation, const struct json *json,
                              int params, char *out, size_t cap) {
   const char *const fields[] = {"tool", "target"};
@@ -770,9 +872,13 @@ int administration_operation(const char *operation, const struct json *json,
       settings_string(json, params, "target", target, sizeof(target), false) <
           0)
     return -1;
-  const char *const choices[] = {"ping", "traceroute", "dns", "route"};
-  if (!settings_enum(tool, choices, 4) ||
-      (strcmp(tool, "route") &&
+  if (!strcmp(tool, "journal") || !strcmp(tool, "events"))
+    return journal_page(!strcmp(tool, "events"), target, out, cap);
+  if (!strcmp(tool, "services") && !*target)
+    return supervised_services(out, cap);
+  const char *const choices[] = {"ping", "traceroute", "dns", "route", "route6"};
+  if (!settings_enum(tool, choices, 5) ||
+      (strcmp(tool, "route") && strcmp(tool,"route6") &&
        (!*target || (!settings_hostname(target) && !settings_ipv4(target) &&
                      !settings_ipv6(target)))))
     return -1;
@@ -781,7 +887,8 @@ int administration_operation(const char *operation, const struct json *json,
       "/usr/bin/traceroute", "-m", "5", "-q", "1", "-w", "1", target, NULL};
   const char *const dns[] = {"/usr/bin/nslookup", target, NULL};
   const char *const route[] = {"/usr/sbin/ip-full", "route", "show", NULL};
-  const char *const *argv = !strcmp(tool, "ping")         ? ping
+  const char *const route6[] = {"/usr/sbin/ip-full", "-6", "route", "show", NULL};
+  const char *const *argv = !strcmp(tool,"route6") ? route6 : !strcmp(tool, "ping")         ? ping
                             : !strcmp(tool, "traceroute") ? traceroute
                             : !strcmp(tool, "dns")        ? dns
                                                           : route;

@@ -518,3 +518,83 @@ body:has(#app:not([hidden])) :is(.dialog,.modal,.drawer,.toast) {background:var(
 #app .processor .trace-1 {color:#f4f3e9}
 #app .processor .trace-2 {color:#9ccddd}
 #app .processor .trace-3 {color:#dbbb70}
+
+/* Use the same paper, ink, rules and accent in both console themes. */
+#app .net-strip {
+  display:grid;grid-template-columns:1fr 1.45fr 1fr auto;
+  border-block:2px solid var(--ink);margin-bottom:28px;
+}
+.net-strip>div {min-width:0;padding:20px 18px;overflow-wrap:anywhere;font:12px var(--mono)}
+.net-strip>div+div {border-left:1px solid var(--line2)}
+.net-strip strong {display:block;font:600 clamp(22px,2vw,38px)/1.2 Arial,sans-serif;letter-spacing:-.05em;margin:9px 0}
+.net-strip small,.record.headings,.map-grip,.map-identity {font:11px/1.55 var(--mono);text-transform:uppercase;letter-spacing:.04em;color:var(--muted)}
+.net-strip .form-actions {align-content:center;justify-content:flex-end;max-width:270px;margin:0}
+#app .ts-table-scroll,#app .service-scroll,#app #eventRows,#app .logs-view {
+  overflow:auto;max-height:clamp(290px,60dvh,850px);scrollbar-gutter:stable;
+  overscroll-behavior:contain;touch-action:pan-x pan-y;min-height:0;
+}
+#app .logs-view {white-space:pre-wrap;background:#101111;color:#eeefe9;padding:18px;border-radius:0;tab-size:4}
+#app .service-scroll thead,#app .ts-table-scroll thead {position:sticky;top:0;background:var(--bg);z-index:1}
+#app .ts-table small {display:block;font:11px var(--mono);color:var(--muted);margin-top:6px}
+#app .ts-machine-row.selected {box-shadow:inset 3px 0 var(--hot)}
+#app .ts-machine-row {cursor:pointer}
+#app .ts-workspace .panel {min-width:0}
+#app .ts-workspace .form-actions {flex-wrap:wrap}
+.record {display:grid;grid-template-columns:155px minmax(160px,1fr) 2fr;gap:16px;align-items:center;border-bottom:1px solid var(--line);padding:14px 6px}
+.record time,.record span {font:12px/1.55 var(--mono);overflow-wrap:anywhere}
+.record strong {font-size:14px}
+.record.headings {margin-top:12px;border-block:1px solid var(--ink)}
+.map-tools,.map-actions {display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.map-tools {border-top:2px solid var(--ink);justify-content:space-between;padding:12px 0}
+.map-layout {display:grid;grid-template-columns:minmax(0,1fr) minmax(300px,26%);border-block:1px solid var(--ink)}
+#mapCanvas {overflow:auto;height:clamp(470px,63dvh,840px);background:radial-gradient(var(--line2) .65px,transparent .85px) 0 0/16px 16px;position:relative}
+#mapSpace {overflow:hidden;position:relative}
+#mapPlane {position:absolute;inset:0 auto auto 0;transform-origin:0 0}
+#mapPlane svg {position:absolute;inset:0;pointer-events:none}
+#mapPlane path {fill:none;stroke:var(--line2);stroke-width:1.5}
+#mapPlane path.active {stroke:var(--hot);stroke-width:2.5}
+.map-node {position:absolute;width:222px;height:88px;border:1px solid var(--ink);background:var(--paper)}
+.map-node.chosen {border-color:var(--hot);box-shadow:inset 3px 0 var(--hot)}
+.map-grip {cursor:grab;touch-action:none;display:flex;justify-content:space-between;padding:4px 10px;border-bottom:1px solid var(--line);user-select:none}
+.map-node button:not(.pin) {text-align:left;width:100%;height:58px;padding:6px 11px}
+.map-node strong,.map-node small {display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.map-node strong {font-size:16px;letter-spacing:-.035em}
+.map-node small {font:12px var(--mono);color:var(--muted);margin-top:5px}
+.map-node button:hover {background:var(--raised)}
+.map-node button.pin {position:absolute;top:35px;width:16px;height:16px;background:var(--paper);border:2px solid var(--ink);touch-action:none;cursor:crosshair;padding:0}
+.map-node.chosen .pin,.map-node button.pin:hover {background:var(--hot)}
+.pin.select {right:-9px}.pin.connect {left:-9px}
+#mapInspector {border-left:1px solid var(--line2);padding:20px;min-width:0;overflow-wrap:anywhere}
+#mapInspector h2 {font-size:21px;letter-spacing:-.045em;margin:0 0 14px}
+#mapInspector h2:not(:first-child){margin-top:24px;border-top:1px solid var(--ink);padding-top:16px}
+#mapInspector .form-row {grid-template-columns:1fr;gap:6px}
+.map-identity {margin:10px 0}
+#mapInspector .tui-btn {white-space:normal;overflow-wrap:anywhere;max-width:100%}
+@media(max-width:1050px){
+  #app .net-strip {grid-template-columns:1fr 1fr}
+  .net-strip>div:nth-child(3){border-left:0}
+  .net-strip>div:nth-child(n+3){border-top:1px solid var(--line2)}
+  .net-strip .form-actions{max-width:none;justify-content:flex-start}
+}
+@media(max-width:800px){
+  .map-layout {grid-template-columns:minmax(0,1fr)}
+  #mapInspector {border-left:0;border-top:1px solid var(--ink);padding:16px 0}
+  #mapCanvas {height:46dvh}
+  .record {grid-template-columns:1fr 1.2fr;gap:5px}
+  .record span {grid-column:1/-1}
+  .record.headings {display:none}
+  #app .service-scroll thead {position:static}
+  #app .net-strip>div {padding:14px 8px}
+  #app .net-strip .form-actions {grid-column:1/-1;border-left:0}
+}
+@media(max-width:700px){
+  #app :is(.route-scroll,.service-scroll,.ts-table-scroll) :is(table,tbody,tr) {display:block;width:100%;min-width:0}
+  #app :is(.route-scroll,.service-scroll,.ts-table-scroll) thead {display:none}
+  #app :is(.route-scroll,.service-scroll,.ts-table-scroll) tr {padding:10px 0;border-bottom:1px solid var(--line2)}
+  #app :is(.route-scroll,.service-scroll,.ts-table-scroll) td {display:grid;grid-template-columns:105px minmax(0,1fr);gap:6px;min-width:0;padding:5px 10px;font-size:14px;border:0}
+  #app :is(.route-scroll,.service-scroll,.ts-table-scroll) td:before {content:attr(data-label);font:12px var(--mono);color:var(--muted)}
+  #app :is(.route-scroll,.service-scroll,.ts-table-scroll) td>:nth-child(n+2){grid-column:2}
+  #app .ts-table-scroll td small {grid-column:2;margin:0}
+  #app .net-strip {grid-template-columns:minmax(0,1fr)}
+  #app .net-strip>div+div {border-left:0;border-top:1px solid var(--line)}
+}

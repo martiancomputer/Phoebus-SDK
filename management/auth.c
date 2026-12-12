@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 #include "common.h"
+#include <syslog.h>
 #include <arpa/inet.h>
 #include <dirent.h>
 #include <errno.h>
@@ -310,6 +311,7 @@ static void finish_job(struct authentication *a, struct login_job *j) {
   if (session_result(a, slot, token, result, sizeof(result)))
     reply_send(fd, j->id, 500, "internal_error", NULL);
   else {
+    if (!mgmt_test) syslog(LOG_AUTH | LOG_INFO, "router-event login");
     size_t len = strlen(result);
     snprintf(result + len - 1, sizeof(result) - len + 1,
              ",\"queue_wait_ms\":%llu,\"kdf_execution_ms\":%llu}",

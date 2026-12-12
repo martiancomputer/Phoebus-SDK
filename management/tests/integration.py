@@ -95,7 +95,7 @@ with tempfile.TemporaryDirectory(prefix='mgmt-') as tmp:
         assert bootstrap.returncode == 0, bootstrap.stderr
         assert 'Password verifier installed' in bootstrap.stdout
         status, _, page = call('/')
-        assert status == 200 and b'RAM-ONLY' in page
+        assert status == 200 and page == (SOURCE/'ui/index.html').read_bytes()
         for asset in ('app.js','monitor.js','admin.js','style.css','login.css'):
             status, headers, body = call('/'+asset)
             assert status == 200 and body == (SOURCE/'ui'/asset).read_bytes(), asset
@@ -156,6 +156,20 @@ with tempfile.TemporaryDirectory(prefix='mgmt-') as tmp:
         status, _, inventory = call('/api/v1/ui/state', cookie=cookie)
         assert status == 200 and inventory['read_only'] is False
         assert 'settings.apply' in inventory['operations'] and inventory['persistent_storage'] is False
+        assert inventory['logs']['paging']
+        boot = root/'run/router-boot'
+        boot.write_text('kernel boot\n' + 'sample record\n'*395)
+        boot.chmod(0o600)
+        data = dict(tool='journal',target='start')
+        assert call('/api/v1/diagnostic','POST',data,cookie)[0] == 403
+        records = ''
+        for _ in range(4):
+            status, _, result = call('/api/v1/diagnostic','POST',data,cookie,csrf)
+            assert status == 200, (status, result)
+            records += result['output']
+            data['target'] = result['cursor']
+            if not result['more']: break
+        assert records == boot.read_text()
         assert inventory['wifi']['multi_bss_capacity'] is None
         assert inventory['offload']['safe_invalidation_verified'] is False
         assert 'wpa_passphrase' not in json.dumps(inventory)

@@ -183,7 +183,7 @@ static int parse_rule(const struct json *j, int object,
                               "target", "protocol",  "port",   "enabled"};
   const char *const directions[] = {"inbound", "outbound"},
                     *const actions[] = {"allow", "deny"},
-                    *const kinds[] = {"ip", "cidr", "domain"},
+                    *const kinds[] = {"ip", "cidr", "domain", "client"},
                     *const protocols[] = {"tcp", "udp", "icmp", "any"};
   memset(rule, 0, sizeof(*rule));
   if (json_keys(j, object, keys, 8) ||
@@ -197,7 +197,7 @@ static int parse_rule(const struct json *j, int object,
       !settings_enum(rule->action, actions, 2) ||
       settings_string(j, object, "kind", rule->kind, sizeof(rule->kind), true) <
           0 ||
-      !settings_enum(rule->kind, kinds, 3) ||
+      !settings_enum(rule->kind, kinds, 4) ||
       settings_string(j, object, "target", rule->target, sizeof(rule->target),
                       true) < 0 ||
       settings_string(j, object, "protocol", rule->protocol,
@@ -212,6 +212,12 @@ static int parse_rule(const struct json *j, int object,
     if (settings_integer(j, object, "port", 1, 65535, &port) ||
         (!strcmp(rule->protocol, "icmp") || !strcmp(rule->protocol, "any")))
       return -1;
+  }
+  if (!strcmp(rule->kind, "client")) {
+    if (!mac_address(rule->target) || strcmp(rule->direction,"outbound") ||
+        strcmp(rule->action,"allow")) return -1;
+    lower_mac(rule->target);
+    return 0;
   }
   if (!strcmp(rule->kind, "domain")) {
     const char *domain = rule->target;
@@ -519,6 +525,20 @@ done:
   return result;
 }
 
+/* Only the explicit client rule can cross a zone boundary. Resolve the
+ * destination through the reservation on every replay and lease refresh. */
+static const struct device_policy *client_target(const struct policy_model *model,
+                                                const struct device_policy *source,
+                                                const char *mac) {
+  for (unsigned i = 0; i < model->count; ++i) {
+    const struct device_policy *peer = model->devices + i;
+    if (!strcasecmp(peer->mac, mac) && peer->reserved && !peer->blocked &&
+        !source->blocked && strcmp(peer->zone, source->zone))
+      return peer;
+  }
+  return NULL;
+}
+
 static bool restricted_home(const struct policy_model *model) {
   for (unsigned i = 0; i < model->count; i++) {
     const struct device_policy *device = &model->devices[i];
@@ -611,6 +631,11 @@ static int policy_prepare_component(const char *component, const struct json *j,
     if (json_keys(j, params, keys, 1) ||
         parse_rules(j, json_get(j, params, "rules"), d))
       goto done;
+    for (unsigned i=0; i<d->count; ++i) {
+      const struct device_rule *rule=d->rules+i;
+      if (rule->enabled && !strcmp(rule->kind,"client") &&
+          !client_target(model,d,rule->target)) goto done;
+    }
   } else if (!strcmp(component, "deviceblock") && d) {
     const char *const keys[] = {"blocked"};
     if (json_keys(j, params, keys, 1) ||
@@ -817,6 +842,46 @@ static void endpoint_match(struct buffer *b, const struct device_rule *r,
   if (strcmp(r->port, "*"))
     buffer_printf(b, " %s %s", reply ? "--sport" : "--dport", r->port);
 }
+static int client_exceptions(struct buffer *filter, const struct policy_model *model) {
+  for (unsigned i = 0; i < model->count; ++i) {
+    const struct device_policy *src = model->devices + i;
+    bool denies_written = false;
+    for (unsigned j = 0; j < src->count; ++j) {
+      const struct device_rule *rule = src->rules + j;
+      if (!rule->enabled || strcmp(rule->kind, "client")) continue;
+      const struct device_policy *dst = client_target(model, src, rule->target);
+      if (!dst) continue;
+      char in[IFNAMSIZ], out[IFNAMSIZ];
+      if (wireless_zone_bridge(src->zone, in, sizeof(in)) ||
+          wireless_zone_bridge(dst->zone, out, sizeof(out))) return -1;
+      /* Preserve outbound denials before any opt-in point-to-point grant. */
+      if (!denies_written) {
+        for (unsigned k = 0; k < src->count; ++k) {
+          const struct device_rule *deny = src->rules + k;
+          if (!deny->enabled || strcmp(deny->action, "deny") ||
+              strcmp(deny->direction, "outbound")) continue;
+          buffer_printf(filter, "-A UI_MGMT_F -i %s -s %s -m mac --mac-source %s",
+                        in, src->ip, src->mac);
+          endpoint_match(filter, deny, i, k, false, false);
+          buffer_printf(filter, " -j DROP\n");
+        }
+        denies_written = true;
+      }
+      for (unsigned reply = 0; reply < 2; ++reply) {
+        buffer_printf(filter, "-A UI_MGMT_F -i %s -o %s -s %s -d %s -m mac --mac-source %s",
+                      reply ? out : in, reply ? in : out, reply ? dst->ip : src->ip,
+                      reply ? src->ip : dst->ip, reply ? dst->mac : src->mac);
+        if (strcmp(rule->protocol, "any")) buffer_printf(filter, " -p %s", rule->protocol);
+        if (strcmp(rule->port, "*"))
+          buffer_printf(filter, " %s %s", reply ? "--sport" : "--dport", rule->port);
+        buffer_printf(filter, " -m conntrack --ctdir %s --ctstate %s -j ACCEPT\n",
+                      reply ? "REPLY" : "ORIGINAL", reply ? "ESTABLISHED" : "NEW,ESTABLISHED");
+      }
+    }
+  }
+  return filter->failed ? -1 : 0;
+}
+
 static bool routes_use_table(const char *routes, unsigned table) {
   for (const char *line = routes; *line;) {
     const char *end = strchr(line, '\n');
@@ -1199,6 +1264,7 @@ static int reconcile_locked(const struct policy_model *model) {
         settings_boolean(&json, 0, "forceGuestDns", &force[2]))
       goto done;
   }
+  if (client_exceptions(&f, model)) goto done;
   for (unsigned i = 0; i < 3; i++)
     for (unsigned k = 0; k < 3; k++)
       if (i != k)
@@ -1273,7 +1339,7 @@ static int reconcile_locked(const struct policy_model *model) {
     for (unsigned pass = 0; pass < 2; pass++)
       for (unsigned r = 0; r < device->count; r++) {
         const struct device_rule *rule = &device->rules[r];
-        if (!rule->enabled || (!strcmp(rule->action, "deny") ? 0u : 1u) != pass)
+        if (!rule->enabled || !strcmp(rule->kind,"client") || (!strcmp(rule->action, "deny") ? 0u : 1u) != pass)
           continue;
         bool inbound = !strcmp(rule->direction, "inbound");
         buffer_printf(&f, "-A UI_MGMT_F %s %s", inbound ? "-d" : "-s",

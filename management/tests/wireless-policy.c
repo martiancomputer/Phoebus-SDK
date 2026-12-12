@@ -311,6 +311,16 @@ static void channel_tests(void) {
 
 static void wireless_tests(void) {
   channel_tests();
+  struct radio_config obs={0};
+  for(unsigned i=0;i<8;i++)obs.observed[i]=-1;
+  radio_observed_status("FAIL\n",&obs);
+  CHECK(!obs.status_available);
+  radio_observed_status("state=ENABLED\nbssid[0]=02:00:00:00:00:01\ncountry_code=IN\nnum_sta[0]=0\nfreq=2462\nbeacon_int=100\ndtim_period=2\nieee80211n=1\nieee80211ac=0\nieee80211ax=0\nmax_txpower=30\n",&obs);
+  CHECK(obs.status_available && obs.running && obs.observed[0]==0 && obs.observed[1]==2462);
+  CHECK(!strcmp(obs.country,"IN")&&!strcmp(obs.bssid,"02:00:00:00:00:01"));
+  char obs_text[1024];struct buffer obs_buffer;buffer_init(&obs_buffer,obs_text,sizeof(obs_text));
+  radio_observed_json(&obs_buffer,&obs);
+  CHECK(!obs_buffer.failed && strstr(obs_text,"\"stations\":0") && strstr(obs_text,"\"he\":0"));
   CHECK(radio_width_from_status("state=ENABLED\nsecondary_channel=0\n") == 20);
   CHECK(radio_width_from_status("state=ENABLED\nsecondary_channel=1\n") == 40);
   CHECK(radio_width_from_status("state=ENABLED\nsecondary_channel=-1\n") == 40);
@@ -574,6 +584,35 @@ static void policy_tests(void) {
   strcpy(known->ip, "198.18.0.118");
   CHECK(find_device(check_model, "02:00:00:00:00:01", true) == known);
   CHECK(!strcmp(known->ip, "198.18.0.118"));
+  memset(check_model,0,sizeof(*check_model));
+  check_model->count=2;
+  struct device_policy *a=&check_model->devices[0], *b=&check_model->devices[1];
+  strcpy(a->mac,"02:00:00:00:00:01"); strcpy(a->ip,"192.0.2.2"); strcpy(a->zone,"home");
+  strcpy(b->mac,"02:00:00:00:00:02"); strcpy(b->ip,"198.51.100.2"); strcpy(b->zone,"iot");
+  struct json *link_rule=parsed("{\"id\":\"pair\",\"direction\":\"outbound\",\"action\":\"allow\","
+      "\"kind\":\"client\",\"target\":\"02:00:00:00:00:02\",\"protocol\":\"tcp\",\"port\":\"443\",\"enabled\":true}");
+  CHECK(!parse_rule(link_rule,0,&a->rules[0]));
+  free(link_rule);
+  a->count=2;
+  a->rules[1]=a->rules[0];
+  strcpy(a->rules[1].action,"deny"); strcpy(a->rules[1].kind,"ip");
+  strcpy(a->rules[1].target,"198.51.100.9");
+  struct buffer filter;
+  char text[2048];
+  buffer_init(&filter,text,sizeof(text));
+  CHECK(!client_exceptions(&filter,check_model)&&!filter.used);
+  b->reserved=true;
+  CHECK(!client_exceptions(&filter,check_model));
+  CHECK(strstr(text,"-j DROP") && strstr(text,"-j ACCEPT") && strstr(text,"-j DROP")<strstr(text,"-j ACCEPT"));
+  CHECK(strstr(text,"-i br0 -o br-iot -s 192.0.2.2 -d 198.51.100.2 -m mac --mac-source 02:00:00:00:00:01 -p tcp --dport 443"));
+  CHECK(strstr(text,"-i br-iot -o br0 -s 198.51.100.2 -d 192.0.2.2 -m mac --mac-source 02:00:00:00:00:02 -p tcp --sport 443 -m conntrack --ctdir REPLY --ctstate ESTABLISHED"));
+  buffer_init(&filter,text,sizeof(text));
+  b->blocked=true;
+  CHECK(!client_exceptions(&filter,check_model)&&!filter.used);
+  b->blocked=false; a->blocked=true;
+  CHECK(!client_exceptions(&filter,check_model)&&!filter.used);
+  a->blocked=false; strcpy(b->zone,"home");
+  CHECK(!client_exceptions(&filter,check_model)&&!filter.used);
   free(check_model);
   route_commands[0] = 0;
   CHECK(!device_route_prepare(j, 0, "02:00:00:00:00:01", TX));

@@ -30,6 +30,7 @@
 #include <sys/resource.h>
 #include <sys/signalfd.h>
 #include <sys/socket.h>
+#include <syslog.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/timerfd.h>
@@ -276,7 +277,10 @@ static void link_event(struct daemon *d, const char *name, unsigned index, bool 
 		if (!up) wan_clear(d);
 		else if (changed && d->bound) d->probe_next = now;
 		update_internet(d, now);
-		if (changed) publish(d);
+		if (changed) {
+			if (!d->test) syslog(LOG_INFO, "router-event wan-%s %s", up ? "up" : "down", name);
+			publish(d);
+		}
 		return;
 	}
 	for (unsigned i = 0; i < 4; ++i) {

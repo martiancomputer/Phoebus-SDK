@@ -48,6 +48,9 @@ struct radio_config {
   int secondary;
   char channel[8], power[12];
   unsigned percentage;
+  bool status_available,running;
+  char bssid[18],country[3];
+  long observed[8];
 };
 struct zone_config {
   unsigned vlan, prefix;
@@ -952,9 +955,36 @@ static unsigned radio_width_from_status(const char *status) {
   return 0;
 }
 
+static void radio_observed_status(const char *status, struct radio_config *v) {
+  char value[64];
+  if(config_value(status,"state",value,sizeof(value))<=0)return;
+  v->status_available=true;v->running=!strcmp(value,"ENABLED");
+  if(config_value(status,"bssid[0]",value,sizeof(value))>0&&settings_mac(value))snprintf(v->bssid,sizeof(v->bssid),"%.17s",value);
+  if(config_value(status,"country_code",value,sizeof(value))>0&&strlen(value)==2)snprintf(v->country,sizeof(v->country),"%.2s",value);
+  const char *const keys[]={"num_sta[0]","freq","beacon_int","dtim_period","ieee80211n","ieee80211ac","ieee80211ax","max_txpower"};
+  for(unsigned i=0;i<8;i++){
+    if(config_value(status,keys[i],value,sizeof(value))<=0)continue;
+    char *end;errno=0;long n=strtol(value,&end,10);
+    if(errno||*end||n<0||n>100000)continue;
+    v->observed[i]=n;
+  }
+}
+static void radio_observed_json(struct buffer *b,const struct radio_config *v){
+  buffer_printf(b,",\"statusAvailable\":%s,\"running\":",v->status_available?"true":"false");
+  if(v->status_available)buffer_printf(b,"%s",v->running?"true":"false");else buffer_printf(b,"null");
+  buffer_printf(b,",\"bssid\":");if(*v->bssid)buffer_string(b,v->bssid);else buffer_printf(b,"null");
+  buffer_printf(b,",\"country\":");if(*v->country)buffer_string(b,v->country);else buffer_printf(b,"null");
+  const char *const keys[]={"stations","frequencyMHz","beaconIntervalTU","dtimPeriod","ht","vht","he","regulatoryMaxDbm"};
+  for(unsigned i=0;i<8;i++){
+    buffer_printf(b,",\"%s\":",keys[i]);
+    if(v->status_available&&v->observed[i]>=0)buffer_printf(b,"%ld",v->observed[i]);else buffer_printf(b,"null");
+  }
+}
+
 static int load_radio(unsigned band, struct radio_config *value) {
   memset(value, 0, sizeof(*value));
   value->enabled = true;
+  for(unsigned i=0;i<8;i++)value->observed[i]=-1;
   value->width = 20;
   char path[128], text[CONF_MAX], field[64];
   config_path(0, band, path, sizeof(path));
@@ -988,8 +1018,10 @@ static int load_radio(unsigned band, struct radio_config *value) {
       settings_string(&j, 0, "channel", desired, sizeof(desired), true) >= 0 &&
       !strcmp(desired, "auto")) strcpy(value->channel, "auto");
   char status[4096];
+  if(!mgmt_test)value->operating_channel=0;
   if (!mgmt_test &&
       ap_status(root_interfaces[band], status, sizeof(status)) > 0) {
+    radio_observed_status(status,value);
     value->operating_width = radio_width_from_status(status);
     if (config_value(status, "channel", field, sizeof(field)) > 0)
       (void)channel_number(field, &value->operating_channel);
@@ -1033,7 +1065,9 @@ static int radio_read(const char *target, char *output, size_t capacity) {
     }
     buffer_printf(&b, "]}");
   }
-  buffer_printf(&b, "]}");
+  buffer_printf(&b, "]");
+  radio_observed_json(&b,&value);
+  buffer_printf(&b,"}");
   return b.failed ? -1 : (int)b.used;
 }
 static int radio_text(const char *source, unsigned band,

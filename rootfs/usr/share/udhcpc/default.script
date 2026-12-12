@@ -25,6 +25,7 @@ case "$1" in
 			[ -n "$domain" ] && echo "search $domain" >> /etc/resolv.conf
 			for d in $dns; do echo "nameserver $d" >> /etc/resolv.conf; done
 		fi
+        logger -t wan "router-event wan-$1 $interface $ip" || :
         read -r uptime _ < /proc/uptime
         printf '[boot %ss] wan: %s DHCP %s, lease %s seconds\n' "$uptime" "$1" "$interface" "${lease:-unknown}"
 		echo "wan: $interface $ip/${mask:-24} gw ${router:-none}"

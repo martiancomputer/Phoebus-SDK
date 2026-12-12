@@ -41,7 +41,18 @@ if packed:
             assert line.split()[1] == '0/0', 'Non-root program image ownership'
     subprocess.run(['unsquashfs','-no-progress','-d',str(temp/'programs'),str(image)],
                    check=True,stdout=subprocess.DEVNULL)
-    for name in ('bin','sbin','usr','lib'):
+    # Firmware must be resident before the compressed filesystem mounts.
+    assert stat.S_ISDIR(entries['lib'][0]) and stat.S_ISDIR(entries['lib/firmware'][0])
+    for child in (root/'lib').iterdir():
+        if child.name == 'firmware':
+            for blob in child.rglob('*'):
+                if blob.is_file() and not blob.is_symlink():
+                    assert entries[str(blob.relative_to(root))][3] == blob.read_bytes()
+        else:
+            link=entries['lib/'+child.name]
+            assert stat.S_ISLNK(link[0]) and link[3].rstrip(b'\0') == ('../system/lib/'+child.name).encode()
+            assert (temp/'programs/lib'/child.name).exists() or (temp/'programs/lib'/child.name).is_symlink()
+    for name in ('bin','sbin','usr'):
         assert stat.S_ISLNK(entries[name][0])
         assert entries[name][3].rstrip(b'\0') == ('system/'+name).encode()
     for path in (temp/'programs').rglob('*'):
@@ -119,13 +130,19 @@ assert b'loginView' in page and b'dashboardView' in page
 assert b'adminPage' in page and b'/monitor.js' in page and b'/admin.js' in page
 monitor=entries['usr/share/router-mgmt/monitor.js'][3]
 admin=entries['usr/share/router-mgmt/admin.js'][3]
-assert b'ipv4_address' in monitor and b'lan_bridge' in monitor
+assert b'ipv4_address' in monitor and b'role:x.id' in monitor and b'wan' in monitor and b'lan' in monitor
+for name in ('admin.js','monitor.js','style.css','index.html','app.js','login.css'):
+    assert entries['usr/share/router-mgmt/'+name][3] == (Path(__file__).resolve().parents[1]/'ui'/name).read_bytes(), name
+for name, marker in [('bin/busybox',b'/run/router-boot'),('bin/busybox',b'router-event lease'),
+                     ('sbin/hostapd',b'router-event %s'),('usr/share/udhcpc/default.script',b'router-event wan-'),
+                     ('usr/sbin/gpio-daemon',b'router-event wan-'),('usr/libexec/management-runtime',b'router-event login')]:
+    assert marker in entries[name][3], (name,'missing journal producer')
 assert b'Math.random' not in monitor and b'function rand(' not in monitor
 assert b'demoSessionExpires' not in admin and b'SIMULATION:' not in admin
 assert b'gateControls()' in admin and b'csrf_token' in script
 assets=['usr/share/router-mgmt/'+name for name in ('index.html','app.js','style.css','monitor.js','admin.js','login.css')]
 assert sum(len(entries[name][3]) for name in assets) <= 300*1024
-assert hashlib.sha256(entries['usr/share/router-mgmt/style.css'][3]).hexdigest() == '1a2be06e821bba100b8cb95657e7ddbcaf628712d276abe6defa6f08ad98e9e5', 'Reviewed palette and CPU graph styling changed'
+assert hashlib.sha256(entries['usr/share/router-mgmt/style.css'][3]).hexdigest() == '3ed9fc4c36b4d6601cb1d9c4f675d3924b953e22a4d9720265aa5fa06d3b0027', 'Reviewed palette and CPU graph styling changed'
 for band in ('2','5'):
     name='etc/router-mgmt/radio'+band+'.conf'
     assert entries[name][3] == (root/name).read_bytes()
@@ -146,6 +163,6 @@ with tempfile.TemporaryDirectory(prefix='image-tailscale-') as check_dir:
     for feature in ('useexitnode','advertiseexitnode','advertiseroutes','useroutes','osrouter','dns','health'):
         assert 'ts_omit_'+feature not in tags, ('Required Tailscale feature omitted',feature)
 assert entries['etc/s6/sv/tailscaled/run'][3] == (root/'etc/s6/sv/tailscaled/run').read_bytes()
-print('PASS: current MIPS binaries, private role accounts, s6 readiness, six-tab UI, IPv4 labels, bounded assets, no embedded test credentials or runtime keys, compressed RAM programs' if packed else 'PASS: management image content')
+print('PASS: current MIPS binaries, private role accounts, s6 readiness, console and journal, IPv4 labels, bounded assets, no embedded test credentials or runtime keys, compressed RAM programs' if packed else 'PASS: management image content')
 if temporary:
     temporary.cleanup()

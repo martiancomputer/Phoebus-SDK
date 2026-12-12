@@ -19,7 +19,7 @@ with tempfile.TemporaryDirectory() as directory:
  subprocess.run(['sh',str(path)],env=dict(os.environ,BOOT_CALLS=str(log),PATH=str(root/'bin')+os.pathsep+os.environ['PATH']),check=True)
  calls=log.read_text().splitlines()
  phases=[line.split(' change ',1)[-1] if line.startswith('s6 ') else line for line in calls]
- assert phases==['network','mgmtd --restore-uplink','guard','wan ethernet','syslogd klogd logging','config-store --start-uplink','nat','mgmtd --restore-config','config-store --forwarding-ready','mgmtd --network-ready'],phases
+ assert phases==['syslogd klogd','network','mgmtd --restore-uplink','guard','wan ethernet','logging','config-store --start-uplink','nat','mgmtd --restore-config','config-store --forwarding-ready','mgmtd --network-ready'],phases
  assert (root/'run/router-mgmt/config-restored').is_file()
  assert not (root/'run/router-mgmt/boot-replay').exists()
  # Later policy failure must retain the forwarding barrier and report its phase.

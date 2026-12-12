@@ -830,18 +830,18 @@ static int status_json(char *output, size_t capacity) {
                       ",\"online\":%s,\"exit\":%s,\"approved\":true,\"ipv4\":",
                       online ? "true" : "false", exit ? "true" : "false");
         int addresses = json_get(&j, peer, "TailscaleIPs");
-        char ip[INET6_ADDRSTRLEN] = "";
+        char ip[INET6_ADDRSTRLEN] = "", ip6[INET6_ADDRSTRLEN] = "";
         if (addresses >= 0 && j.t[addresses].type == '[')
           for (int i = addresses + 1; i < j.t[addresses].next;
                i = j.t[i].next) {
             char candidate[INET6_ADDRSTRLEN];
-            if (json_string(&j, i, candidate, sizeof(candidate)) > 0 &&
-                settings_ipv4(candidate)) {
-              strcpy(ip, candidate);
-              break;
-            }
+            if (json_string(&j,i,candidate,sizeof(candidate)) <= 0) continue;
+            if (!*ip && settings_ipv4(candidate)) strcpy(ip,candidate);
+            if (!*ip6 && settings_ipv6(candidate)) strcpy(ip6,candidate);
           }
         buffer_string(&b, ip);
+        buffer_printf(&b, ",\"ipv6\":");
+        buffer_string(&b, ip6);
         buffer_printf(&b, "}");
         key = j.t[peer].next;
       }
