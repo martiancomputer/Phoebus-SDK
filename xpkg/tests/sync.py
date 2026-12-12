@@ -53,7 +53,7 @@ int rpk_transaction_sync(const char *const *p,unsigned np,const char *const *r,u
     (d / 'stub.c').write_text(stub)
     subprocess.run(['cc', '-std=c11', '-Wall', '-Wextra', '-Werror', '-shared', '-fPIC',
         f'-DRPK_WGET_PATH="{os.environ.get("RPK_TEST_WGET", "/usr/bin/wget")}"', '-I' + str(HERE), '-DRPK_SYNC_UID=getuid()', f'-DRPK_SYNC_ROOT="{ram}"', f'-DRPK_REPOSITORY_CONFIG="{d}/repository.conf"',
-        *[str(HERE / x) for x in ['sync.c', 'security.c', 'repository.c', 'trust.c', 'metadata.c']], str(d / 'stub.c'),
+        *[str(HERE / x) for x in ['sync.c', 'security.c', 'repository.c', 'progress.c', 'trust.c', 'metadata.c']], str(d / 'stub.c'),
         '-lcrypto', '-o', str(d / 'test.so')], check=True)
     lib = C.CDLL(str(d / 'test.so'))
     lib.rpk_sync.argtypes = [C.c_int, C.POINTER(C.c_char_p), C.c_uint, C.c_int, C.c_char_p, C.c_uint]

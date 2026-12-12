@@ -10,6 +10,8 @@ static unsigned assertions, commands;
 static char filter4[32768], filter6[32768], nat4[32768], mangle4[32768],
     mangle6[2048], route_commands[16384];
 static unsigned fail_restore;
+static bool fail_channels;
+static bool cold_vap_check, cold_vap_created;
 #define CHECK(x)                                                               \
   do {                                                                         \
     assertions++;                                                              \
@@ -22,6 +24,13 @@ int platform_run(const char *const argv[], const char *input, size_t size,
                  char *output, size_t capacity, unsigned timeout) {
   (void)timeout;
   commands++;
+  if (cold_vap_check && !strcmp(argv[0], "/usr/sbin/iw") &&
+      argv[1] && !strcmp(argv[1], "dev") && argv[3] &&
+      !strcmp(argv[3], "interface") && argv[4] && !strcmp(argv[4], "add") &&
+      argv[5] && !strcmp(argv[5], "wlan0-iot")) cold_vap_created = true;
+  if (cold_vap_check && !strcmp(argv[0], "/usr/sbin/ip-full") &&
+      argv[1] && !strcmp(argv[1], "link") && argv[4] &&
+      !strcmp(argv[4], "wlan0-iot") && !cold_vap_created) return -1;
   if (input && strstr(input, "*mangle")) {
     bool ipv6 = strstr(argv[0], "ip6tables") != NULL;
     char *destination = ipv6 ? mangle6 : mangle4;
@@ -34,6 +43,27 @@ int platform_run(const char *const argv[], const char *input, size_t size,
       argv[4] && !strcmp(argv[4], "txpower"))
     CHECK(false);
   output[0] = 0;
+  if (!strcmp(argv[0], "/bin/busybox") && argv[1] && !strcmp(argv[1], "awk")) {
+    if (fail_channels) return -1;
+    bool five = !strcmp(argv[5], "band=5");
+    unsigned width = (unsigned)strtoul(argv[7] + 6, NULL, 10);
+    unsigned channels[] = {36,40,44,48,149,153,157,161,165};
+    size_t used = 0;
+    for (unsigned i = 0; i < (five ? 9u : 11u); i++) {
+      unsigned ch = five ? channels[i] : i + 1;
+      if (five && ch == 165 && width > 20) continue;
+      unsigned frequency = five ? 5000 + ch * 5 : 2407 + ch * 5;
+      int secondary = width == 20 ? 0 : five ? ((i % 2) ? -1 : 1) : ch <= 7 ? 1 : -1;
+      unsigned center = width == 80 ? (ch < 100 ? 5210 : 5775) : frequency + secondary * 10;
+      used += (size_t)snprintf(output + used, capacity - used, "%u %u %u %d\n", ch, frequency, center, secondary);
+    }
+    return (int)used;
+  }
+  if (!strcmp(argv[0], "/usr/sbin/iw") && !strcmp(argv[1], "phy")) {
+    if (fail_channels) return -1;
+    snprintf(output, capacity, "Wiphy fixture\n");
+    return (int)strlen(output);
+  }
   if (strstr(argv[0], "iptables-restore")) {
     if (fail_restore && !--fail_restore)
       return -1;
@@ -52,7 +82,7 @@ int platform_run(const char *const argv[], const char *input, size_t size,
     filter6[size] = 0;
   }
   if (!strcmp(argv[0], "/usr/sbin/iw") && argv[3] && !strcmp(argv[3], "info"))
-    snprintf(output, capacity, "Interface fixture\n\ttxpower 20.00 dBm\n");
+    snprintf(output, capacity, "Interface fixture\n\twiphy %u\n\ttxpower 20.00 dBm\n", !strcmp(argv[2], "wlan1") ? 1u : 0u);
   if (!strcmp(argv[0], "/usr/sbin/ip-full") || !strcmp(argv[0], "/usr/sbin/iw") || !strcmp(argv[0], "/usr/sbin/brctl")) {
     size_t used = strlen(route_commands);
     for (unsigned i = 0;
@@ -101,8 +131,10 @@ int wg_profile_address(const char *interface, char *output, size_t capacity) {
 }
 int administration_firewall(void) { return 0; }
 static bool advertise_home, advertise_exit;
+static int peerapi_mode;
 int tailscale_advertises_exit(void) { return advertise_exit; }
 int tailscale_peerapi_endpoint(int family,char *address,size_t capacity) {
+  if (peerapi_mode) return peerapi_mode > 0 ? 0 : -1;
   snprintf(address,capacity,"%s",family==AF_INET?"192.0.2.1":"2001:db8::1");return 40123;
 }
 int tailscale_home_route(char *output, size_t capacity) {
@@ -157,7 +189,9 @@ static void fixture(void) {
   file("/etc/dnsmasq-zones.conf", "");
   file("/etc/dnsmasq-policy.conf", "");
   unsigned char lease[44] = {0};
-  lease[11] = 1;
+  uint64_t written = (uint64_t)time(NULL);
+  for (unsigned i = 0; i < 8; i++) lease[7-i] = (unsigned char)(written >> (i*8));
+  lease[9] = 1; lease[10] = 0x51; lease[11] = 0x80;
   lease[12] = 198;
   lease[13] = 18;
   lease[14] = 0;
@@ -211,7 +245,72 @@ static void delayed_ap_status_test(void) {
   CHECK(!unlink(path));
 }
 
+static void channel_tests(void) {
+  struct radio_channels caps = {0};
+  CHECK(!channel_rows(&caps, 1, 20, "40 5200 5200 0\n"));
+  CHECK(find_channel(&caps, 40, 20));
+  CHECK(channel_rows(&caps, 1, 20, "100 5500 5500 0\n") < 0);
+  CHECK(channel_rows(&caps, 1, 40, "40 5200 5210 -1\n") < 0);
+  CHECK(channel_rows(&caps, 0, 20, "6 2438 2438 0\n") < 0);
+  CHECK(channel_rows(&caps, 1, 20, "36 5180 5180 0 garbage\n") < 0);
+  unsigned channel;
+  CHECK(channel_number("36;reboot", &channel) < 0);
+  char output[16384];
+  CHECK(radio_read("r24", output, sizeof(output)) > 0);
+  CHECK(strstr(output, "\"channel\":2,\"widths\":[20,40]"));
+  CHECK(strstr(output, "\"channelSource\":\"driver-regulatory\""));
+  CHECK(radio_read("r5", output, sizeof(output)) > 0);
+  CHECK(strstr(output, "\"channel\":40,\"widths\":[20,40,80]"));
+  CHECK(strstr(output, "\"channel\":165,\"widths\":[20]"));
+  CHECK(!strstr(output, "\"channel\":100,"));
+  struct json *j = parsed("{\"enabled\":true,\"channel\":\"40\",\"width\":80,\"power\":\"unchanged\"}");
+  CHECK(!radio_prepare(j, 0, "r5", TX));
+  CHECK(settings_get(TX, "radio-new0", output, sizeof(output)) > 0);
+  CHECK(strstr(output, "channel=40\n") && strstr(output, "[HT40-]") &&
+        strstr(output, "vht_oper_centr_freq_seg0_idx=42\n"));
+  free(j);
+  j = parsed("{\"enabled\":true,\"channel\":\"2\",\"width\":20,\"power\":\"unchanged\"}");
+  CHECK(!radio_prepare(j, 0, "r24", TX));free(j);
+  j = parsed("{\"enabled\":true,\"channel\":\"12\",\"width\":20,\"power\":\"unchanged\"}");
+  CHECK(radio_prepare(j, 0, "r24", TX) < 0);free(j);
+  j = parsed("{\"enabled\":true,\"channel\":\"165\",\"width\":80,\"power\":\"unchanged\"}");
+  CHECK(radio_prepare(j, 0, "r5", TX) < 0);free(j);
+  j = parsed("{\"enabled\":true,\"channel\":\"100\",\"width\":20,\"power\":\"unchanged\"}");
+  CHECK(radio_prepare(j, 0, "r5", TX) < 0);free(j);
+  j = parsed("{\"enabled\":true,\"channel\":\"auto\",\"width\":80,\"power\":\"unchanged\"}");
+  CHECK(!radio_prepare(j, 0, "r5", TX));
+  CHECK(settings_get(TX, "radio-new0", output, sizeof(output)) > 0 && !strstr(output, "channel=0\n"));
+  CHECK(settings_get(TX, "radio-new-state", output, sizeof(output)) > 0 && strstr(output, "\"channel\":\"auto\""));
+  CHECK(!radio_apply("r5", TX, false));
+  /* Cold boot has saved IoT state but no dynamically created G6 VAP yet.
+   * Radio replay precedes Wi-Fi replay, so it must create before link/bridge. */
+  file(WIRELESS_STATE "/wifi-iot.json", "{\"enabled\":true,\"band2\":false,\"band5\":true,\"clientIsolation\":true}");
+  file("/etc/hostapd-iot5.conf", "interface=wlan0-iot\nbridge=br-iot\nssid=FixtureIoT\nwpa_key_mgmt=SAE\nsae_password=public-test-fixture\n");
+  cold_vap_check = true; cold_vap_created = false; mgmt_boot_restore = true;
+  CHECK(!radio_apply("r5", TX, false));
+  CHECK(cold_vap_created);
+  cold_vap_check = false; mgmt_boot_restore = false;
+  char cold_path[768];
+  path_name(cold_path,sizeof(cold_path),WIRELESS_STATE "/wifi-iot.json"); CHECK(!unlink(cold_path));
+  path_name(cold_path,sizeof(cold_path),"/etc/hostapd-iot5.conf"); CHECK(!unlink(cold_path));
+  struct radio_config value;
+  CHECK(!load_radio(1, &value) && !strcmp(value.channel, "auto") && value.operating_channel == 149);
+  CHECK(!radio_apply("r5", TX, true));free(j);
+  fail_channels = true;
+  CHECK(radio_read("r5", output, sizeof(output)) > 0 && strstr(output, "current-config-only"));
+  j = parsed("{\"enabled\":true,\"channel\":\"40\",\"width\":20,\"power\":\"unchanged\"}");
+  CHECK(radio_prepare(j, 0, "r5", TX) < 0);free(j);
+  fail_channels = false;
+  int lock = fixed_open(RUNTIME "/radio-control.lock", O_RDWR | O_CREAT, 0600);
+  CHECK(lock >= 0 && !flock(lock, LOCK_EX | LOCK_NB));
+  unsigned before = commands;
+  CHECK(radio_apply("r5", TX, false) < 0 && commands == before);
+  CHECK(!flock(lock, LOCK_UN));
+  close(lock);
+}
+
 static void wireless_tests(void) {
+  channel_tests();
   CHECK(radio_width_from_status("state=ENABLED\nsecondary_channel=0\n") == 20);
   CHECK(radio_width_from_status("state=ENABLED\nsecondary_channel=1\n") == 40);
   CHECK(radio_width_from_status("state=ENABLED\nsecondary_channel=-1\n") == 40);
@@ -337,6 +436,37 @@ static void wireless_tests(void) {
   file(WIRELESS_STATE "/mib-r24", "60");
 
 }
+static void boot_policy_lock_test(void) {
+  int waiter = fixed_open("/run/phoebus-firewall.lock", O_CREAT | O_RDWR, 0600);
+  int sync_pipe[2];
+  CHECK(waiter >= 0 && !pipe(sync_pipe));
+  pid_t child = fork();
+  CHECK(child >= 0);
+  if (!child) {
+    close(sync_pipe[0]);
+    int held = fixed_open("/run/phoebus-firewall.lock", O_RDWR, 0);
+    if (held < 0 || flock(held, LOCK_EX) || write(sync_pipe[1], "1", 1) != 1) _exit(1);
+    usleep(300000); /* An independent early SSH transaction owns this lock. */
+    close(held);
+    _exit(0);
+  }
+  close(sync_pipe[1]);
+  char ready;
+  CHECK(read(sync_pipe[0], &ready, 1) == 1);
+  close(sync_pipe[0]);
+  uint64_t before = boottime_ms();
+  CHECK(policy_lock(waiter, 60) < 0 && errno == ETIMEDOUT);
+  CHECK(boottime_ms() - before < 1000);
+  unsigned earlier_commands = commands;
+  CHECK(policy_reconcile() < 0 && (errno == EAGAIN || errno == EWOULDBLOCK));
+  CHECK(commands == earlier_commands); /* API callers never wait or mutate. */
+  CHECK(!policy_reconcile_boot()); /* Startup serializes after SSH completes. */
+  int outcome;
+  CHECK(waitpid(child, &outcome, 0) == child && WIFEXITED(outcome) && !WEXITSTATUS(outcome));
+  close(waiter);
+  CHECK(policy_lock(-1, 20000) < 0 && errno == EBADF); /* Hard errors do not retry. */
+}
+
 static void policy_tests(void) {
   char output[16384];
   struct json *j =
@@ -354,6 +484,7 @@ static void policy_tests(void) {
   CHECK(strstr(mangle4,"-i br0 -m connmark --mark 0x01000000/0x01000000 -j MARK --set-xmark 0x00000000/0x00ffff00"));
   CHECK(strstr(mangle4,"--mark 0x01000000/0x01000000 -j RETURN")<strstr(mangle4,"-i br0 -j MARK"));
   CHECK(strstr(filter4,"--mark 0x01000000/0x01000000 ! -o tailscale0 -j DROP"));
+  boot_policy_lock_test();
   advertise_home = true;
   CHECK(!policy_reconcile());
   CHECK(strstr(filter4, "-i tailscale0 -o br0 -d 198.18.0.0/24 -j ACCEPT"));
@@ -366,6 +497,22 @@ static void policy_tests(void) {
   CHECK(strstr(filter4,"-i tailscale0 -o fixture-wan -j ACCEPT"));
   CHECK(strstr(nat4,"--mark 0x02000000/0x02000000 -j MASQUERADE"));
   CHECK(strstr(filter6,"-i tailscale0 -j DROP"));
+  /* Offline startup: advertised exit preferences exist before PeerAPI does.
+   * Do not require a live WAN/endpoint to compile confirmed base policy.
+   */
+  peerapi_mode = 1;
+  CHECK(!policy_reconcile());
+  CHECK(!strstr(filter4, "--dport 40123"));
+  CHECK(!strstr(filter6, "--dport 40123"));
+  CHECK(strstr(filter4, "-i tailscale0 -o fixture-wan -j ACCEPT"));
+  CHECK(strstr(nat4, "--mark 0x02000000/0x02000000 -j MASQUERADE"));
+  CHECK(strstr(filter6, "-i tailscale0 -j DROP"));
+  CHECK(strstr(filter4, "--mark 0x01000000/0x01000000 ! -o tailscale0 -j DROP"));
+  peerapi_mode = -1;
+  CHECK(policy_reconcile() < 0); /* A transport/parser error is not no-endpoint. */
+  peerapi_mode = 0;
+  CHECK(!policy_reconcile());
+  CHECK(strstr(filter4, "--dport 40123"));
   advertise_exit = false;
   CHECK(!policy_reconcile());
   CHECK(!strstr(nat4,"0x02000000/0x02000000"));
@@ -446,6 +593,45 @@ static void policy_tests(void) {
         strstr(output, "static_lease 02:00:00:00:00:01 198.18.0.110"));
   CHECK(!policy_apply("02:00:00:00:00:01", TX, true));
   free(j);
+  file(POLICY_STATE,
+       "{\"devices\":[{\"mac\":\"02:00:00:00:00:01\",\"ip\":\"198.18.0.100\","
+       "\"zone\":\"home\",\"blocked\":false,\"reserved\":false,\"via\":\"wg-ui0\","
+       "\"mode\":\"all\",\"failClosed\":false,\"exitNode\":\"\",\"rules\":[]}],\"forwards\":[]}");
+  directory("/proc/fc"); directory("/proc/fc/ctrl");
+  file("/proc/fc/ctrl/hwnat", "1: acceleration\n");
+  unsigned char updated_lease[45];
+  CHECK(settings_read_file("/var/lib/misc/udhcpd.leases", (char *)updated_lease, sizeof(updated_lease)) == 44);
+  updated_lease[15] = 107;
+  CHECK(!platform_write("/var/lib/misc/udhcpd.leases", updated_lease, sizeof(updated_lease)-1, 0600));
+  CHECK(!policy_refresh_leases());
+  CHECK(strstr(filter4, "! -s 198.18.0.107") != NULL);
+  CHECK(settings_offload_current() == 1);
+  /* Simulate interruption after publishing the model but before restoring FC. */
+  file(RUNTIME "/mgmtd/lease-resume", "2");
+  file("/proc/fc/ctrl/hwnat", "4: CPU mode\n");
+  CHECK(!policy_refresh_leases());
+  CHECK(settings_offload_current() == 1);
+  unsigned unchanged_commands = commands;
+  CHECK(!policy_refresh_leases());
+  CHECK(commands == unchanged_commands);
+  struct policy_model *lease_model = calloc(1, sizeof(*lease_model));
+  CHECK(lease_model && !load_model(lease_model));
+  CHECK(lease_model->count == 1);
+  lease_model->devices[0].reserved = true;
+  updated_lease[15] = 108;
+  CHECK(!platform_write("/var/lib/misc/udhcpd.leases", updated_lease, sizeof(updated_lease)-1, 0600));
+  CHECK(refresh_lease_addresses(lease_model) == 0);
+  CHECK(!strcmp(lease_model->devices[0].ip, "198.18.0.107"));
+  lease_model->devices[0].reserved = false;
+  lease_model->count = 2;
+  strcpy(lease_model->devices[1].ip, "198.18.0.108");
+  strcpy(lease_model->devices[1].mac, "02:00:00:00:00:09");
+  CHECK(refresh_lease_addresses(lease_model) < 0);
+  free(lease_model);
+  updated_lease[8] = updated_lease[9] = updated_lease[10] = updated_lease[11] = 0;
+  CHECK(!platform_write("/var/lib/misc/udhcpd.leases", updated_lease, sizeof(updated_lease)-1, 0600));
+  char expired_ip[16], expired_zone[6];
+  CHECK(lease_identity("02:00:00:00:00:01", expired_ip, expired_zone, true) < 0);
   CHECK(commands > 100);
 }
 static int cleanup(const char *path, const struct stat *st, int kind,
@@ -467,10 +653,10 @@ int main(void) {
        "198.18.0.111 0x1 0x2 02:00:00:00:00:03 * fixture-wan\n"
        "198.18.0.112 0x1 0x0 02:00:00:00:00:04 * br0\n");
   char static_ip[16], static_zone[6], static_config[2048];
-  CHECK(!lease_identity("02:00:00:00:00:02", static_ip, static_zone));
+  CHECK(!lease_identity("02:00:00:00:00:02", static_ip, static_zone, false));
   CHECK(!strcmp(static_ip,"198.18.0.110")&&!strcmp(static_zone,"home"));
-  CHECK(lease_identity("02:00:00:00:00:03", static_ip, static_zone)<0);
-  CHECK(lease_identity("02:00:00:00:00:04", static_ip, static_zone)<0);
+  CHECK(lease_identity("02:00:00:00:00:03", static_ip, static_zone, false)<0);
+  CHECK(lease_identity("02:00:00:00:00:04", static_ip, static_zone, false)<0);
   CHECK(policy_read_component("deviceblock","02:00:00:00:00:02",static_config,sizeof(static_config))>0);
   delayed_ap_status_test();
   wireless_tests();

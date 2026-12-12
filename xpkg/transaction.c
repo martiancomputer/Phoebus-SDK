@@ -32,11 +32,27 @@ static int fail(char *e, unsigned n, const char *s) {
     snprintf(e, n, "%s", s);
   return -1;
 }
-static int mkdir_ok(const char *p) {
+static int mkdir_mode(const char *p, mode_t mode) {
+  int created = mkdir(p, 0700);
+  if (created && errno != EEXIST) return -1;
+  int fd = open(p, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
   struct stat st;
-  if (mkdir(p, 0755) && errno != EEXIST)
-    return -1;
-  return lstat(p, &st) || !S_ISDIR(st.st_mode) || st.st_uid != 0 ? -1 : 0;
+  if (fd < 0) return -1;
+  int rc = fstat(fd, &st) || st.st_uid ||
+           (!created && (fchmod(fd, mode) || fsync(fd)));
+  close(fd);
+  return rc ? -1 : 0;
+}
+static int mkdir_ok(const char *p) {
+  return mkdir_mode(p, 0755);
+}
+static int public_generation(const char *path) {
+  int fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  struct stat st;
+  if (fd < 0) return -1;
+  int rc = fstat(fd, &st) || st.st_uid || fchmod(fd, 0755) || fsync(fd);
+  close(fd);
+  return rc ? -1 : 0;
 }
 static int read_text(const char *p, char *b, size_t n) {
   int fd = open(p, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
@@ -69,6 +85,7 @@ static int write_file(const char *p, const char *b, size_t n, mode_t mode) {
     return -1;
   size_t done = 0;
   int rc = -1;
+  if (fchmod(fd, mode & 0777)) goto out;
   while (done < n) {
     ssize_t z = write(fd, b + done, n - done);
     if (z < 0 && errno == EINTR)
@@ -220,7 +237,9 @@ static void collect_unreferenced(void) {
     closedir(d);
   }
 }
-static int lock_writer(char *e, unsigned n) {
+/* Trust/firmware authorization serializes with package writers without
+ * deleting package material. Only package mutation owns garbage collection. */
+static int lock_writer_mode(char *e, unsigned n, int collect) {
   if (workspace(e, n))
     return -1;
   int fd = open(ROOT "/lock", O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
@@ -229,8 +248,12 @@ static int lock_writer(char *e, unsigned n) {
       close(fd);
     return fail(e, n, "package transaction busy");
   }
-  collect_unreferenced();
+  if (collect)
+    collect_unreferenced();
   return fd;
+}
+static int lock_writer(char *e, unsigned n) {
+  return lock_writer_mode(e, n, 1);
 }
 static int load_trust_locked(struct rpk_trust *trust, char *e, unsigned n) {
   struct rpk_security_paths security;
@@ -579,7 +602,7 @@ static int project_tree(const char *src, const char *dst, char *e, unsigned n) {
     if (lstat(from, &st))
       goto done;
     if (S_ISDIR(st.st_mode)) {
-      if (mkdir_ok(to) || project_tree(from, to, e, n))
+      if (mkdir_mode(to, st.st_mode & 0777) || project_tree(from, to, e, n))
         goto done;
     } else {
       char config_target[1024];
@@ -629,6 +652,7 @@ static int activate(const struct rpk_plan *plan, int preview, char *e,
   }
   if (preview)
     return 0;
+  fputs(":: Activating package generation...\n", stderr);
   char temp[512];
   snprintf(temp, sizeof temp, ROOT "/generations/.incoming-%ld",
            (long)getpid());
@@ -742,11 +766,11 @@ static int activate(const struct rpk_plan *plan, int preview, char *e,
   struct stat st;
   if (!lstat(final, &st))
     remove_tree(temp);
-  else if (rename(temp, final))
+  else if (public_generation(temp) || rename(temp, final))
     goto bad;
   if (sync_dir(ROOT "/generations"))
     return fail(e, n, "generation sync failed");
-  if (verify_generation(final, body, e, n))
+  if (verify_generation(final, body, e, n) || public_generation(final))
     return -1;
   char old[128];
   ssize_t z = readlink(ROOT "/current", old, sizeof(old) - 1);
@@ -820,6 +844,7 @@ int rpk_transaction_install(const char *const *paths, unsigned count,
     old[i] = (struct rpk_plan_installed){&installed[i].package,
                                          installed[i].explicit_install};
   }
+  fprintf(stderr, ":: Verifying and preparing %u package%s...\n", count, count == 1 ? "" : "s");
   unsigned candidates = total;
   for (unsigned i = 0; i < count; i++) {
     struct rpk_package p;
@@ -838,6 +863,7 @@ int rpk_transaction_install(const char *const *paths, unsigned count,
       candidates++;
     requests[i] = repo[j].name;
   }
+  fputs(":: Resolving dependencies and checking conflicts...\n", stderr);
   if (rpk_plan_build(repo, candidates, old, total, requests, count,
                      RPK_PLAN_INSTALL, &plan, e, n))
     goto out;
@@ -1044,6 +1070,7 @@ int rpk_transaction_sync(const char *const *paths, unsigned count,
                                          installed[i].explicit_install};
   if (!expected || expected->count != count)
     goto out;
+  fprintf(stderr, ":: Verifying and preparing %u package%s...\n", count, count == 1 ? "" : "s");
   for (unsigned i = 0; i < count; i++) {
     if (import_package(paths[i], &trust, &repo[i], e, n))
       goto out;
@@ -1054,6 +1081,7 @@ int rpk_transaction_sync(const char *const *paths, unsigned count,
       goto out;
     }
   }
+  fputs(":: Resolving dependencies and checking conflicts...\n", stderr);
   if (rpk_plan_build(repo, count, old, total, requests, nrequests,
                      upgrade ? RPK_PLAN_UPGRADE : RPK_PLAN_INSTALL, &plan, e,
                      n))
@@ -1120,7 +1148,7 @@ int rpk_trust_update(const char *authorization, const char *signature, char *e,
                      unsigned n) {
   struct rpk_security_paths security;
   if (rpk_security_prepare(ROOT, &security, e, n)) return -1;
-  int writer = lock_writer(e, n);
+  int writer = lock_writer_mode(e, n, 0);
   if (writer < 0)
     return -1;
   int lock = open(security.lock, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW,

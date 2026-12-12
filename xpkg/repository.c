@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 #define _POSIX_C_SOURCE 200809L
 #include "repository.h"
+#include "progress.h"
 #include "memory.h"
 #include "rpk.h"
 #include <errno.h>
@@ -23,13 +24,15 @@ static long elapsed(const struct timespec *start) {
   return now.tv_sec - start->tv_sec;
 }
 static int fetch(const char *url, size_t limit, unsigned char **data,
-                 size_t *length, int output_fd, char *error, size_t es) {
+                 size_t *length, int output_fd, size_t expected, const char *label,
+                 char *error, size_t es) {
   int fds[2], status = 0, ok = 0;
   pid_t pid;
   size_t used = 0;
   unsigned char *buf = NULL;
   unsigned char chunk[65536];
   struct timespec start;
+  struct rpk_progress progress;
   const unsigned char *c;
   *data = NULL;
   *length = 0;
@@ -37,7 +40,7 @@ static int fetch(const char *url, size_t limit, unsigned char **data,
       (!strncmp(url, "http://", 7)    ? !url[7]
        : !strncmp(url, "https://", 8) ? !url[8]
                                       : 1) ||
-      !limit || limit > (output_fd >= 0 ? 64u * 1024u * 1024u : RPK_TMPFS_BYTES))
+      expected > limit || !limit || limit > (output_fd >= 0 ? 64u * 1024u * 1024u : RPK_TMPFS_BYTES))
     goto invalid;
   for (c = (const unsigned char *)url; *c; c++)
     if (*c <= 32 || *c >= 127 || *c == '@')
@@ -80,6 +83,7 @@ static int fetch(const char *url, size_t limit, unsigned char **data,
   }
   close(fds[1]);
   clock_gettime(CLOCK_MONOTONIC, &start);
+  if (label) rpk_progress_start(&progress, label, expected);
   while (elapsed(&start) < 60) {
     struct pollfd p = {fds[0], POLLIN, 0};
     int n = poll(&p, 1, 1000);
@@ -118,6 +122,7 @@ static int fetch(const char *url, size_t limit, unsigned char **data,
       if (written != (size_t)got) break;
     }
     used += (size_t)got;
+    if (label) rpk_progress_update(&progress, used, 0);
   }
   close(fds[0]);
   if (ok) {
@@ -144,11 +149,14 @@ static int fetch(const char *url, size_t limit, unsigned char **data,
       if (errno != EINTR)
         break;
   }
-  if (ok && WIFEXITED(status) && WEXITSTATUS(status) == 0) {
+  if (ok && WIFEXITED(status) && WEXITSTATUS(status) == 0 &&
+      (!expected || used == expected)) {
+    if (label) rpk_progress_update(&progress, used, 1);
     *data = buf;
     *length = used;
     return 0;
   }
+  if (label) fputc('\n', stderr);
   free(buf);
   if (es)
     snprintf(error, es, "download failed, exceeded byte bound, or timed out");
@@ -162,7 +170,7 @@ invalid:
 
 int rpk_fetch_memory(const char *url, size_t limit, unsigned char **data,
                      size_t *length, char *error, size_t error_size) {
-  return fetch(url,limit,data,length,-1,error,error_size);
+  return fetch(url,limit,data,length,-1,0,NULL,error,error_size);
 }
 int rpk_fetch_file(const char *url, size_t limit, int output_fd,
                    size_t *length, char *error, size_t error_size) {
@@ -171,5 +179,21 @@ int rpk_fetch_file(const char *url, size_t limit, int output_fd,
     if (error_size) snprintf(error,error_size,"invalid firmware staging descriptor");
     return -1;
   }
-  return fetch(url,limit,&unused,length,output_fd,error,error_size);
+  return fetch(url,limit,&unused,length,output_fd,0,NULL,error,error_size);
+}
+
+int rpk_fetch_memory_progress(const char *url, size_t limit, size_t expected,
+                              const char *label, unsigned char **data,
+                              size_t *length, char *error, size_t error_size) {
+  return fetch(url,limit,data,length,-1,expected,label,error,error_size);
+}
+int rpk_fetch_file_progress(const char *url, size_t limit, size_t expected,
+                            const char *label, int output_fd, size_t *length,
+                            char *error, size_t error_size) {
+  unsigned char *unused = NULL;
+  if (output_fd < 0) {
+    if (error_size) snprintf(error,error_size,"invalid firmware staging descriptor");
+    return -1;
+  }
+  return fetch(url,limit,&unused,length,output_fd,expected,label,error,error_size);
 }

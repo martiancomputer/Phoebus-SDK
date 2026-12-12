@@ -157,6 +157,10 @@ int platform_service(const char *name, bool enabled) {
 
 int platform_write(const char *path, const void *data, size_t length,
                    mode_t mode) {
+  bool durable_etc = !strncmp(path,"/etc/",5) &&
+                     !access("/run/persistent-config-v2",F_OK);
+  /* Boot replays hardware state, not obsolete copies of configuration files. */
+  if (mgmt_boot_restore && durable_etc) return 0;
   char directory[192];
   if (strlen(path) >= sizeof(directory))
     return -1;
@@ -172,7 +176,8 @@ int platform_write(const char *path, const void *data, size_t length,
   if (fd >= 0 && !fstat(fd, &st) && st.st_uid == (mgmt_test ? geteuid() : 0) &&
       !(st.st_mode & 0022) && !fstatfs(fd, &fs) &&
       (mgmt_test || (unsigned long)fs.f_type == (unsigned long)TMPFS_MAGIC ||
-       (unsigned long)fs.f_type == (unsigned long)RAMFS_MAGIC))
+       (unsigned long)fs.f_type == (unsigned long)RAMFS_MAGIC ||
+       (durable_etc && (unsigned long)fs.f_type == 0x24051905UL)))
     result = atomic_write(fd, name, data, length, mode);
   close_fd(&fd);
   return result;

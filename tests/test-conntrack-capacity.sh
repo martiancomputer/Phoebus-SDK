@@ -38,10 +38,33 @@ for setting in $EXPECTED; do
 	[ "$(cat "$TEST_DIR/${setting%%=*}")" = "${setting#*=}" ]
 done
 
+# Regular files do not expose proc sysctl's short-read behavior. Exercise the
+# production readback statement against a real numeric sysctl without writes.
+# BusyBox ash reads one byte at a time, so replacing cat with read truncates it.
+READBACK=$(printf '%s\n' "$BLOCK" | sed -n '/^[[:space:]]*actual=/p' |
+	sed 's|/proc/sys/net/netfilter/|/proc/sys/kernel/|g')
+[ -n "$READBACK" ]
+if [ -r /proc/sys/kernel/pid_max ]; then
+	value=$(cat /proc/sys/kernel/pid_max)
+	actual=
+	key=pid_max
+	eval "$READBACK"
+	[ "$actual" = "$value" ] || {
+		echo 'FAIL: numeric proc sysctl readback was truncated' >&2
+		exit 1
+	}
+fi
+
 # A rejected write must fail the network oneshot, not claim success.
 FAIL_BLOCK=$(printf '%s\n' "$BLOCK" | sed 's|/proc/sys/net/netfilter/\$key|/dev/full|g')
 if sh -c "$FAIL_BLOCK" 2>/dev/null; then
 	echo 'FAIL: conntrack write error was ignored' >&2
+	exit 1
+fi
+
+# A failed read must not be accepted as a successful configuration.
+if sh -c 'cat() { return 1; }; eval "$1"' sh "$TEST_BLOCK" >/dev/null 2>&1; then
+	echo 'FAIL: conntrack read error was ignored' >&2
 	exit 1
 fi
 

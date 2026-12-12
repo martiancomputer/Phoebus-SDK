@@ -78,13 +78,13 @@ static int text(const char *path, char *buf, size_t cap) {
   return 0;
 }
 static int download(const char *base, const char *name, const char *path,
-                    size_t limit, size_t *used, char *e, unsigned n) {
+                    size_t limit, size_t expected, size_t *used, char *e, unsigned n) {
   char url[2304];
   unsigned char *data = NULL;
   size_t len = 0;
   if (snprintf(url, sizeof url, "%s/%s", base, name) >= (int)sizeof url)
     return fail(e, n, "repository URL too long");
-  if (rpk_fetch_memory(url, limit, &data, &len, e, n))
+  if (rpk_fetch_memory_progress(url, limit, expected, name, &data, &len, e, n))
     return -1;
   int rc = put(path, data, len);
   free(data);
@@ -153,9 +153,10 @@ int rpk_sync(int action, const char *const *requests, unsigned nq, int preview,
   have_dir = 1;
   snprintf(snapshot_path, sizeof snapshot_path, "%s/snapshot", dir);
   snprintf(sig_path, sizeof sig_path, "%s/snapshot.sig", dir);
-  if (download(base, "snapshot", snapshot_path, RPK_MAX_METADATA, &used, e,
+  fputs(":: Synchronizing package databases...\n", stderr);
+  if (download(base, "snapshot", snapshot_path, RPK_MAX_METADATA, 0, &used, e,
                n) ||
-      download(base, "snapshot.sig", sig_path, 256, &used, e, n) ||
+      download(base, "snapshot.sig", sig_path, 256, 0, &used, e, n) ||
       rpk_sha256_file(snapshot_path, digest, &size, e, n))
     goto out;
   int state_status = text(security.snapshot, old, sizeof old);
@@ -243,7 +244,7 @@ int rpk_sync(int action, const char *const *requests, unsigned nq, int preview,
     snprintf(signature_name, sizeof signature_name, "%s.sig", x->filename);
     archives[i] = paths[i];
     fetched = i + 1;
-    if (download(base, x->filename, paths[i], (size_t)x->size, &used, e, n) ||
+    if (download(base, x->filename, paths[i], (size_t)x->size, (size_t)x->size, &used, e, n) ||
         rpk_sha256_file(paths[i], got, &got_size, e, n))
       goto out;
     if (got_size != x->size || strcmp(got, x->sha256)) {
@@ -251,7 +252,7 @@ int rpk_sync(int action, const char *const *requests, unsigned nq, int preview,
            "package differs from authenticated repository digest or size");
       goto out;
     }
-    if (download(base, signature_name, signatures[i], 256, &used, e, n) ||
+    if (download(base, signature_name, signatures[i], 256, 0, &used, e, n) ||
         rpk_verify_local(&trust, paths[i], signatures[i], e, n))
       goto out;
   }

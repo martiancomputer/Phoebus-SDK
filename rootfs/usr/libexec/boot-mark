@@ -1,0 +1,5 @@
+#!/bin/sh
+# Bounded, RAM-only, monotonic boot evidence; never log configuration values.
+read -r uptime _ < /proc/uptime || exit 0
+printf '<6>startup: %s at %ss\n' "$1" "$uptime" > /dev/kmsg 2>/dev/null || :
+exit 0

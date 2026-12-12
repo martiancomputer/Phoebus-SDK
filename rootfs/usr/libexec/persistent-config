@@ -1,0 +1,156 @@
+#!/bin/sh
+# Immutable boot helper. /etc is configuration, not an executable overlay.
+set -eu
+umask 077
+base=/data/config-v2
+factory=/usr/share/factory
+check_dir() {
+ [ -d "$1" ] && [ ! -L "$1" ] && [ "$(stat -c %u "$1")" = 0 ] || exit 1
+}
+check_dir /data
+mkdir -p "$base"
+check_dir "$base"
+[ "$(stat -c %a "$base")" = 700 ] || chmod 0700 "$base"
+exec 9> /run/persistent-config.lock
+flock -x 9
+if [ -f "$base/schema" ]; then
+ [ "$(cat "$base/schema")" = 2 ] || { echo 'Unsupported persistence schema; console recovery required' >&2; exit 1; }
+else
+ # Upgrade old web-only snapshot exactly once, before establishing /etc.
+ /usr/sbin/config-store --restore
+ mkdir -p "$base/etc" "$base/defaults" "$base/home" "$base/root" /data/ssh
+ # The predecessor's volatile CLI edits may be exported before its first
+ # schema-2 upgrade; use that explicit import ahead of image defaults.
+ source=/
+ if [ -d /data/config-v2-import ]; then
+  check_dir /data/config-v2-import
+  source=/data/config-v2-import
+ fi
+ cp -a "$source/etc/." "$base/etc/"
+ cp -a "$source/home/." "$base/home/"
+ cp -a "$source/root/." "$base/root/"
+ # BusyBox cp -an SRC/. EXISTING-DIR skips the directory, including its
+ # contents. Preserve missing SSH entries explicitly instead of losing keys.
+ for entry in "$base/etc/dropbear/"* "$base/etc/dropbear/".[!.]*; do
+  [ -e "$entry" ] || [ -L "$entry" ] || continue
+  target=/data/ssh/${entry##*/}
+  if [ ! -e "$target" ] && [ ! -L "$target" ]; then cp -a "$entry" "$target"; fi
+ done
+ chmod 0755 "$base/home"
+ if [ -f /data/ssh/admin-keys/authorized_keys ] && [ ! -e "$base/home/admin/.ssh/authorized_keys" ]; then
+  mkdir -p "$base/home/admin/.ssh"
+  cp -p /data/ssh/admin-keys/authorized_keys "$base/home/admin/.ssh/authorized_keys"
+ fi
+ # Replace only exact, known legacy SSH scripts; preserve genuine edits as
+ # an explicit migration conflict rather than silently retaining old policy.
+ for name in s6/source/dropbear/run s6/scripts/ssh-policy; do
+  expected=$(awk -v name="$name" '$2==name {print $1}' "$factory/legacy-ssh.sha256")
+  actual=$(sha256sum "$base/etc/$name" | cut -d ' ' -f1)
+  if [ "$actual" = "$expected" ]; then
+   cp -p "$factory/etc/$name" "$base/etc/$name"
+  elif ! cmp -s "$base/etc/$name" "$factory/etc/$name"; then
+   echo "SSH migration conflict: $name" >&2; exit 1
+  fi
+ done
+ /usr/libexec/persistent-tree merge "$factory/etc" - "$base/etc" "$base/defaults"
+ # Publish the initialized generation with the schema. Avoid a second full
+ # baseline merge immediately after first provisioning.
+ initial_generation=$(cat "$factory/config-generation")
+ case "$initial_generation" in ''|*[!a-f0-9]*) exit 1 ;; esac
+ printf '%s\n' "$initial_generation" > "$base/generation.new"
+ /usr/libexec/persistent-tree sync "$base/generation.new"
+ mv "$base/generation.new" "$base/generation"
+ /usr/libexec/persistent-tree syncfs /data
+ printf '2\n' > "$base/schema.new"
+ /usr/libexec/persistent-tree sync "$base/schema.new"
+ mv "$base/schema.new" "$base/schema"
+ /usr/libexec/persistent-tree sync "$base"
+fi
+# Recover a power loss between the two directory renames of a defaults update.
+if [ ! -d "$base/defaults" ] && [ -d "$base/defaults.previous" ]; then
+ mv "$base/defaults.previous" "$base/defaults"
+ /usr/libexec/persistent-tree sync "$base"
+fi
+for directory in etc defaults home root; do check_dir "$base/$directory"; done
+check_dir /data/ssh
+# Upgrade by three-way merge. Conflicting administrator edits are retained;
+# no service consumes them until the conflict has been explicitly resolved.
+release=$(cat "$factory/config-generation")
+case "$release" in ''|*[!a-f0-9]*) exit 1 ;; esac
+if [ "$(cat "$base/generation" 2>/dev/null || :)" != "$release" ]; then
+ rm -rf "$base/defaults.next"
+ mkdir "$base/defaults.next"
+ if /usr/libexec/persistent-tree merge "$factory/etc" "$base/defaults" "$base/etc" "$base/defaults.next" 2>/run/config-conflicts; then
+  rm -rf "$base/defaults.previous"
+  mv "$base/defaults" "$base/defaults.previous"
+  mv "$base/defaults.next" "$base/defaults"
+  printf '%s\n' "$release" > "$base/generation.new"
+  /usr/libexec/persistent-tree sync "$base/generation.new"
+  mv "$base/generation.new" "$base/generation"
+  /usr/libexec/persistent-tree sync "$base"
+ else
+  cat /run/config-conflicts >&2
+  echo 'Configuration conflicts; use persistent-config-recover from the console' >&2
+  exit 1
+ fi
+fi
+# Runtime resolver output must never become background flash writes.
+mkdir -p /run/resolver
+chmod 0755 /run/resolver
+for name in resolv.conf resolv.wan; do
+ if [ -f "$base/etc/$name" ] && [ ! -L "$base/etc/$name" ]; then cp "$base/etc/$name" "/run/resolver/$name"; fi
+ touch "/run/resolver/$name"
+ chmod 0644 "/run/resolver/$name"
+ if [ "$(readlink "$base/etc/$name" 2>/dev/null || :)" != "/run/resolver/$name" ]; then
+  rm -f "$base/etc/$name"
+  ln -s "/run/resolver/$name" "$base/etc/$name"
+ fi
+done
+for pair in 'etc /etc' 'home /home' 'root /root'; do
+ set -- $pair
+ mount -o bind "$base/$1" "$2"
+done
+mkdir -p /ssh /etc/dropbear
+mount -o bind /data/ssh /ssh
+mount -o bind /data/ssh /etc/dropbear
+[ "$(stat -c %a /ssh)" = 700 ] || chmod 0700 /ssh
+if [ ! -e /ssh/server.conf ] && [ ! -L /ssh/server.conf ]; then
+ cp /usr/share/ssh/server.conf /ssh/server.conf.new
+ chmod 0600 /ssh/server.conf.new
+ /usr/libexec/persistent-tree sync /ssh/server.conf.new
+ mv /ssh/server.conf.new /ssh/server.conf
+ /usr/libexec/persistent-tree sync /ssh
+fi
+mkdir -p /run/ssh
+config=/ssh/server.conf
+if ! /usr/libexec/ssh-config --check "$config"; then
+ config=/ssh/server.good
+ /usr/libexec/ssh-config --check "$config" || exit 1
+ echo 'SSH configuration recovery: last known working configuration selected' >&2
+fi
+cp "$config" /run/ssh/server.conf
+chmod 0600 /run/ssh/server.conf
+# Stable identity seeded once, never from a MAC address or clock.
+if [ ! -e /etc/machine-id ]; then
+ /usr/libexec/persistent-tree random-id > /etc/machine-id.new
+ /usr/libexec/persistent-tree sync /etc/machine-id.new
+ mv /etc/machine-id.new /etc/machine-id
+ /usr/libexec/persistent-tree sync /etc
+fi
+# Configuration inodes are synchronous; runtime/package/cache trees are not.
+for path in "$base/etc" "$base/home" "$base/root" /data/ssh; do
+ /usr/libexec/persistent-tree durable-tree "$path"
+done
+# TLS identity is also direct persistent state, independent of web commits.
+mkdir -p /data/tls /run/router-mgmt/tls
+check_dir /data/tls
+[ "$(stat -c %a /data/tls)" = 700 ] || chmod 0700 /data/tls
+for name in key.pem cert.pem address fingerprint; do
+ if [ -f "/run/router-mgmt/tls/$name" ] && [ ! -e "/data/tls/$name" ] && [ ! -L "/data/tls/$name" ]; then
+  cp -p "/run/router-mgmt/tls/$name" "/data/tls/$name"
+ fi
+done
+mount -o bind /data/tls /run/router-mgmt/tls
+: > /run/persistent-config-v2
+# Restore only volatile declarative records; persistent /etc stays authoritative.
+/usr/sbin/config-store --restore

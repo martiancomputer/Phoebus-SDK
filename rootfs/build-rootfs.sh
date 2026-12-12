@@ -66,6 +66,9 @@ cp -a "$HERE/usr/." "$OUT/usr/"
 make -C "$HERE/../gpio" CC="${CROSS_COMPILE}gcc" STRIP="${CROSS_COMPILE}strip" \
 	DESTDIR="$OUT" install
 chmod 0640 "$OUT/etc/phoebus/gpio.conf"
+mkdir -p "$OUT/usr/sbin"
+"${CROSS_COMPILE}gcc" -Os -s "$HERE/http-redirect.c" -o "$OUT/usr/sbin/router-http-redirect"
+chmod 0755 "$OUT/etc/s6/sv/http-redirect/run"
 chmod 0755 "$OUT/etc/s6/source/gpio-daemon/run"
 mkdir -p "$OUT/usr/libexec"
 # Remove retired names from staging trees created before the service rename.

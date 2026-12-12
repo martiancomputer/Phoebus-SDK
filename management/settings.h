@@ -49,6 +49,8 @@ int settings_restore_file(const char *transaction_dir, const char *name,
 int settings_install(const char *transaction_dir, const char *name,
                      const char *path, mode_t mode);
 int settings_offload_quiesce(void);
+int settings_offload_current(void);
+int settings_offload_restore(int mode);
 
 /* Strict reusable validators for flat form values. */
 int settings_string(const struct json *json, int object, const char *key,

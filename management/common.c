@@ -342,6 +342,21 @@ void buffer_printf(struct buffer *b, const char *fmt, ...) {
   va_start(ap, fmt);
   int n = vsnprintf(b->s + b->used, b->capacity - b->used, fmt, ap);
   va_end(ap);
+  /* Only opt-in heap buffers may grow. Fixed IPC buffers keep their limits. */
+  if (n >= 0 && b->growth_limit > b->capacity &&
+      (size_t)n >= b->capacity - b->used &&
+      (size_t)n < b->growth_limit - b->used) {
+    size_t capacity = b->capacity;
+    while (capacity <= b->used + (size_t)n)
+      capacity = capacity > b->growth_limit / 2 ? b->growth_limit : capacity * 2;
+    char *larger = realloc(b->s, capacity);
+    if (!larger) { b->failed = true; return; }
+    b->s = larger;
+    b->capacity = capacity;
+    va_start(ap, fmt);
+    n = vsnprintf(b->s + b->used, capacity - b->used, fmt, ap);
+    va_end(ap);
+  }
   if (n < 0 || (size_t)n >= b->capacity - b->used)
     b->failed = true;
   else
@@ -842,7 +857,7 @@ static int directory(const char *fixed, mode_t mode, uid_t uid, gid_t gid) {
     close_fd(&fd);
     return -1;
   }
-  if (!mgmt_test && (fchown(fd, uid, gid) || fchmod(fd, mode))) {
+  if (!mgmt_test && (((st.st_uid!=uid||st.st_gid!=gid)&&fchown(fd, uid, gid)) || ((st.st_mode&07777)!=mode&&fchmod(fd, mode)))) {
     close_fd(&fd);
     return -1;
   }
@@ -945,7 +960,10 @@ int persist_confirmed_settings(void)
 {
   if (!persistent_configuration())
     return 0;
-  return config_store_save(mgmt_test ? mgmt_prefix : "/");
+  const char *root=mgmt_test ? mgmt_prefix : "/";
+  int rc=config_store_save(root);
+  if (!rc && config_store_end(root)) return -2;
+  return rc;
 }
 
 int commit_confirmed_settings(const char *marker, const char *id) {

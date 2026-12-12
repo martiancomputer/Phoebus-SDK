@@ -227,6 +227,25 @@ int rpk_verify_layout_manifest(const struct rpk_trust *trust, const char *path,
   return verify_file(trust,path,signature,error,size,"firmware",
                      "XPKG-LAYOUT-v1\n",RPK_MAX_METADATA);
 }
+int rpk_verify_firmware_bytes(const struct rpk_trust *t, const void *body, size_t length,
+                              const void *signature_bytes, size_t sig_length,
+                              char *e, unsigned en) {
+ unsigned char sig[64], copy[RPK_MAX_METADATA + 64];
+ char detached[257],id[33],hs[129],extra,canonical[257];
+ if (!body || !length || length > RPK_MAX_METADATA || !signature_bytes ||
+     !sig_length || sig_length > 256 || memchr(signature_bytes,0,sig_length))
+  return fail(e,en,"invalid firmware signature framing");
+ memcpy(detached,signature_bytes,sig_length);detached[sig_length]=0;
+ if (sscanf(detached,"RPK-SIG-1 %32s %128s %c",id,hs,&extra)!=2 ||
+     !atom(id) || hex(hs,sig,64)) return fail(e,en,"invalid firmware signature");
+ int count=snprintf(canonical,sizeof canonical,"RPK-SIG-1 %s %s\n",id,hs);
+ const unsigned char *key=signer(t,id,"firmware");
+ if(count<0 || (size_t)count!=sig_length || memcmp(canonical,detached,sig_length) || !key)
+  return fail(e,en,"firmware signer unauthorized");
+ memcpy(copy,body,length);
+ return verify(key,"RPK-FIRMWARE-v1\n",copy,length,sig) ?
+  fail(e,en,"firmware signature invalid") : 0;
+}
 int rpk_verify_firmware_manifest(const struct rpk_trust *trust, const char *path,
                                 const char *signature, char *error, unsigned size) {
   int result = verify_file(trust,path,signature,error,size,"firmware",

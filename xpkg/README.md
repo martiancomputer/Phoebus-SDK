@@ -30,9 +30,9 @@ xpkg firmware status
 
 Package installation persists when `/etc/persistent-config-required` is present.
 Extracted files and directories are synced before atomic generation publication.
-Without that marker, installations remain ephemeral. Kernel firmware installation
-is still a separate, unimplemented command; package and UI updates do not replace
-the kernel volume.
+Without that marker, package installations remain ephemeral. Signed firmware
+installation requires persistent schema-2 configuration and updates only the
+existing static kernel volume; see the firmware upgrade commands below.
 
 A UI package installs all six assets under `usr/local/share/router-mgmt`.
 The web server selects a complete bundle from one immutable package. Missing,
@@ -126,8 +126,9 @@ The canonical `.MTREE` format starts with `RPK-MTREE-1` and contains lines
 signature encodings and domain separators. Root, repository and package roles
 are distinct. Unknown and revoked signers, decreasing sequences and changed
 material at an accepted sequence are rejected. Expiry is enforced once the
-kernel reports synchronized time. Accepted sequences are RAM-only in this
-trial; reboot-resistant counters require the later persistent-storage phase.
+kernel reports synchronized time. On persistent systems, accepted trust,
+repository and firmware sequences live in protected rootdata security storage.
+RAM trials retain volatile sequence state and cannot install kernel firmware.
 
 The build provisions trial signing keys once under the ignored SDK secrets
 folder. Private keys stay on the build host. Firmware includes the public root,
@@ -221,3 +222,45 @@ The build can read an optional repository URL from the ignored
 The operator can override it for the current boot with `xpkg repo URL`. An
 immutable release pin keeps one consistent snapshot available. To select a new
 published release, update the provisioned URL or use the runtime command.
+
+### Signed kernel firmware upgrades
+
+`xpkg firmware download BASEURL` fetches `authorization`, `authorization.sig`,
+`manifest`, `manifest.sig`, and `kernel.img` into a private directory in the
+64 MiB, non-executable `/run/rpk-firmware` mount. The command prints the verified
+staging directory. Release metadata uses the existing root-authorized firmware
+signer policy and canonical `RPK-FIRMWARE-1` manifest; no release scripts run.
+The firmware manifest must match the provisioned board, device, calibration,
+libc, loader and OS ABI. A new kernel and module ABI may be declared by the
+firmware signer.
+
+Run `xpkg firmware install STAGEDDIR` to update the existing static `kernel`
+UBI volume. Add `--reboot` to request the supervised clean reboot after verified
+completion and lock release. Downloads, image verification, writing and readback
+report progress. This command requires schema-2 persistent configuration and
+refuses pending configuration recovery or active package/configuration changes.
+The installer checks the current UBI/MTD identity and system partition geometry;
+it does not assume fixed MTD or UBI numbers. It never formats, repartitions,
+writes boot/environment partitions, or replaces rootdata. Existing configuration,
+passwords, home directories, SSH/VPN keys and installed packages stay in rootdata.
+
+The staged image stays on one open descriptor with a kernel read lease through
+verification and installation. A concurrent writer is rejected or aborts the
+installer. The installer validates the signed SHA-256, size and legacy uImage
+header/data CRC before issuing `UBI_IOCVOLUP`, then streams bounded chunks,
+synchronizes the volume and verifies its complete SHA-256 through the same
+validated volume descriptor.
+
+`xpkg firmware status` reports the durable transaction journal. Pending or failed
+updates explicitly require recovery and are never reported as complete. A power
+interruption during the single kernel-volume update can leave that volume
+unbootable; the RAM recovery environment must explicitly reinstall the same
+verified release or a newer one. The persistent rollback floor is advanced before
+writing. An identical release may be retried; a lower sequence or a different
+image reusing the accepted sequence is rejected. Staging RAM is volatile and a
+release may need to be downloaded again after a reboot.
+
+Host firmware tests use signed fixtures and mocked UBI/sysfs operations, including
+write/readback failures, interruption, rollback and configuration/key preservation.
+Those tests do not establish successful hardware installation or power-loss
+recovery on a particular board.

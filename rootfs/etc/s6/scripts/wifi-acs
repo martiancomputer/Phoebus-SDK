@@ -1,133 +1,229 @@
 #!/bin/sh
-# Automatic channel selection for wlan0 (5GHz), with idle guards.
-#
-# Loop: wait -> check the radio is idle -> scan -> score candidate 80MHz blocks
-# -> switch by CSA if a clearly better one exists.
-#
-# The switch uses hostapd_cli chan_switch, i.e. a Channel Switch Announcement:
-# associated clients are told where the BSS is moving and follow it. Restarting
-# hostapd would also change channel but drops every client, which defeats the
-# point of guarding against disruption in the first place.
-#
-# See /etc/wifi-acs.conf for the knobs and the measurements that motivated this.
-. /etc/wifi-acs.conf 2>/dev/null
-
-: "${ACS_ENABLE:=0}"
-: "${ACS_INTERVAL:=1800}"
-: "${ACS_IDLE_KBPS:=32}"
-: "${ACS_IDLE_SAMPLE:=3}"
-: "${ACS_REQUIRE_ALL_ASLEEP:=1}"
-: "${ACS_MIN_IMPROVEMENT:=25}"
-: "${ACS_CANDIDATES:=36:42:5210 149:155:5775}"
-
+# Passive, guarded 5 GHz ACS. Desired radio policy and all /etc files stay intact.
+# No AP mode changes, forced scans, hostapd restarts, DFS or persistent writes.
+set -u
+umask 077
+PARSER=/usr/libexec/wifi-acs.awk
+IW=/usr/sbin/iw
+POLICY=/run/router-mgmt/mgmtd/wireless/radio-r5.json
+CONFIG=/etc/wifi-acs.conf
 IF=wlan0
-STA=/proc/net/rtk_wifi6/$IF/all_sta_info
+log() { printf 'wifi-acs: %s\n' "$*"; }
+parse() { /bin/busybox awk -v mode="$1" -v width="${WIDTH:-20}" -v own="${OWN:-}" -f "$PARSER"; }
+run() { /bin/busybox timeout -k 1 20 "$@"; }
 
-log() { echo "wifi-acs: $*"; }
-
-[ "$ACS_ENABLE" = "1" ] || { log "disabled"; exec sleep 2147483647; }
-
-# --- guard (a): is the radio carrying data? ----------------------------------
-radio_idle() {
-	b0=$(( $(cat /sys/class/net/$IF/statistics/tx_bytes) + \
-	       $(cat /sys/class/net/$IF/statistics/rx_bytes) ))
-	sleep "$ACS_IDLE_SAMPLE"
-	b1=$(( $(cat /sys/class/net/$IF/statistics/tx_bytes) + \
-	       $(cat /sys/class/net/$IF/statistics/rx_bytes) ))
-	kbps=$(( (b1 - b0) / 1024 / ACS_IDLE_SAMPLE ))
-	[ "$kbps" -le "$ACS_IDLE_KBPS" ] || { log "busy (${kbps}KB/s); skipping"; return 1; }
-	return 0
+config() {
+ ACS_ENABLE=0 ACS_INTERVAL=1800 ACS_IDLE_KBPS=32 ACS_IDLE_SAMPLE=3
+ ACS_REQUIRE_ALL_ASLEEP=1 ACS_MIN_IMPROVEMENT=25 ACS_CANDIDATES=
+ # Parse a bounded data file. Never source administrator-controlled shell text.
+ [ -f "$CONFIG" ] && [ ! -L "$CONFIG" ] || return 1
+ [ "$(wc -c < "$CONFIG")" -le 8192 ] || return 1
+ /bin/busybox awk '
+ function bad(){exit 2}
+ /^[ \t]*(#|$)/{next}
+ {x=$0;sub(/^[ \t]*/,"",x);sub(/[ \t]*$/,"",x)
+ if(x!~/^[A-Z_]+=/)bad();key=x;sub(/=.*/,"",key);sub(/^[^=]*=/,"",x)
+ if(seen[key]++)bad()
+ if(key=="ACS_CANDIDATES"){
+ if(x~/^".*"$/)x=substr(x,2,length(x)-2)
+ if(x!~/^[0-9: ]*$/)bad()
+ }else if(x!~/^(0|[1-9][0-9]*)$/)bad()
+ print key "=" x}' "$CONFIG" > "$WORK/config" || return 1
+ while IFS='=' read -r key value; do
+  case "$key" in
+   ACS_ENABLE) ACS_ENABLE=$value;; ACS_INTERVAL) ACS_INTERVAL=$value;;
+   ACS_IDLE_KBPS) ACS_IDLE_KBPS=$value;; ACS_IDLE_SAMPLE) ACS_IDLE_SAMPLE=$value;;
+   ACS_REQUIRE_ALL_ASLEEP) ACS_REQUIRE_ALL_ASLEEP=$value;;
+   ACS_MIN_IMPROVEMENT) ACS_MIN_IMPROVEMENT=$value;; ACS_CANDIDATES) ACS_CANDIDATES=$value;;
+   *) return 1;;
+  esac
+ done < "$WORK/config"
+ for n in "$ACS_ENABLE" "$ACS_INTERVAL" "$ACS_IDLE_KBPS" "$ACS_IDLE_SAMPLE" "$ACS_REQUIRE_ALL_ASLEEP" "$ACS_MIN_IMPROVEMENT"; do
+  [ "${#n}" -le 7 ] || return 1
+ done
+ case "$ACS_ENABLE:$ACS_REQUIRE_ALL_ASLEEP" in 0:0|0:1|1:0|1:1) :;; *)return 1;; esac
+ [ "$ACS_INTERVAL" -ge 60 ] && [ "$ACS_INTERVAL" -le 86400 ] &&
+ [ "$ACS_IDLE_SAMPLE" -ge 1 ] && [ "$ACS_IDLE_SAMPLE" -le 30 ] &&
+ [ "$ACS_IDLE_KBPS" -le 1048576 ] && [ "$ACS_MIN_IMPROVEMENT" -ge 1 ] &&
+ [ "$ACS_MIN_IMPROVEMENT" -le 10000 ] || return 1
+ # Legacy candidate triples constrain control channels only. Centres are derived
+ # from the selected width and live regulatory capabilities, never trusted here.
+ for candidate in $ACS_CANDIDATES; do
+  printf '%s\n' "$candidate" | /bin/busybox awk -F: 'NF!=3||$1!~/^[0-9]+$/||$2!~/^[0-9]+$/||$3!~/^[0-9]+$/||$1>177||$2>177||$3>5900{exit 1}' || return 1
+ done
+ return 0
 }
 
-# --- guard (b): is any client awake? -----------------------------------------
-#
-# sleep=no means the station is awake and presumably using the link. Sleeping
-# stations pick up the CSA when they next listen for a beacon, so moving under
-# them is harmless.
-clients_asleep() {
-	[ "$ACS_REQUIRE_ALL_ASLEEP" = "1" ] || return 0
-	[ -r "$STA" ] || return 0
-	awake=$(grep -c '^sleep=no' "$STA" 2>/dev/null)
-	# The AP's own self-entry always reports sleep=no; ignore exactly one.
-	[ "${awake:-0}" -le 1 ] || { log "$((awake - 1)) client(s) awake; skipping"; return 1; }
-	return 0
+snapshot_policy() {
+ [ -f "$POLICY" ] && [ ! -L "$POLICY" ] || return 1
+ cp "$POLICY" "$WORK/policy" || return 1
+ WIDTH=$(parse policy < "$WORK/policy") || return 1
+ case "$WIDTH" in 20|40|80) :;; *)return 1;; esac
 }
 
-# --- score one 80MHz block ---------------------------------------------------
-#
-# Sum the signal level of every BSS whose control channel falls inside the
-# block. Higher score = more contention. Counting BSSes alone would rate a
-# distant network the same as one sitting on top of us, and signal level is the
-# only strength figure iwlist gives us here.
-score_block() {
-	ctl=$1
-	case $ctl in
-		36)  members="36 40 44 48" ;;
-		149) members="149 153 157 161" ;;
-		*)   members="$ctl" ;;
-	esac
-	total=0
-	for ch in $members; do
-		# Each "Channel:N" line is followed by a "Signal level=X/100" line.
-		s=$(awk -v want="$ch" '
-			/Channel:/    { split($0,a,":"); cur=a[2]+0 }
-			/Signal level/{ if (cur==want) { split($0,b,"="); split(b[2],c,"/"); t+=c[1]+0 } }
-			END           { print t+0 }' /tmp/acs-scan)
-		total=$(( total + s ))
-	done
-	echo "$total"
+interfaces() {
+ run "$IW" dev > "$WORK/devices" || return 1
+ PHY=$(/bin/busybox awk -v want="$IF" '/^phy#[0-9]+/{p=$0;sub(/^phy#/,"",p)} $1=="Interface"&&$2==want{print p}' "$WORK/devices")
+ case "$PHY" in ''|*[!0-9]*|????*) return 1;; esac
+ /bin/busybox awk -v phy="$PHY" '/^phy#[0-9]+/{p=$0;sub(/^phy#/,"",p)} $1=="Interface"&&p==phy{print $2}' "$WORK/devices" > "$WORK/all-interfaces"
+ [ -s "$WORK/all-interfaces" ] || return 1
+ : > "$WORK/interfaces"
+ while IFS= read -r dev; do
+  case "$dev" in ''|*[!A-Za-z0-9_.-]*|????????????????*)return 1;; esac
+  flags=$(cat "/sys/class/net/$dev/flags") || return 1
+  case "$flags" in 0x*) hex=${flags#0x};; *)return 1;; esac
+  case "$hex" in ''|*[!0-9a-fA-F]*|?????????*)return 1;; esac
+  [ "$((flags & 1))" -ne 0 ] || continue
+  printf '%s\n' "$dev" >> "$WORK/interfaces"
+ done < "$WORK/all-interfaces"
+ grep -qx "$IF" "$WORK/interfaces" || return 1
+ OWN=
+ while IFS= read -r dev; do
+  case "$dev" in ''|*[!A-Za-z0-9_.-]*|????????????????*)return 1;; esac
+  addr=$(cat "/sys/class/net/$dev/address") || return 1
+  printf '%s\n' "$addr" | /bin/busybox awk '/^[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]$/{ok=1} END{exit !ok}' || return 1
+  OWN="${OWN}${OWN:+,}$addr"
+ done < "$WORK/interfaces"
 }
 
-log "started (interval ${ACS_INTERVAL}s, candidates: $ACS_CANDIDATES)"
+byte_count() {
+ total=0
+ while IFS= read -r dev; do
+  for direction in tx rx; do
+   bytes=$(cat "/sys/class/net/$dev/statistics/${direction}_bytes") || return 1
+   case "$bytes" in ''|*[!0-9]*|?????????????????*)return 1;; esac
+   total=$((total + bytes))
+  done
+ done < "$WORK/interfaces"
+ printf '%s\n' "$total"
+}
 
+stations() {
+ while IFS= read -r dev; do
+  run "$IW" dev "$dev" station dump > "$WORK/stations" || return 1
+  # Unexpected output is an unknown state, never evidence of an idle radio.
+  /bin/busybox awk 'NF&&$1!="Station"&&!/^[ \t]/{bad=1;exit} /^Station /{n++} NF{lines++} END{if(bad||(!n&&lines))exit 1;if(n)exit 3}' "$WORK/stations"
+  rc=$?
+  if [ "$rc" -eq 3 ]; then
+   [ "$ACS_REQUIRE_ALL_ASLEEP" -eq 0 ] || return 1
+  elif [ "$rc" -ne 0 ]; then return 1; fi
+ done < "$WORK/interfaces"
+}
+
+candidates() {
+ run "$IW" phy "phy$PHY" info > "$WORK/phy" || return 1
+ parse channels < "$WORK/phy" > "$WORK/permitted" || return 1
+ [ -s "$WORK/permitted" ] || return 1
+ if [ -n "$ACS_CANDIDATES" ]; then
+  /bin/busybox awk -v list="$ACS_CANDIDATES" 'BEGIN{n=split(list,a," ");for(i=1;i<=n;i++){split(a[i],b,":");wanted[b[1]]=1}} wanted[$1]' "$WORK/permitted" > "$WORK/candidates"
+ else cp "$WORK/permitted" "$WORK/candidates" || return 1; fi
+ [ -s "$WORK/candidates" ]
+}
+
+status() {
+ run hostapd_cli -i "$IF" status > "$WORK/status" || return 1
+ /bin/busybox awk -F= '$1=="state"&&$2=="ENABLED"{enabled++} $1=="channel"&&$2~/^[0-9]+$/{ch=$2;channels++} END{if(enabled!=1||channels!=1)exit 1; print ch}' "$WORK/status"
+}
+
+cycle_locked() {
+ snapshot_policy || { log 'manual/disabled/unknown radio policy; skipping'; return 1; }
+ interfaces && candidates || { log 'radio capabilities unavailable; skipping'; return 1; }
+ current=$(status) || { log 'hostapd not ready; skipping'; return 1; }
+ # The operating channel must have a fully permitted row at the desired width.
+ /bin/busybox awk -v ch="$current" '$1==ch{ok=1} END{exit !ok}' "$WORK/permitted" || return 1
+ if ! /bin/busybox awk -v ch="$current" '$1==ch{ok=1} END{exit !ok}' "$WORK/candidates"; then
+  /bin/busybox awk -v ch="$current" '$1==ch' "$WORK/permitted" >> "$WORK/candidates"
+ fi
+ stations || { log 'station sleep/association state blocks scanning'; return 1; }
+ b0=$(byte_count) || return 1
+ sleep "$ACS_IDLE_SAMPLE"
+ b1=$(byte_count) || return 1
+ [ "$b1" -ge "$b0" ] || return 1
+ [ "$(( (b1-b0)/1024/ACS_IDLE_SAMPLE ))" -le "$ACS_IDLE_KBPS" ] || { log 'radio busy; skipping'; return 1; }
+ # Passive scan, restricted to currently allowed non-DFS occupied subchannels.
+ # Driver refusal is authoritative; never down the AP or request ap-force.
+ frequencies=$(/bin/busybox awk '{print $2}' "$WORK/permitted" | sort -nu | tr '\n' ' ')
+ # Every word is a numeric frequency emitted by the validated capability parser.
+ (ulimit -f 2048; run "$IW" dev "$IF" scan freq $frequencies passive) > "$WORK/scan" 2> "$WORK/scan-error" || { log 'scan rejected/timed out; skipping'; return 1; }
+ [ "$(wc -c < "$WORK/scan")" -le 1048576 ] || return 1
+ parse scan < "$WORK/scan" > "$WORK/observations" || { log 'scan unsupported/empty/incomplete; skipping'; return 1; }
+ [ -s "$WORK/observations" ] || return 1
+ # Score only the actual occupied spectrum for the selected width.
+ /bin/busybox awk -v width="$WIDTH" -v cur="$current" -v gain="$ACS_MIN_IMPROVEMENT" '
+ NR==FNR{f[++n]=$1;w[n]=$2;next}
+ {score=0;for(i=1;i<=n;i++)if(f[i]>=$3-width/2+10&&f[i]<=$3+width/2-10)score+=w[i]
+ if($1==cur)current=score
+ if(!have||score<best){have=1;best=score;row=$0;bestch=$1}}
+ END{if(!have||bestch==cur||current-best<gain)exit 3;print row}' "$WORK/observations" "$WORK/candidates" > "$WORK/choice" || return 1
+ read -r channel frequency centre secondary < "$WORK/choice" || return 1
+ # Recheck intent, operating state, all BSSs and regulatory permission under lock.
+ cp "$WORK/interfaces" "$WORK/interfaces-before" || return 1
+ previous_phy=$PHY
+ previous_own=$OWN
+ interfaces || return 1
+ [ "$PHY" = "$previous_phy" ] && [ "$OWN" = "$previous_own" ] &&
+ cmp -s "$WORK/interfaces" "$WORK/interfaces-before" || return 1
+ cmp -s "$POLICY" "$WORK/policy" && stations || { return 1; }
+ b2=$(byte_count) || { return 1; }
+ [ "$b2" -ge "$b1" ] && [ "$(( (b2-b1)/1024 ))" -le "$ACS_IDLE_KBPS" ] || { return 1; }
+ check=$(status) || { return 1; }
+ [ "$check" = "$current" ] || { return 1; }
+ run "$IW" phy "phy$PHY" info > "$WORK/phy-final" && parse channels < "$WORK/phy-final" > "$WORK/permitted-final" || { return 1; }
+ /bin/busybox awk -v row="$channel $frequency $centre $secondary" '$0==row{ok=1} END{exit !ok}' "$WORK/permitted-final" || { return 1; }
+ # CSA is volatile. A rejected command or FAIL reply never updates /etc.
+ run hostapd_cli -i "$IF" chan_switch 10 "$frequency" "center_freq1=$centre" "sec_channel_offset=$secondary" "bandwidth=$WIDTH" ht vht he > "$WORK/csa"
+ rc=$?
+ if [ "$rc" -ne 0 ] || ! /bin/busybox awk '$0=="OK"{n++} $0=="FAIL"{bad=1} END{exit bad||n!=1}' "$WORK/csa"; then log 'CSA rejected; configuration retained'; return 1; fi
+ log "CSA accepted: channel $current -> $channel, width $WIDTH; persistent configuration unchanged"
+ return 0
+}
+
+# Keep radio mutations out of the entire idle-sample/scan/CSA interval. The
+# subshell closes the lock on every success/failure path; the interval sleep
+# never holds it. Contention skips a cycle instead of blocking the web worker.
+cycle() (
+ exec 8>/run/router-mgmt/radio-control.lock || exit 1
+ flock -n 8 || exit 1
+ cycle_locked
+)
+
+# Internal one-shot runs in a private process group, so service shutdown can
+# terminate the scan/timeout descendants as well as the waiting shell.
+if [ "${1:-}" = --cycle ]; then
+ WORK=${2:-}
+ case "$WORK" in /run/wifi-acs.*) :;; *)exit 2;; esac
+ [ -d "$WORK" ] && [ ! -L "$WORK" ] || exit 2
+ config && [ "$ACS_ENABLE" -eq 1 ] || exit 1
+ cycle
+ exit $?
+fi
+WORK=$(mktemp -d /run/wifi-acs.XXXXXX) || exit 1
+CYCLE_PID=
+trap 'rm -rf "$WORK"' EXIT
+stop() {
+ trap - HUP INT TERM
+ if [ -n "$CYCLE_PID" ]; then
+  [ "${CYCLE_GROUP:-0}" -eq 0 ] || kill -TERM "-$CYCLE_PID" 2>/dev/null || :
+  kill "$CYCLE_PID" 2>/dev/null || :
+  wait "$CYCLE_PID" 2>/dev/null || :
+ fi
+ exit 0
+}
+trap stop HUP INT TERM
+case "${1:-}" in --once) ONCE=1;; '') ONCE=0;; *)exit 2;; esac
 while :; do
-	sleep "$ACS_INTERVAL"
-
-	# Guards first -- if we are not going to act, do not scan either. A scan
-	# takes the radio off-channel briefly and would itself disturb traffic.
-	radio_idle    || continue
-	clients_asleep || continue
-
-	iwlist "$IF" scan > /tmp/acs-scan 2>/dev/null || { log "scan failed"; continue; }
-	[ -s /tmp/acs-scan ] || { log "scan empty"; continue; }
-
-	cur=$(sed -n 's/^channel=//p' /etc/hostapd.conf | head -1)
-	cur_score=$(score_block "$cur")
-
-	best=""; best_score=""; best_centre=""
-	for cand in $ACS_CANDIDATES; do
-		ch=${cand%%:*}; rest=${cand#*:}; centre_mhz=${rest#*:}
-		sc=$(score_block "$ch")
-		log "  channel $ch score $sc$( [ "$ch" = "$cur" ] && echo '  (current)')"
-		if [ -z "$best_score" ] || [ "$sc" -lt "$best_score" ]; then
-			best=$ch; best_score=$sc; best_centre=$centre_mhz
-		fi
-	done
-
-	[ "$best" = "$cur" ] && { log "staying on $cur (score $cur_score)"; continue; }
-
-	gain=$(( cur_score - best_score ))
-	if [ "$gain" -lt "$ACS_MIN_IMPROVEMENT" ]; then
-		log "best is $best (gain $gain < $ACS_MIN_IMPROVEMENT); staying on $cur"
-		continue
-	fi
-
-	# 5GHz control frequency from the channel number.
-	freq=$(( 5000 + best * 5 ))
-	log "switching $cur -> $best (score $cur_score -> $best_score, gain $gain)"
-
-	# 10 beacons of notice before the move, so clients have time to follow.
-	if hostapd_cli -i "$IF" chan_switch 10 "$freq" \
-	     center_freq1="$best_centre" bandwidth=80 he >/dev/null 2>&1; then
-		# Persist so the choice survives a hostapd restart. The rootfs is a RAM
-		# initramfs, so this does NOT survive a reboot -- by design, since the
-		# next boot should re-evaluate rather than inherit a stale decision.
-		sed -i -e "s/^channel=.*/channel=$best/" \
-		       -e "s/^vht_oper_centr_freq_seg0_idx=.*/vht_oper_centr_freq_seg0_idx=$(( (best_centre - 5000) / 5 ))/" \
-		       -e "s/^he_oper_centr_freq_seg0_idx=.*/he_oper_centr_freq_seg0_idx=$(( (best_centre - 5000) / 5 ))/" \
-		       /etc/hostapd.conf
-		log "switched to $best"
-	else
-		log "chan_switch FAILED; staying on $cur"
-	fi
+ if ! config; then log 'invalid configuration; skipping'; ACS_INTERVAL=1800
+ elif [ "$ACS_ENABLE" -eq 1 ]; then
+  setsid /bin/sh "$0" --cycle "$WORK" &
+  CYCLE_PID=$!
+  CYCLE_GROUP=1
+  wait "$CYCLE_PID" || log 'cycle skipped; no configuration changed'
+  CYCLE_PID=
+ else log 'disabled'; fi
+ [ "$ONCE" -eq 0 ] || break
+ sleep "$ACS_INTERVAL" &
+ CYCLE_PID=$!
+ CYCLE_GROUP=0
+ wait "$CYCLE_PID" || :
+ CYCLE_PID=
 done

@@ -187,6 +187,21 @@ int config_store_save(const char *root)
  }
  if(digest(data,used,data+used))goto out;
  used+=32;
+ /* Identical confirmed state needs no replacement or new NAND data writes.
+  * Still sync the directory to settle an earlier durability-uncertain rename. */
+ int old=openat(dir,"confirmed.bin",O_RDONLY|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC);
+ if(old>=0) {
+  struct stat st;int equal=!fstat(old,&st)&&S_ISREG(st.st_mode)&&
+   st.st_uid==geteuid()&&!(st.st_mode&0077)&&st.st_size==(off_t)used;
+  size_t offset=0;unsigned char chunk[4096];
+  while(equal&&offset<used) {
+   size_t n=used-offset;if(n>sizeof chunk)n=sizeof chunk;
+   if(transfer(old,chunk,n,0)||memcmp(chunk,data+offset,n))equal=0;
+   offset+=n;
+  }
+  close(old);
+  if(equal){rc=fsync(dir)?-2:0;goto out;}
+ }
  /* Only a private regular staging file may be replaced after a failed boot. */
  if(unlinkat(dir,"pending.bin",0)&&errno!=ENOENT)goto out;
  fd=openat(dir,"pending.bin",O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC,0600);
@@ -269,6 +284,29 @@ int config_store_matches(const char *root, const char *relative, const char *val
  free(data);
  return result;
 }
+/* A durable marker makes unconfirmed /etc writes recoverable after power loss.
+ * Capture CLI edits before apply so rollback never restores stale web defaults. */
+int config_store_end(const char *root)
+{
+ int d=store_directory(root);if(d<0)return -1;
+ int rc=unlinkat(d,"pending",0);
+ if(rc && errno==ENOENT)rc=0;
+ if(!rc)rc=fsync(d);
+ close(d);return rc;
+}
+int config_store_begin(const char *root)
+{
+ char marker[PATH_MAX];snprintf(marker,sizeof marker,"%s/run/persistent-config-v2",root);
+ if(access(marker,F_OK))return 0;
+ if(config_store_save(root))return -1;
+ int d=store_directory(root);if(d<0)return -1;
+ int f=openat(d,"pending",O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC,0600);
+ if(f<0){close(d);return -1;}
+ int rc=transfer(f,"pending\n",8,1)||fsync(f);
+ int held=f;f=-1;if(close(held))rc=-1;
+ if(!rc)rc=fsync(d);
+ close(d);return rc;
+}
 int config_store_restore(const char *root)
 {
  int dir = store_directory(root), result = -1;
@@ -276,14 +314,23 @@ int config_store_restore(const char *root)
  unsigned char *data = NULL;
  size_t size = 0;
  uint32_t count = 0;
+ int recovery = faccessat(dir,"pending",F_OK,AT_SYMLINK_NOFOLLOW)==0;
  int loaded = snapshot_load(dir,&data,&size,&count);
  close(dir);
- if (loaded) return loaded == 1 ? 0 : -1;
+ if (loaded) return loaded == 1 && !recovery ? 0 : -1;
  size_t offset = 8;
  for (unsigned i = 0; i < count; i++) {
   struct entry entry;
   memcpy(&entry,data+offset,sizeof(entry));
   offset += sizeof(entry);
+  /* Version 2 binds persistent /etc. Snapshot replay is only for RAM state;
+   * never replace CLI edits with an older web confirmation. */
+  char marker[PATH_MAX];
+  snprintf(marker,sizeof(marker),"%s/run/persistent-config-v2",root);
+  if (!recovery && (!strncmp(files[i],"etc/",4)||!strncmp(files[i],"run/router-mgmt/tls/",20)) && !access(marker,F_OK)) {
+   if(entry.length!=ABSENT) offset+=entry.length;
+   continue;
+  }
   char leaf[NAME_MAX+1];
   int parentfd = parent(root,files[i],entry.length != ABSENT,leaf);
   if (parentfd < 0) {
@@ -293,18 +340,26 @@ int config_store_restore(const char *root)
   if (entry.length == ABSENT) {
    if (unlinkat(parentfd,leaf,0) && errno != ENOENT) { close(parentfd); goto out; }
   } else {
-   int output = openat(parentfd,leaf,O_WRONLY|O_CREAT|O_TRUNC|O_NOFOLLOW|O_CLOEXEC,entry.mode);
-   if (output < 0 || fchmod(output,entry.mode) || transfer(output,data+offset,entry.length,1)) {
+   /* Atomic recovery is restartable even if power fails during restoration. */
+   struct stat existing;
+   if (!fstatat(parentfd,leaf,&existing,AT_SYMLINK_NOFOLLOW)) {
+    if (!S_ISREG(existing.st_mode) || existing.st_nlink!=1) {close(parentfd);goto out;}
+   } else if(errno!=ENOENT) {close(parentfd);goto out;}
+   const char *temporary=".config-restore";
+   if (unlinkat(parentfd,temporary,0) && errno!=ENOENT) {close(parentfd);goto out;}
+   int output = openat(parentfd,temporary,O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC,entry.mode);
+   if (output < 0 || fchmod(output,entry.mode) || transfer(output,data+offset,entry.length,1) || fsync(output)) {
     if (output >= 0) close(output);
     close(parentfd);
     goto out;
    }
-   if (close(output)) { close(parentfd); goto out; }
+   if (close(output) || renameat(parentfd,temporary,parentfd,leaf)) { close(parentfd); goto out; }
    offset += entry.length;
   }
+  if(fsync(parentfd)){close(parentfd);goto out;}
   close(parentfd);
  }
- result = 0;
+ result = recovery ? config_store_end(root) : 0;
 out:
  OPENSSL_cleanse(data,size);
  free(data);

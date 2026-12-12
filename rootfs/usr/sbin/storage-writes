@@ -1,0 +1,65 @@
+#!/bin/sh
+# Read-only snapshot: no daemon, no persistent logs or tracing by default.
+set -eu
+if [ "${1:-}" = --trace ]; then
+ seconds=${2:-10}
+ case "$seconds" in 1|2|3|4|5|6|7|8|9|10|15|20|30) ;; *) echo 'trace duration must be 1–10, 15, 20 or 30 seconds' >&2; exit 2 ;; esac
+ [ "$(id -u)" = 0 ] || exit 1
+ mkdir -p /sys/kernel/tracing
+ mountpoint -q /sys/kernel/tracing || mount -t tracefs tracefs /sys/kernel/tracing
+ instance=/sys/kernel/tracing/instances/storage-writes
+ mkdir "$instance" || { echo 'Existing trace instance; another capture may be active' >&2; exit 1; }
+ cleanup() {
+  echo 0 > "$instance/tracing_on"
+  echo 0 > "$instance/events/enable"
+  for name in mtd_write mtd_write_oob mtd_erase ubi_io_write ubi_io_sync_erase; do
+   [ ! -d "/sys/kernel/tracing/events/storage_writes/$name" ] || echo "-:storage_writes/$name" >> /sys/kernel/tracing/kprobe_events
+  done
+  rmdir "$instance"
+ }
+ trap cleanup EXIT INT TERM
+ echo 64 > "$instance/buffer_size_kb"
+ found=0
+ for subsystem in mtd ubi ubifs; do
+  [ ! -f "$instance/events/$subsystem/enable" ] || { echo 1 > "$instance/events/$subsystem/enable"; found=1; }
+ done
+ if [ "$found" != 1 ] && [ -w /sys/kernel/tracing/kprobe_events ]; then
+  # Vanilla kernels need not ship dedicated MTD events. Use standard dynamic
+  # probes with no register assumptions or payload capture, only PID/timestamp.
+  for name in mtd_write mtd_write_oob mtd_erase ubi_io_write ubi_io_sync_erase; do
+   if grep -qw "$name" /proc/kallsyms; then
+    echo "p:storage_writes/$name $name" >> /sys/kernel/tracing/kprobe_events
+    echo 1 > "$instance/events/storage_writes/$name/enable"
+    found=1
+   fi
+  done
+ fi
+ [ "$found" = 1 ] || { echo 'MTD/UBI instrumentation unavailable in this kernel' >&2; exit 1; }
+ echo 1 > "$instance/tracing_on"
+ sleep "$seconds"
+ echo 0 > "$instance/tracing_on"
+ cat "$instance/trace"
+ exit 0
+fi
+printf '%s\n' '--- NAND device counters (if exported by driver) ---'
+for dir in /sys/class/mtd/mtd[0-9]*; do
+ [ -f "$dir/name" ] || continue
+ printf '%s: %s\n' "${dir##*/}" "$(cat "$dir/name")"
+ for field in corrected_bits ecc_failures bad_blocks bbt_blocks; do
+  [ ! -r "$dir/$field" ] || printf '  %s=%s\n' "$field" "$(cat "$dir/$field")"
+ done
+done
+printf '%s\n' '--- UBI erase counters ---'
+for dir in /sys/class/ubi/ubi[0-9]*; do
+ [ -r "$dir/max_ec" ] || continue
+ printf '%s max_ec=%s\n' "${dir##*/}" "$(cat "$dir/max_ec")"
+done
+printf '%s\n' '--- process write_bytes (RAM writes are included; not NAND attribution) ---'
+for io in /proc/[0-9]*/io; do
+ [ -r "$io" ] || continue
+ bytes=$(awk '$1=="write_bytes:" {print $2}' "$io" 2>/dev/null || :)
+ [ "${bytes:-0}" != 0 ] || continue
+ pid=${io%/io}; pid=${pid##*/}
+ printf '%s %s %s\n' "$pid" "$bytes" "$(cat "/proc/$pid/comm" 2>/dev/null || :)"
+done
+printf '%s\n' 'For physical write attribution, use bounded MTD/UBI trace events in tracefs; process write_bytes alone is not proof of NAND traffic.'

@@ -15,6 +15,7 @@
 #include <strings.h>
 #include <sys/file.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 #define POLICY_STATE RUNTIME "/mgmtd/policy.json"
@@ -92,43 +93,58 @@ static bool in_zone(const char *ip, const char *zone) {
   return (host & mask) == network && host > network &&
          host < (network | ~mask) && host != ntohl(g.s_addr);
 }
-static int lease_identity(const char *mac, char ip[16], char zone[6]) {
+/* One bounded read per zone per refresh. Reuse the same validated
+ * snapshot for every device. Never infer a DHCP binding from ARP. */
+struct lease_binding { unsigned char mac[6]; char ip[16], zone[6]; };
+static int collect_bindings(struct lease_binding *bindings, unsigned count) {
+  time_t now = time(NULL);
+  if (now < 0) return -1;
+  for (unsigned z = 0; z < 3; z++) {
+    char path[96];
+    snprintf(path, sizeof(path), z ? "/var/lib/misc/udhcpd-%s.leases"
+                                   : "/var/lib/misc/udhcpd.leases", zone_names[z]);
+    unsigned char bytes[8 + 36 * 256 + 1];
+    int fd = fixed_open(path, O_RDONLY | O_NONBLOCK, 0);
+    if (fd < 0 && errno == ENOENT) continue;
+    struct stat st;
+    bool safe = fd >= 0 && !fstat(fd, &st) && S_ISREG(st.st_mode) &&
+                st.st_uid == (mgmt_test ? geteuid() : 0) && !(st.st_mode & 0022);
+    ssize_t n = safe ? read(fd, bytes, sizeof(bytes)) : -1;
+    close_fd(&fd);
+    if (!n) continue;
+    if (n < 8 || n != st.st_size || n == sizeof(bytes) || (n-8)%36) return -1;
+    uint64_t written = 0;
+    for (unsigned i = 0; i < 8; i++) written = (written << 8) | bytes[i];
+    if (written > (uint64_t)now) continue;
+    for (size_t at = 8; at < (size_t)n; at += 36) {
+      uint32_t remaining;
+      memcpy(&remaining, bytes + at, sizeof(remaining));
+      if (ntohl(remaining) <= (uint64_t)now - written) continue;
+      for (unsigned i = 0; i < count; i++) {
+        struct lease_binding *binding = &bindings[i];
+        if (*binding->ip || memcmp(binding->mac, bytes + at + 8, 6)) continue;
+        if (!inet_ntop(AF_INET, bytes + at + 4, binding->ip, sizeof(binding->ip)) ||
+            !in_zone(binding->ip, zone_names[z])) return -1;
+        strcpy(binding->zone, zone_names[z]);
+      }
+    }
+  }
+  return 0;
+}
+static int lease_identity(const char *mac, char ip[16], char zone[6], bool dhcp_only) {
+  struct lease_binding binding = {0};
   unsigned requested[6];
   if (!mac_address(mac) ||
       sscanf(mac, "%x:%x:%x:%x:%x:%x", requested, requested + 1, requested + 2,
-             requested + 3, requested + 4, requested + 5) != 6)
-    return -1;
-  for (unsigned z = 0; z < 3; z++) {
-    char path[96];
-    snprintf(path, sizeof(path),
-             z ? "/var/lib/misc/udhcpd-%s.leases"
-               : "/var/lib/misc/udhcpd.leases",
-             z ? zone_names[z] : "");
-    unsigned char bytes[8 + 36 * 256 + 1];
-    int fd = fixed_open(path, O_RDONLY | O_NONBLOCK, 0);
-    struct stat st;
-    bool safe = fd >= 0 && !fstat(fd, &st) && S_ISREG(st.st_mode) &&
-                st.st_uid == (mgmt_test ? geteuid() : 0) &&
-                !(st.st_mode & 0022);
-    ssize_t n = safe ? read(fd, bytes, sizeof(bytes)) : -1;
-    close_fd(&fd);
-    if (n < 8 || n == (ssize_t)sizeof(bytes) || (n - 8) % 36)
-      continue;
-    for (size_t at = 8; at + 36 <= (size_t)n; at += 36) {
-      bool match = true;
-      for (unsigned i = 0; i < 6; i++)
-        if (bytes[at + 8 + i] != requested[i])
-          match = false;
-      if (!match ||
-          !(bytes[at] | bytes[at + 1] | bytes[at + 2] | bytes[at + 3]))
-        continue;
-      if (!inet_ntop(AF_INET, bytes + at + 4, ip, 16) ||
-          !in_zone(ip, zone_names[z]))
-        return -1;
-      strcpy(zone, zone_names[z]);
-      return 0;
-    }
+             requested + 3, requested + 4, requested + 5) != 6) return -1;
+  for (unsigned i = 0; i < 6; i++) binding.mac[i] = requested[i];
+  if (collect_bindings(&binding, 1)) return -1;
+  if (*binding.ip) {
+    strcpy(ip, binding.ip);
+    strcpy(zone, binding.zone);
+    return 0;
   }
+  if (dhcp_only) return -1;
   /* Static LAN clients may be present without any DHCP lease. Resolve only
    * complete Ethernet neighbors on a configured LAN bridge and subnet. */
   char neighbors[16384];
@@ -425,7 +441,7 @@ static struct device_policy *find_device(struct policy_model *model,
     if (!strcasecmp(model->devices[i].mac, mac)) {
       struct device_policy *device = &model->devices[i];
       char current_ip[16], current_zone[6];
-      if (!device->reserved && !lease_identity(mac, current_ip, current_zone) &&
+      if (!device->reserved && !lease_identity(mac, current_ip, current_zone, false) &&
           !strcmp(device->zone, current_zone))
         strcpy(device->ip, current_ip);
       return device;
@@ -433,7 +449,7 @@ static struct device_policy *find_device(struct policy_model *model,
   if (!create || model->count >= DEVICES_MAX)
     return NULL;
   struct device_policy *device = &model->devices[model->count];
-  if (!mac_address(mac) || lease_identity(mac, device->ip, device->zone))
+  if (!mac_address(mac) || lease_identity(mac, device->ip, device->zone, false))
     return NULL;
   strcpy(device->mac, mac);
   lower_mac(device->mac);
@@ -1067,8 +1083,8 @@ static int reconcile_locked(const struct policy_model *model) {
   const char *const sysctl[] = {"/sbin/sysctl", "-w",
                                 "net.bridge.bridge-nf-call-iptables=1",
                                 "net.bridge.bridge-nf-call-ip6tables=1", NULL};
-  char *filter = calloc(1, POLICY_TEXT), *nat = calloc(1, POLICY_TEXT),
-       *mangle = calloc(1, POLICY_TEXT), *v6 = calloc(1, POLICY_TEXT),
+  char *filter = malloc(4096), *nat = malloc(4096),
+       *mangle = malloc(4096), *v6 = malloc(4096),
        *sets = calloc(1, 8192), *dns = calloc(1, 8192);
   if (!filter || !nat || !mangle || !v6 || !sets || !dns) {
     free(filter);
@@ -1080,6 +1096,7 @@ static int reconcile_locked(const struct policy_model *model) {
     return -1;
   }
   int result = -1;
+  const char *stage = "compile";
   char mangle6[2048], nat6[2048], set_flushes[4096], ipv6_tables[512];
   bool nat6_available =
       read_small("/proc/net/ip6_tables_names", ipv6_tables,
@@ -1087,6 +1104,7 @@ static int reconcile_locked(const struct policy_model *model) {
       (strstr(ipv6_tables, "nat\n") || !strcmp(ipv6_tables, "nat"));
   int exit_server = tailscale_advertises_exit();
   if (exit_server < 0) {
+    fprintf(stderr, "policy: tailscale-preferences failed (errno %d)\n", errno);
     free(filter);
     free(nat);
     free(mangle);
@@ -1096,12 +1114,16 @@ static int reconcile_locked(const struct policy_model *model) {
     return -1;
   }
   struct buffer f, n, m, s, x, d, m6, n6, sf;
-  buffer_init(&f, filter, POLICY_TEXT);
-  buffer_init(&n, nat, POLICY_TEXT);
-  buffer_init(&m, mangle, POLICY_TEXT);
+  buffer_init(&f, filter, 4096);
+  f.growth_limit = POLICY_TEXT;
+  buffer_init(&n, nat, 4096);
+  n.growth_limit = POLICY_TEXT;
+  buffer_init(&m, mangle, 4096);
+  m.growth_limit = POLICY_TEXT;
   buffer_init(&m6, mangle6, sizeof(mangle6));
   buffer_init(&n6, nat6, sizeof(nat6));
-  buffer_init(&x, v6, POLICY_TEXT);
+  buffer_init(&x, v6, 4096);
+  x.growth_limit = POLICY_TEXT;
   buffer_init(&s, sets, 8192);
   buffer_init(&d, dns, 8192);
   buffer_init(&sf, set_flushes, sizeof(set_flushes));
@@ -1375,7 +1397,13 @@ static int reconcile_locked(const struct policy_model *model) {
     char peer4[INET_ADDRSTRLEN], peer6[INET6_ADDRSTRLEN];
     int port4 = tailscale_peerapi_endpoint(AF_INET, peer4, sizeof(peer4));
     int port6 = tailscale_peerapi_endpoint(AF_INET6, peer6, sizeof(peer6));
-    if (port4 < 0 || port6 < 0 || (!port4 && !port6))
+    /* Offline boot has no PeerAPI listener yet (NoState / null URLs).
+     * DNS ingress is optional until that listener exists. Confirmed exit
+     * forwarding policy must still compile so the boot-ready barrier can
+     * release the daemon. LocalAPI/parser failures remain fail closed.
+     */
+    stage = "tailscale-peerapi";
+    if (port4 < 0 || port6 < 0)
       goto done;
     if (port4)
       buffer_printf(
@@ -1413,6 +1441,7 @@ static int reconcile_locked(const struct policy_model *model) {
       buffer_printf(&x, "-A UI_MGMT_F -i tailscale0 -j DROP\n");
     }
   }
+  stage = "tailscale-home-route";
   char tailscale_subnet[64];
   int home_route =
       tailscale_home_route(tailscale_subnet, sizeof(tailscale_subnet));
@@ -1447,35 +1476,43 @@ static int reconcile_locked(const struct policy_model *model) {
   const char *const ipset[] = {"/usr/sbin/ipset", "restore", "-exist", NULL};
   /* Creating an absent set cannot affect existing rules. Preserve active set
    * contents until the guard is installed, including on preflight failure. */
+  stage = "set-create";
   if (s.used && command(ipset, sets, s.used))
     goto done;
   /* Reject unsupported rule syntax/extensions before a forwarding DROP. */
-  if (preflight_table(false, filter, f.used) ||
-      preflight_table(true, v6, x.used) ||
-      preflight_table(false, nat, n.used) ||
-      preflight_table(false, mangle, m.used) ||
+  stage = "table-preflight";
+  if (preflight_table(false, f.s, f.used) ||
+      preflight_table(true, x.s, x.used) ||
+      preflight_table(false, n.s, n.used) ||
+      preflight_table(false, m.s, m.used) ||
       preflight_table(true, mangle6, m6.used) ||
       (nat6_available && preflight_table(true, nat6, n6.used)))
     goto done;
   char existing_routes[POLICY_TEXT];
   const char *const route_check[] = {
       "/usr/sbin/ip-full", "-N", "-4", "route", "show", "table", "all", NULL};
+  stage = "route-preflight";
   if (platform_run(route_check, NULL, 0, existing_routes,
                    sizeof(existing_routes), 2000) < 0)
     goto done;
+  stage = "bridge-preflight";
   if (check_bridge_controls())
     goto done;
+  stage = "forwarding-guard";
   if (force_guard(true) || command(sysctl, NULL, 0))
     goto done;
+  stage = "set-flush";
   if (sf.used && command(ipset, set_flushes, sf.used))
     goto done;
-  if (restore_table(false, filter, f.used) || restore_table(true, v6, x.used) ||
-      restore_table(false, nat, n.used) ||
-      restore_table(false, mangle, m.used) ||
+  stage = "table-restore";
+  if (restore_table(false, f.s, f.used) || restore_table(true, x.s, x.used) ||
+      restore_table(false, n.s, n.used) ||
+      restore_table(false, m.s, m.used) ||
       restore_table(true, mangle6, m6.used) ||
       (nat6_available && restore_table(true, nat6, n6.used)) ||
       policy_routes(model, wan))
     goto done;
+  stage = "table-hooks";
   if (hook(false, "filter", "INPUT", "UI_MGMT_I", false) ||
       hook(true, "filter", "INPUT", "UI_MGMT_I", false) ||
       hook(false, "filter", "FORWARD", "UI_MGMT_F", false) ||
@@ -1486,15 +1523,22 @@ static int reconcile_locked(const struct policy_model *model) {
       hook(true, "mangle", "PREROUTING", "UI_MGMT_M", false) ||
       (nat6_available && hook(true, "nat", "POSTROUTING", "UI_MGMT_S", false)))
     goto done;
+  stage = "dns-ssh-finalize";
   if (platform_write("/etc/dnsmasq-policy.conf", dns, d.used, 0600) ||
       restart("dnsmasq") || administration_firewall() || force_guard(false))
     goto done;
   result = 0;
 done:
-  free(filter);
-  free(nat);
-  free(mangle);
-  free(v6);
+  if (result) {
+    int saved_errno = errno;
+    safe_log("policy", stage, 500, 0);
+    fprintf(stderr, "policy: %s failed (errno %d)\n", stage, saved_errno);
+    errno = saved_errno;
+  }
+  free(f.s);
+  free(n.s);
+  free(m.s);
+  free(x.s);
   free(sets);
   free(dns);
   return result;
@@ -1516,7 +1560,23 @@ int policy_interface_used(const char *interface) {
   return used;
 }
 
-int policy_reconcile(void) {
+/* Startup may overlap the independent LAN SSH firewall transaction. Only the
+ * boot caller waits; API/event-loop callers retain nonblocking contention.
+ */
+static int policy_lock(int fd, unsigned wait_ms) {
+  uint64_t deadline = boottime_ms() + wait_ms;
+  for (;;) {
+    if (!flock(fd, LOCK_EX | LOCK_NB)) return 0;
+    int error = errno;
+    if (!wait_ms || (error != EWOULDBLOCK && error != EAGAIN && error != EINTR)) {
+      errno = error;
+      return -1;
+    }
+    if (boottime_ms() >= deadline) { errno = ETIMEDOUT; return -1; }
+    usleep(20000);
+  }
+}
+static int policy_reconcile_wait(unsigned wait_ms) {
   if (mgmt_boot_restore) return 0;
   struct policy_model *model = calloc(1, sizeof(*model));
   if (!model)
@@ -1526,14 +1586,81 @@ int policy_reconcile(void) {
   struct stat st;
   if (lock < 0 || fstat(lock, &st) || !S_ISREG(st.st_mode) ||
       st.st_uid != (mgmt_test ? geteuid() : 0) || (st.st_mode & 0022) ||
-      flock(lock, LOCK_EX | LOCK_NB) || load_model(model))
+      policy_lock(lock, wait_ms) || load_model(model))
     goto done;
   result = reconcile_locked(model);
+  goto finished;
 done:
+  fprintf(stderr, "policy: lock-or-model failed (errno %d)\n", errno);
+  safe_log("policy", "lock-or-model", 500, 0);
+finished:
   close_fd(&lock);
   free(model);
   return result;
 }
+
+/* DHCP identities are volatile. Update only changed, non-reserved bindings;
+ * do not flush flows, restart DNS or write flash on ordinary renewals. */
+static int refresh_lease_addresses(struct policy_model *model) {
+  bool changed = false;
+  if (!model->count) return 0;
+  struct lease_binding bindings[DEVICES_MAX] = {0};
+  for (unsigned i = 0; i < model->count; i++) {
+    unsigned char *mac = bindings[i].mac;
+    if (sscanf(model->devices[i].mac, "%hhx:%hhx:%hhx:%hhx:%hhx:%hhx",
+               mac, mac+1, mac+2, mac+3, mac+4, mac+5) != 6) return -1;
+  }
+  if (collect_bindings(bindings, model->count)) return -1;
+  for (unsigned i = 0; i < model->count; i++) {
+    struct device_policy *d = &model->devices[i];
+    const char *ip = bindings[i].ip, *zone = bindings[i].zone;
+    if (d->reserved || !*ip) continue;
+    if (strcmp(ip, d->ip) || strcmp(zone, d->zone)) {
+      strcpy(d->ip, ip); strcpy(d->zone, zone); changed = true;
+    }
+  }
+  for (unsigned i = 0; i < model->count; i++)
+    for (unsigned j = 0; j < i; j++)
+      if (!strcmp(model->devices[i].ip, model->devices[j].ip)) return -1;
+  return changed ? 1 : 0;
+}
+int policy_refresh_leases(void) {
+  struct policy_model *model = calloc(1, sizeof(*model));
+  if (!model) return -1;
+  int result = -1, lock = fixed_open("/run/phoebus-firewall.lock", O_CREAT|O_RDWR, 0600);
+  struct stat st;
+  if (lock < 0 || fstat(lock, &st) || !S_ISREG(st.st_mode) ||
+      st.st_uid != (mgmt_test ? geteuid() : 0) || (st.st_mode & 0022) ||
+      policy_lock(lock, 0) || load_model(model)) goto out;
+  int changed = refresh_lease_addresses(model);
+  if (changed < 0) goto out;
+  /* A killed worker or failed readback must not make mode 4 the next
+   * worker's baseline. Keep the checkpoint in RAM until verified recovery. */
+  const char *marker = RUNTIME "/mgmtd/lease-resume";
+  char saved[4], path[768];
+  int n = settings_read_file(marker, saved, sizeof(saved));
+  if (n < 0 && errno != ENOENT) goto out;
+  if (!changed && n < 0) { result = 0; goto out; }
+  if (n >= 0 && (n != 1 || saved[0] < '0' || saved[0] > '6')) goto out;
+  int mode = n == 1 ? saved[0] - '0' - 1 : settings_offload_current();
+  if (mode < -1 || mode > 5) goto out;
+  char *text = malloc(POLICY_TEXT + 1);
+  if (!text) goto out;
+  int length = model_json(model, text, POLICY_TEXT + 1);
+  saved[0] = '0' + mode + 1;
+  path_name(path, sizeof(path), marker);
+  if (length >= 0 &&
+      (n == 1 || !settings_put(RUNTIME "/mgmtd", "lease-resume", saved, 1, 0600)) &&
+      !settings_offload_quiesce() && !reconcile_locked(model) &&
+      !settings_put(RUNTIME "/mgmtd", "policy.json", text, (size_t)length, 0600) &&
+      !settings_offload_restore(mode) && !unlink(path)) result = 0;
+  free(text);
+out:
+  close_fd(&lock); free(model); return result;
+}
+
+int policy_reconcile(void) { return policy_reconcile_wait(0); }
+int policy_reconcile_boot(void) { return policy_reconcile_wait(20000); }
 
 #define ADAPTER(name, label)                                                   \
   static int name##_read(const char *t, char *o, size_t n) {                   \

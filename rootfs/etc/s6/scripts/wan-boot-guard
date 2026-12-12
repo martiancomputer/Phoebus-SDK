@@ -1,19 +1,28 @@
 #!/bin/sh
-# Early DHCP may run in parallel with replay, but management/forwarding stays closed.
+# Early DHCP may overlap replay; management and forwarding stay closed.
 set -eu
-WAN=$(cat /run/wan_iface)
+. "${PHOEBUS_FIREWALL_COMMON:-/etc/s6/scripts/firewall-lock}"
+WAN=; IFS= read -r WAN < /run/wan_iface || :
 case "$WAN" in ''|*[!A-Za-z0-9_.-]*|????????????????*) exit 1 ;; esac
 for tool in iptables ip6tables; do
- "$tool" -w 10 -N WAN_BOOT 2>/dev/null || "$tool" -w 10 -F WAN_BOOT
- "$tool" -w 10 -P FORWARD DROP
- "$tool" -w 10 -A WAN_BOOT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
- if [ "$tool" = iptables ]; then
-  "$tool" -w 10 -A WAN_BOOT -p udp --sport 67 --dport 68 -j ACCEPT
- else
-  "$tool" -w 10 -A WAN_BOOT -p udp --sport 547 --dport 546 -j ACCEPT
-  "$tool" -w 10 -A WAN_BOOT -p ipv6-icmp -j ACCEPT
- fi
- "$tool" -w 10 -A WAN_BOOT -j DROP
+ # Query before restore takes the xtables lock. Re-declaring our chain under
+ # --noflush replaces only its rules, preserving unrelated tables/chains.
+ jump=
  "$tool" -w 10 -C INPUT -i "$WAN" -j WAN_BOOT 2>/dev/null ||
-  "$tool" -w 10 -I INPUT 1 -i "$WAN" -j WAN_BOOT
+  jump="-I INPUT 1 -i $WAN -j WAN_BOOT"
+ if [ "$tool" = iptables ]; then
+  lease='-A WAN_BOOT -p udp --sport 67 --dport 68 -j ACCEPT'
+ else
+  lease='-A WAN_BOOT -p udp --sport 547 --dport 546 -j ACCEPT
+-A WAN_BOOT -p ipv6-icmp -j ACCEPT'
+ fi
+ payload="*filter
+:FORWARD DROP [0:0]
+:WAN_BOOT - [0:0]
+-A WAN_BOOT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+$lease
+-A WAN_BOOT -j DROP
+$jump
+COMMIT"
+ printf '%s\n' "$payload" | "$tool-restore" -w 10 --noflush
 done

@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 #define _GNU_SOURCE
 #include "rpk.h"
+#include "progress.h"
 #include <archive.h>
 #include <archive_entry.h>
 #include <zstd.h>
@@ -21,6 +22,7 @@ struct reader {
     uint64_t compressed_bytes, expanded_bytes;
     size_t last_plain_size;
     bool finished;
+    struct rpk_progress *progress;
 };
 
 static la_ssize_t read_block(struct archive *archive, void *opaque,
@@ -44,6 +46,7 @@ static la_ssize_t read_block(struct archive *archive, void *opaque,
                 archive_set_error(archive, EFBIG, "compressed size limit");
                 return -1;
             }
+            if (r->progress) rpk_progress_update(r->progress, r->compressed_bytes, 0);
             r->input = (ZSTD_inBuffer){r->compressed, (size_t)n, 0};
         }
         size_t result = ZSTD_decompressStream(r->decoder, &output, &r->input);
@@ -132,24 +135,35 @@ static int destination_entry(int root, const char *name, mode_t type,
     char *part = path, *slash;
     while ((slash = strchr(part, '/'))) {
         *slash = 0;
-        if (mkdirat(directory, part, 0755) && errno != EEXIST) { close(directory); return -1; }
+        int created = mkdirat(directory, part, 0700);
+        if (created && errno != EEXIST) { close(directory); return -1; }
         int next = openat(directory, part, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
         close(directory);
         if (next < 0) return -1;
+        /* A restrictive caller umask must not remove package access. Existing
+         * parents may have an explicit private mode from an earlier entry. */
+        if (!created && fchmod(next, 0755)) { close(next); return -1; }
         directory = next;
         part = slash + 1;
     }
     int result = -1;
     if (type == AE_IFDIR) {
-        if (!mkdirat(directory, part, 0755) || errno == EEXIST) {
+        if (!mkdirat(directory, part, 0700) || errno == EEXIST) {
             int fd = openat(directory, part, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
-            if (fd >= 0) { close(fd); result = -2; }
+            if (fd >= 0) {
+                if (!fchmod(fd, mode & 0777)) result = -2;
+                close(fd);
+            }
         }
     } else if (type == AE_IFLNK) {
         if (!symlinkat(link, directory, part)) result = -2;
     } else {
         result = openat(directory, part, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW,
-                        (mode & 0111) ? 0755 : 0644);
+                        0600);
+        if (result >= 0 && fchmod(result, mode & 0777)) {
+            close(result);
+            result = -1;
+        }
     }
     close(directory);
     return result;
@@ -162,6 +176,7 @@ static int process_archive(const char *path, const char *destination,
     int result = -1, root = -1, output_fd = -1;
     bool directories[RPK_MAX_FILES] = {false};
     struct reader reader = {.fd = -1};
+    struct rpk_progress progress;
     struct archive *archive = NULL;
     char (*names)[RPK_MAX_PATH] = calloc(RPK_MAX_FILES, RPK_MAX_PATH);
     const char *failure = "archive allocation failed";
@@ -178,6 +193,10 @@ static int process_archive(const char *path, const char *destination,
         (uint64_t)st.st_size > RPK_MAX_ARCHIVE_BYTES) {
         failure = "invalid package file or compressed size limit";
         goto out;
+    }
+    if (destination) {
+        rpk_progress_start(&progress, "Extract package", (uint64_t)st.st_size);
+        reader.progress = &progress;
     }
     reader.decoder = ZSTD_createDCtx();
     archive = archive_read_new();
@@ -307,6 +326,7 @@ static int process_archive(const char *path, const char *destination,
         }
     }
     summary->expanded_bytes = reader.expanded_bytes;
+    if (reader.progress) rpk_progress_update(reader.progress, reader.compressed_bytes, 1);
     result = 0;
 out:
     if (output_fd >= 0) close(output_fd);

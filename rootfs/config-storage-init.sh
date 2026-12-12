@@ -32,5 +32,5 @@ done
 [ -n "$volume" ] || exit 1
 mkdir -p /data
 mount -t ubifs -o nosuid,nodev "$volume" /data
-/usr/sbin/config-store --restore
+/usr/libexec/persistent-config
 echo 'init: last confirmed configuration restored'

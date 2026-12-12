@@ -1,0 +1,30 @@
+#!/bin/sh
+# Run from a local console for recovery, or an existing authenticated session.
+set -eu
+[ "$(id -u)" = 0 ] || exit 1
+/usr/libexec/ssh-config --check /ssh/server.conf
+exec 8>/run/ssh-reload.lock
+flock -x 8
+cp /run/ssh/server.conf /run/ssh/previous.conf
+s6-svc -r /run/service/dropbear
+port=$(/usr/libexec/ssh-config --port /ssh/server.conf)
+ready=0
+for delay in 1 2 3 4 5; do
+ sleep 1
+ hex=$(printf '%04X' "$port")
+ if awk -v p=":$hex" '$2 ~ p"$" && $4 == "0A" {ok=1} END {exit !ok}' /proc/net/tcp /proc/net/tcp6; then ready=1; break; fi
+done
+if [ "$ready" != 1 ]; then
+ echo 'SSH startup failed; restoring previous validated configuration' >&2
+ cp /run/ssh/previous.conf /ssh/server.conf.new
+ /usr/libexec/persistent-tree sync /ssh/server.conf.new
+ mv /ssh/server.conf.new /ssh/server.conf
+ /usr/libexec/persistent-tree sync /ssh
+ s6-svc -r /run/service/dropbear
+ exit 1
+fi
+cp /run/ssh/server.conf /ssh/server.good.new
+/usr/libexec/persistent-tree sync /ssh/server.good.new
+mv /ssh/server.good.new /ssh/server.good
+/usr/libexec/persistent-tree sync /ssh
+echo "SSH listening on configured port $port; host keys retained."

@@ -2,6 +2,7 @@
 /* RAM-only SSID transactions. No radio/security/policy or flash mutations. */
 #include "common.h"
 #include "settings.h"
+#include "config-store.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/capability.h>
@@ -70,6 +71,7 @@ static int read_file(const char *path, char *out, size_t cap) {
 }
 static int replace_file(const char *path, const void *data, size_t n,
                         mode_t mode) {
+  bool durable_etc = !strncmp(path,"/etc/",5) && !access("/run/persistent-config-v2",F_OK);
   char dir[128];
   if (strlen(path) >= sizeof(dir))
     return -1;
@@ -87,7 +89,8 @@ static int replace_file(const char *path, const void *data, size_t n,
   if (!fstat(fd, &st) && st.st_uid == (mgmt_test ? geteuid() : 0) &&
       !(st.st_mode & 0022) && !fstatfs(fd, &fs) &&
       (mgmt_test || (unsigned long)fs.f_type == (unsigned long)TMPFS_MAGIC ||
-       (unsigned long)fs.f_type == (unsigned long)RAMFS_MAGIC))
+       (unsigned long)fs.f_type == (unsigned long)RAMFS_MAGIC ||
+       (durable_etc && (unsigned long)fs.f_type == 0x24051905UL)))
     result = atomic_write(fd, base, data, n, mode);
   close_fd(&fd);
   return result;
@@ -497,6 +500,7 @@ bool wifi_reaped(pid_t pid, int status) {
     } else
       rollback();
   } else {
+    if (ok && persistent_configuration() && config_store_end(mgmt_test ? mgmt_prefix : "/")) ok = false;
     tx.phase = ok ? REVERTED : FAILED;
     tx.deadline = 0;
     if (!ok)
@@ -531,6 +535,7 @@ void wifi_shutdown(void) {
     tx.phase = REVERTING;
     (void)save();
     bool ok = !work(true);
+    if (ok && persistent_configuration() && config_store_end(mgmt_test ? mgmt_prefix : "/")) ok = false;
     tx.phase = ok ? REVERTED : FAILED;
     tx.deadline = 0;
     (void)save();
@@ -727,7 +732,7 @@ void wifi_request(int fd, enum role role, const struct request *r) {
     strcpy(tx.id, "tx_");
     hex_encode(random, sizeof(random), tx.id + 3);
     /* No live mutation precedes these synchronized snapshots and journal. */
-    if (save() || launch(false)) {
+    if ((persistent_configuration() && config_store_begin(mgmt_test ? mgmt_prefix : "/")) || save() || launch(false)) {
       tx.phase = FAILED;
       usable = false;
       (void)save();

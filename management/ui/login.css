@@ -1,3 +1,109 @@
-[hidden]{display:none!important}
-.login-shell{min-height:100dvh;display:grid;place-items:center;padding:28px}.login-box{width:min(490px,100%);padding:28px 26px 23px;border:1px solid var(--edge-hi);position:relative;background:var(--panel)}.login-box h1{font-size:16px;letter-spacing:.13em;margin:5px 0 24px}.login-box p{color:var(--muted);font-size:12px;line-height:1.65}.login-box label{display:block;color:var(--teal);margin-top:25px}.login-box input{display:block;width:100%;background:#111714;color:var(--fg);border:1px solid var(--edge);font:inherit;padding:12px;margin:9px 0 16px}.login-box input:focus{outline:1px solid var(--teal)}.login-box button,.login-box button{font:inherit;color:var(--fg);border:1px solid var(--edge-hi);background:#1c3028;padding:9px 14px}.login-box button{width:100%}.login-box button:disabled{cursor:wait;opacity:.5}.login-note{border-top:1px solid var(--edge);padding-top:15px;margin-top:22px}
-#loginMessage{overflow-wrap:anywhere}
+.login-shell {
+  --paper:#f4f3ed;
+  --ink:#141514;
+  --hot:#ff571d;
+  --subtle:#50534f;
+  color-scheme:light;
+  color:var(--ink);
+  background:var(--paper);
+  font-family:Arial,Helvetica,sans-serif;
+  min-height:100vh;
+  min-height:100dvh;
+  padding:0 clamp(16px,4vw,76px);
+  display:grid;
+  grid-template-rows:auto 1fr;
+}
+body.console-dark .login-shell {
+  --paper:#151615;
+  --ink:#f4f3ed;
+  --subtle:#b9bcb5;
+  color-scheme:dark;
+}
+.login-head,.login-spread {
+  width:min(100%,1536px);
+  margin-inline:auto;
+}
+.login-head {
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  border-bottom:2px solid;
+  height:70px;
+  text-transform:uppercase;
+}
+.login-head .identity {font:900 22px Arial,sans-serif;letter-spacing:-1px}
+.login-head .brandglyph {color:var(--hot);--bg:var(--paper)}
+.login-head span,.login-box label,.login-box small {
+  font:12px/1.45 var(--mono);
+  letter-spacing:.035em;
+}
+.login-spread {
+  align-self:center;
+  display:grid;
+  grid-template-columns:55fr 45fr;
+  align-items:center;
+  margin-block:clamp(26px,6vh,80px);
+  border-block:1px solid var(--ink);
+}
+.login-field {
+  align-self:stretch;
+  display:grid;
+  place-items:center;
+  min-height:440px;
+  background:radial-gradient(#363834 .65px,transparent .85px) center/14px 14px,#101111;
+}
+.login-field svg {width:100%;height:clamp(420px,66vh,740px)}
+.login-box {padding:clamp(30px,5vw,88px);min-width:0}
+.login-box h1 {
+  font:700 clamp(54px,8.3vw,148px)/.96 Arial,Helvetica,sans-serif;
+  text-transform:uppercase;
+  letter-spacing:-.08em;
+  white-space:nowrap;
+  margin-bottom:clamp(36px,5vw,76px);
+}
+.login-box h1 span {color:var(--hot)}
+.login-box label {display:block;text-transform:uppercase}
+.login-box input,#loginButton {
+  display:block;
+  border-radius:0;
+  width:100%;
+  min-height:52px;
+  padding:12px 16px;
+  font-size:17px;
+}
+.login-box input {
+  margin:9px 0 16px;
+  background:transparent;
+  border:1px solid var(--ink);
+  color:var(--ink);
+}
+.login-box :focus-visible {outline:2px solid var(--hot);outline-offset:3px}
+#loginButton {
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  font-weight:700;
+  color:#101111;
+  background:var(--hot);
+}
+#loginButton:hover:enabled {background:#ff713d;color:#101111}
+#loginButton .ic {width:24px;height:24px}
+#loginButton:disabled {cursor:progress}
+.login-box small {display:flex;align-items:center;gap:8px;color:var(--subtle);margin-top:24px}
+.login-box small .ic {width:15px}
+#loginMessage:not(:empty) {margin-top:14px;overflow-wrap:anywhere;color:var(--subtle)}
+@media(max-width:760px) {
+  .login-head {height:58px}
+  .login-head .identity {font-size:18px}
+  .login-head span {font-size:10px}
+  .login-spread {display:block;max-width:500px;margin-block:22px}
+  .login-field {min-height:0}
+  .login-field svg {height:clamp(155px,29vh,255px)}
+  .login-box {padding:26px 0}
+  .login-box h1 {font-size:clamp(56px,16vw,84px);margin-bottom:28px}
+  .login-box small {font-size:11px;margin-top:18px}
+}
+@media(max-height:530px) and (max-width:760px) {
+  .login-field {display:none}
+  .login-spread {margin-block:8px;border-top:0}
+}

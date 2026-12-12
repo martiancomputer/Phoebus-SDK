@@ -43,7 +43,10 @@ do
 		echo "network: failed to set $key" >&2
 		exit 1
 	fi
-	if [ "$(cat "/proc/sys/net/netfilter/$key")" != "$value" ]; then
+	# BusyBox read consumes one byte per read(2); numeric sysctls return EOF
+	# after the first read. Use a buffered read to verify the whole value.
+	actual=$(cat "/proc/sys/net/netfilter/$key") || exit 1
+	if [ "$actual" != "$value" ]; then
 		echo "network: $key verification failed" >&2
 		exit 1
 	fi
@@ -53,7 +56,8 @@ echo "network: Linux conntrack capacity $CONNTRACK_MAX, stock idle timeouts (TCP
 # Publish the selected Linux WAN before loading FC. The driver's PON default
 # is not this board's Ethernet WAN; rtk-fc resolves the actual NIC port mask.
 MAC=""; WAN=""; WANMAC=""; HWNAT=""
-for a in $(cat /proc/cmdline 2>/dev/null); do
+cmdline=; IFS= read -r cmdline < /proc/cmdline || :
+for a in $cmdline; do
 	case "$a" in
 		ethaddr=*) MAC="${a#ethaddr=}" ;;
 		wan=*)     WAN="${a#wan=}" ;;
@@ -82,7 +86,7 @@ fi
 if [ -n "$MAC" ]; then
 	for i in /sys/class/net/eth* /sys/class/net/nas*; do
 		[ -e "$i" ] || continue
-		ip link set dev "$(basename "$i")" address "$MAC" 2>/dev/null
+		ip link set dev "${i##*/}" address "$MAC" 2>/dev/null
 	done
 	echo "network: MAC provisioned $MAC"
 
@@ -157,7 +161,7 @@ fi
 # Override the member list with lan=<if>[,<if>...] on the kernel cmdline; the
 # carrier report below tells you which socket your cable is actually in.
 LAN_PORTS=""
-for a in $(cat /proc/cmdline 2>/dev/null); do
+for a in $cmdline; do
 	case "$a" in lan=*) LAN_PORTS=$(echo "${a#lan=}" | tr ',' ' ') ;; esac
 done
 [ -n "$LAN_PORTS" ] || LAN_PORTS="eth0.2 eth0.3 eth0.4 eth0.5 eth0.6 eth0.7"

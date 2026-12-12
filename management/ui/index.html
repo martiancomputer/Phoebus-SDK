@@ -1,106 +1,156 @@
-<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<meta name="color-scheme" content="dark">
-<title>Phoebus | Router Console · VLAN / Power User</title>
-<link rel="stylesheet" href="/style.css"><link rel="stylesheet" href="/login.css">
-</head>
-<body><section id="loginView" class="login-shell"><div class="login-box"><div class="panel-tab"><span class="num">0</span> authentication ┐</div><h1>ROUTER / CONSOLE</h1><p class="trial-badge">RAM-ONLY CONSOLE · HTTPS · API v1</p><p>Verify the certificate fingerprint over SSH or the console before entering a password.</p><form id="loginForm"><label for="password">admin authentication</label><input id="password" type="password" autocomplete="current-password" required aria-describedby="loginMessage"><button id="loginButton" type="submit">[ enter ] authenticate</button></form><p id="loginMessage" class="login-error" role="status" aria-live="polite"></p><div class="login-note"><p>Initial setup, as root: <code>mgmtctl password</code><br>Verify certificate: <code>mgmtctl fingerprint</code></p><p>Argon2id · 19 MiB · t=2 · p=1<br>900-second absolute sessions. Reboot discards credentials.</p></div></div></section>
-<div id="app" hidden>
-  <div class="topline" role="navigation" aria-label="Monitor shortcuts">
-    <span class="brand">phoebus</span><span class="soft">┃</span>
-    <button class="command" data-focus="cpu"><span class="hot">1</span>cpu<span class="square">┐</span></button>
-    <button class="command" data-focus="memory"><span class="hot">2</span>mem<span class="square">┐</span></button>
-    <button class="command" data-focus="load"><span class="hot">3</span>load<span class="square">┐</span></button>
-    <button class="command" data-focus="network"><span class="hot">4</span>net<span class="square">┐</span></button>
-    <button id="menuButton" class="command"><span class="hot">m</span>enu<span class="square">┐</span></button>
-    <span class="top-clock" id="clock">--:--:--</span>
-    <span class="top-right"><span id="liveStatus" class="demo">● CONNECTING</span><span class="soft">│</span><span class="sig">RTL9607C</span><span class="soft">│</span><span id="uptime" class="timer">—</span></span>
-  </div>
-  <nav class="navline" aria-label="Phoebus sections">
-    <button data-ui-nav="dashboard" class="nav-link active"><span class="navkey">d</span> Dashboard</button>
-    <button data-ui-nav="wifi" class="nav-link"><span class="navkey">w</span> Wi-Fi</button>
-    <button data-ui-nav="devices" class="nav-link"><span class="navkey">c</span> Devices</button>
-    <button data-ui-nav="network" class="nav-link"><span class="navkey">n</span> Network</button>
-    <button data-ui-nav="administration" class="nav-link"><span class="navkey">a</span> Administration</button>
-    <button data-ui-nav="diagnostics" class="nav-link"><span class="navkey">x</span> Diagnostics</button>
-    <span class="nav-status">[ <span id="pageName" class="teal">DASHBOARD</span> ]</span>
-  </nav>
-  <main id="dashboardView" class="dashboard">
-    <section class="panel cpu-panel focused" id="panel-cpu" aria-label="CPU utilization and individual cores">
-      <div class="panel-tab"><span class="num">1</span>cpu<span class="square"> ┐</span></div>
-      <div class="meta-top"><span class="tlabel">sample</span> <span id="sampleMs">2000ms</span> <span class="soft">│</span> <span id="cpuTop">—</span></div>
-      <div class="cpu-wrap">
-        <div class="cpu-plotwrap">
-          <div class="phead"><div><span class="strong">CPU history</span><span class="dim">  · four logical cores</span></div><span class="data-caption" id="cpuPeak">—</span></div>
-          <div class="cpu-trace"><canvas id="cpuChart" class="graph" aria-label="Four logical CPU utilization histories from 0 to 100 percent"></canvas><div class="graph-label">100%</div><div class="graph-label graph-floor">0%</div></div>
-          <div class="plot-footer cpu-legend"><span><span class="teal">●</span> C0</span><span><span class="cyan">●</span> C1</span><span style="color:var(--purple)">● C2</span><span><span class="yellow">●</span> C3</span><span>120 second history</span><span>now</span></div>
-        </div>
-        <div class="cpu-summary">
-          <div class="mini-tab">RTL9607C <span class="dim">/ <span id="cpuVpes">VPEs</span></span></div>
-          <div class="cpu-aggregate"><span>CPU</span><div class="meter" id="cpuTotalMeter" style="--v:0%;--fill:var(--teal)"></div><span id="cpuTotalPct" class="teal stat-value">—</span><span id="cpuFreq" class="dim">—</span></div>
-          <div id="coreRows"></div>
-          <div class="temperature-history"><span class="dim">Temperature · 0–100 °C</span><canvas id="temperatureChart" aria-label="SoC temperature history, 0 to 100 degrees Celsius"></canvas></div><div class="cpu-line"></div>
-          <div class="summary-bottom"><span>Load avg: <b id="smallLoad">—</b></span><span>Temp: <b id="temp">—</b></span></div>
-        </div>
-      </div>
-    </section>
-    <div class="midrow">
-      <section class="panel memory-panel" id="panel-memory" aria-label="Memory statistics and history">
-        <div class="panel-tab"><span class="num">2</span>mem<span class="square"> ┐</span></div>
-        <div class="meta-top">Total <span class="strong stat-value" id="memTotal">—</span> <span class="soft">│</span> <span id="memHeadline" class="teal">—</span></div>
-        <div class="memory-layout">
-          <div class="memory-numbers">
-            <div class="memory-row"><span class="name">Used</span><div class="memory-progress"><span id="memUsedBar" class="segment" style="--c:var(--rose);width:56%;left:0"></span></div><span class="value" id="memUsed">—</span></div>
-            <div class="memory-row"><span class="name">Cached</span><div class="memory-progress"><span id="memCacheBar" class="segment" style="--c:var(--blue);width:20%;left:0"></span></div><span class="value" id="memCached">—</span></div>
-            <div class="memory-row"><span class="name">Available</span><div class="memory-progress"><span id="memAvailBar" class="segment" style="--c:var(--blue);width:40%;left:0"></span></div><span class="value" id="memAvailable">—</span></div>
-            <div class="memory-info"><div>Physical <span class="yellow">RAM</span></div><div id="memPages">—</div><div>Swap <span class="teal">disabled</span></div></div>
-          </div>
-          <div class="mem-chartwrap">
-            <div class="small-caption"><span class="dim">RAM usage over time</span><span id="memPlotLabel" class="rose">—</span></div>
-            <div class="mem-plot"><canvas id="memChart" class="graph" aria-label="Memory used over time graph"></canvas></div>
-            <div class="mem-legend"><span><span class="legend-dot" style="background:var(--rose)"></span>used</span><span><span class="legend-dot" style="background:var(--blue)"></span>available</span></div>
-          </div>
-        </div>
-      </section>
-      <section class="panel load-panel" id="panel-load" aria-label="System load averages plotted over time">
-        <div class="panel-tab"><span class="num">3</span>load<span class="square"> ┐</span></div>
-        <div class="meta-top"><span id="vpeCount">VPEs</span> <span class="soft">│</span> <span id="loadState" class="teal">—</span></div>
-        <div class="load-top"><div class="load-values"><span>1m <b id="load1">—</b></span><span>5m <b id="load5">—</b></span><span>15m <b id="load15">—</b></span></div><span class="load-cap" id="loadScale">scale unavailable</span></div>
-        <div class="load-graph"><canvas id="loadChart" class="graph" aria-label="System load average history graph"></canvas></div>
-        <div class="load-foot"><span>history: 120s</span><span>now ▸</span></div>
-      </section>
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>PHOEBUS — Signal Field</title><link rel="stylesheet" href="/style.css"><link rel="stylesheet" href="/login.css"></head><body><svg xmlns="http://www.w3.org/2000/svg" style="position:absolute;width:0;height:0;overflow:hidden"><defs>
+<symbol id="i-grid" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1.2"/><rect x="14" y="3" width="7" height="7" rx="1.2"/><rect x="3" y="14" width="7" height="7" rx="1.2"/><rect x="14" y="14" width="7" height="7" rx="1.2"/></symbol><symbol id="i-topology" viewBox="0 0 24 24"><rect x="9" y="2" width="6" height="6" rx="1"/><rect x="2" y="16" width="6" height="6" rx="1"/><rect x="16" y="16" width="6" height="6" rx="1"/><path d="M12 8v4M5 16v-4h14v4"/></symbol><symbol id="i-monitor" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="13" rx="2"/><path d="M8 21h8m-4-5v5"/></symbol><symbol id="i-wifi" viewBox="0 0 24 24"><path d="M2 8.5a15 15 0 0 1 20 0M5 12a10.5 10.5 0 0 1 14 0M8.5 15.5a5 5 0 0 1 7 0"/><circle cx="12" cy="19" r=".9"/></symbol><symbol id="i-network" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="6" rx="1.5"/><rect x="3" y="14" width="18" height="6" rx="1.5"/><path d="M7 7h.1M7 17h.1M12 7h6m-6 10h6"/></symbol><symbol id="i-activity" viewBox="0 0 24 24"><path d="M2 12h5l3-8 4 16 3-8h5"/></symbol><symbol id="i-shield" viewBox="0 0 24 24"><path d="m12 3 8 3v6c0 5-4 8-8 10-4-2-8-5-8-10V6z"/><path d="m9 12 2 2 4-5"/></symbol><symbol id="i-cpu" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="2"/><rect x="9" y="9" width="6" height="6" rx="1"/><path d="M9 2v3m6-3v3M9 19v3m6-3v3M2 9h3m-3 6h3m14-6h3m-3 6h3"/></symbol><symbol id="i-settings" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="m10 3-.6 2.4-2 .9-2.1-1.2-2 3.4 2 1.5v2.5l-2 1.5 2 3.4 2.2-1.1 2 .9L10 21h4l.5-2.4 2-.9 2.2 1.1 2-3.4-2-1.5v-2.5l2-1.5-2-3.4-2.2 1.2-2-.9L14 3z"/></symbol><symbol id="i-chevron" viewBox="0 0 24 24"><path d="m9 5 7 7-7 7"/></symbol><symbol id="i-down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol><symbol id="i-globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="4" ry="9"/><path d="M3 12h18"/></symbol><symbol id="i-bell" viewBox="0 0 24 24"><path d="M5 17h14l-2-4V9a5 5 0 0 0-10 0v4zM10 21h4"/></symbol><symbol id="i-moon" viewBox="0 0 24 24"><path d="M20.5 15.5A9 9 0 0 1 8.5 3.5a9 9 0 1 0 12 12z"/></symbol><symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 8a8 8 0 1 0 0 8M20 3v5h-5"/></symbol><symbol id="i-download" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 17v4h16v-4"/></symbol><symbol id="i-updown" viewBox="0 0 24 24"><path d="M8 20V4L3 9m5-5 5 5m3-5v16l-5-5m5 5 5-5"/></symbol><symbol id="i-phone" viewBox="0 0 24 24"><rect x="7" y="2" width="10" height="20" rx="2"/><path d="M11 18h2"/></symbol><symbol id="i-laptop" viewBox="0 0 24 24"><rect x="5" y="3" width="14" height="13" rx="1.5"/><path d="m5 16-3 4h20l-3-4"/></symbol><symbol id="i-tv" viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8m-4-4v4"/></symbol><symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 6v6l4 2"/></symbol><symbol id="i-temp" viewBox="0 0 24 24"><path d="M9 14V5a3 3 0 0 1 6 0v9a5 5 0 1 1-6 0zM12 8v9"/></symbol><symbol id="i-memory" viewBox="0 0 24 24"><rect x="3" y="6" width="18" height="11" rx="2"/><path d="M6 17v3m4-3v3m4-3v3m4-3v3M7 10v3m5-3v3m5-3v3"/></symbol><symbol id="i-storage" viewBox="0 0 24 24"><ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v14c0 4 16 4 16 0V5M4 12c0 4 16 4 16 0"/></symbol><symbol id="i-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 5 5"/></symbol><symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 4v16M4 12h16"/></symbol><symbol id="i-x" viewBox="0 0 24 24"><path d="m5 5 14 14M19 5 5 19"/></symbol><symbol id="i-menu" viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16"/></symbol><symbol id="i-port" viewBox="0 0 32 25"><path d="M2 2h28v17h-7v4H9v-4H2zM7 5v7m5-7v7m4-7v7m4-7v7m5-7v7"/></symbol><symbol id="i-phoebus" viewBox="0 0 24 24"><path d="m12 2 9 5v10l-9 5-9-5V7zM12 2v10l9 5M3 7l9 5-9 5M12 12l9-5M12 12v10"/></symbol><symbol id="i-external" viewBox="0 0 24 24"><path d="M13 4h7v7m0-7-9 9M10 5H5v15h15v-5"/></symbol></defs></svg>
+
+<section id="loginView" class="login-shell">
+  <header class="login-head">
+    <div class="identity"><svg class="brandglyph" viewBox="0 0 40 40" aria-hidden="true"><g fill="currentColor"><path d="M0 0h17v17H0zm23 0h17v17H23zM0 23h17v17H0z" transform="translate(0 0)"/><path d="M23 23h17v17H23z"/><path d="M17 17h6v6h-6z"/></g><g fill="var(--bg)"><path d="M0 0h4v4H0zm13 13h4v4h-4zM23 0h4v4h-4zm13 13h4v4h-4zM0 23h4v4H0zm13 13h4v4h-4zM23 23h4v4h-4zm13 13h4v4h-4z"/></g></svg>Phoebus</div>
+    <span>Router console</span>
+  </header>
+  <div class="login-spread">
+    <div class="login-field" aria-hidden="true">
+      <svg viewBox="-230 -210 460 420" fill="none">
+        <defs>
+          <ellipse id="orbit" cx="36" cy="0" rx="135" ry="60" transform="rotate(-25 36 0)"/>
+        </defs>
+        <path d="M-215 0H215M0-195V195" stroke="#484a47" stroke-dasharray="2 4"/>
+        <circle r="184" stroke="#aaa" stroke-dasharray="1 7"/>
+        <g stroke="#efefe8" stroke-width=".65" opacity=".8">
+            <use href="#orbit" transform="rotate(0)"/>
+            <use href="#orbit" transform="rotate(4)"/>
+            <use href="#orbit" transform="rotate(8)"/>
+            <use href="#orbit" transform="rotate(12)"/>
+            <use href="#orbit" transform="rotate(16)"/>
+            <use href="#orbit" transform="rotate(20)"/>
+            <use href="#orbit" transform="rotate(24)"/>
+            <use href="#orbit" transform="rotate(28)"/>
+            <use href="#orbit" transform="rotate(32)"/>
+            <use href="#orbit" transform="rotate(36)"/>
+            <use href="#orbit" transform="rotate(40)"/>
+            <use href="#orbit" transform="rotate(44)"/>
+            <use href="#orbit" transform="rotate(48)"/>
+            <use href="#orbit" transform="rotate(52)"/>
+            <use href="#orbit" transform="rotate(56)"/>
+            <use href="#orbit" transform="rotate(60)"/>
+            <use href="#orbit" transform="rotate(64)"/>
+            <use href="#orbit" transform="rotate(68)"/>
+            <use href="#orbit" transform="rotate(72)"/>
+            <use href="#orbit" transform="rotate(76)"/>
+            <use href="#orbit" transform="rotate(80)"/>
+            <use href="#orbit" transform="rotate(84)"/>
+            <use href="#orbit" transform="rotate(88)"/>
+            <use href="#orbit" transform="rotate(92)"/>
+            <use href="#orbit" transform="rotate(96)"/>
+            <use href="#orbit" transform="rotate(100)"/>
+            <use href="#orbit" transform="rotate(104)"/>
+            <use href="#orbit" transform="rotate(108)"/>
+            <use href="#orbit" transform="rotate(112)"/>
+            <use href="#orbit" transform="rotate(116)"/>
+            <use href="#orbit" transform="rotate(120)"/>
+            <use href="#orbit" transform="rotate(124)"/>
+            <use href="#orbit" transform="rotate(128)"/>
+            <use href="#orbit" transform="rotate(132)"/>
+            <use href="#orbit" transform="rotate(136)"/>
+            <use href="#orbit" transform="rotate(140)"/>
+            <use href="#orbit" transform="rotate(144)"/>
+            <use href="#orbit" transform="rotate(148)"/>
+            <use href="#orbit" transform="rotate(152)"/>
+            <use href="#orbit" transform="rotate(156)"/>
+            <use href="#orbit" transform="rotate(160)"/>
+            <use href="#orbit" transform="rotate(164)"/>
+            <use href="#orbit" transform="rotate(168)"/>
+            <use href="#orbit" transform="rotate(172)"/>
+            <use href="#orbit" transform="rotate(176)"/>
+            <use href="#orbit" transform="rotate(180)"/>
+            <use href="#orbit" transform="rotate(184)"/>
+            <use href="#orbit" transform="rotate(188)"/>
+            <use href="#orbit" transform="rotate(192)"/>
+            <use href="#orbit" transform="rotate(196)"/>
+            <use href="#orbit" transform="rotate(200)"/>
+            <use href="#orbit" transform="rotate(204)"/>
+            <use href="#orbit" transform="rotate(208)"/>
+            <use href="#orbit" transform="rotate(212)"/>
+            <use href="#orbit" transform="rotate(216)"/>
+            <use href="#orbit" transform="rotate(220)"/>
+            <use href="#orbit" transform="rotate(224)"/>
+            <use href="#orbit" transform="rotate(228)"/>
+            <use href="#orbit" transform="rotate(232)"/>
+            <use href="#orbit" transform="rotate(236)"/>
+            <use href="#orbit" transform="rotate(240)"/>
+            <use href="#orbit" transform="rotate(244)"/>
+            <use href="#orbit" transform="rotate(248)"/>
+            <use href="#orbit" transform="rotate(252)"/>
+            <use href="#orbit" transform="rotate(256)"/>
+            <use href="#orbit" transform="rotate(260)"/>
+            <use href="#orbit" transform="rotate(264)"/>
+            <use href="#orbit" transform="rotate(268)"/>
+            <use href="#orbit" transform="rotate(272)"/>
+            <use href="#orbit" transform="rotate(276)"/>
+            <use href="#orbit" transform="rotate(280)"/>
+            <use href="#orbit" transform="rotate(284)"/>
+            <use href="#orbit" transform="rotate(288)"/>
+            <use href="#orbit" transform="rotate(292)"/>
+            <use href="#orbit" transform="rotate(296)"/>
+            <use href="#orbit" transform="rotate(300)"/>
+            <use href="#orbit" transform="rotate(304)"/>
+            <use href="#orbit" transform="rotate(308)"/>
+            <use href="#orbit" transform="rotate(312)"/>
+            <use href="#orbit" transform="rotate(316)"/>
+            <use href="#orbit" transform="rotate(320)"/>
+            <use href="#orbit" transform="rotate(324)"/>
+            <use href="#orbit" transform="rotate(328)"/>
+            <use href="#orbit" transform="rotate(332)"/>
+            <use href="#orbit" transform="rotate(336)"/>
+            <use href="#orbit" transform="rotate(340)"/>
+            <use href="#orbit" transform="rotate(344)"/>
+            <use href="#orbit" transform="rotate(348)"/>
+            <use href="#orbit" transform="rotate(352)"/>
+            <use href="#orbit" transform="rotate(356)"/>
+        </g>
+        <circle r="23" fill="#ff571d"/>
+        <path d="M-9 0H9M0-9V9" stroke="#111" stroke-width="1.5"/>
+        <path d="M-210-173v-15h15M210-173v-15h-15M-210 173v15h15M210 173v15h-15" stroke="#b8b9b2"/>
+      </svg>
     </div>
-    <div class="bottomrow">
-      <section class="panel network-panel" id="panel-network" aria-label="Network traffic graph">
-        <div class="panel-tab"><span class="num">4</span>net<span class="square"> ┐</span> <span id="netPanelName" class="dim">eth0.8</span></div>
-        <div class="meta-top"><button class="command" id="unitsButton"><span class="hot">b</span>its/bytes</button> <span class="soft">│</span> sync <span class="teal">auto</span></div>
-        <div class="net-work">
-          <div class="net-head"><div class="iface-identity"><span class="dot"></span><b id="netSelected" class="strong">eth0.8</b> <span id="netDesc" class="dim">· WAN / 1GbE demo</span></div><div class="net-rates"><span><span class="cyan">▼ RX</span> <b id="netRX">—</b></span><span><span class="tx-accent">▲ TX</span> <b id="netTX">—</b></span></div></div>
-          <div class="net-plot"><canvas id="netChart" class="graph" aria-label="Download and upload network traffic history"></canvas></div>
-          <div class="net-foot"><span><span class="cyan">▼</span> receive <span class="soft">·</span> <span class="tx-accent">▲</span> transmit</span><span id="netTotal">—</span><span>120s history</span></div>
-        </div>
-      </section>
-      <section class="panel interfaces-panel" id="panel-interfaces" aria-label="Available network interfaces">
-        <div class="panel-tab">interfaces<span class="square"> ┐</span></div>
-        <div class="meta-top"><span id="linkCount" class="teal">—</span> <span class="soft">│</span> <span class="dim">select to inspect</span></div>
-        <div class="net-work">
-          <div class="table-head"><span>NAME / LINK</span><span>STATE</span><span>RX</span><span>TX</span></div>
-          <div id="ifaceList" class="iface-list"></div>
-          <div class="iface-detail"><span>Address <strong id="ifaceAddress">—</strong></span><span>MTU <strong id="ifaceMTU">—</strong></span><span>Speed <strong id="ifaceSpeed">—</strong></span></div>
-        </div>
-      </section>
+    <div class="login-box">
+      <h1>Sign in<span>.</span></h1>
+      <form id="loginForm">
+        <label for="password">Administrator password</label>
+        <input id="password" type="password" autocomplete="current-password" required maxlength="256" aria-describedby="loginMessage">
+        <button id="loginButton" type="submit">Sign in <svg class="ic" aria-hidden="true" viewBox="0 0 24 24"><path d="M2 12h19m-8-8 8 8-8 8"/></svg></button>
+      </form>
+      <p id="loginMessage" role="status"></p>
+      <small><svg class="ic" aria-hidden="true"><use href="#i-shield"/></svg> Sessions expire after 15 minutes</small>
+    </div>
+  </div>
+</section>
+<div id="app" hidden>
+  <main class="shell">
+    <header class="masthead">
+      <button class="identity" data-signal-page="Overview"><svg class="brandglyph" viewBox="0 0 40 40" aria-hidden="true"><g fill="currentColor"><path d="M0 0h17v17H0zm23 0h17v17H23zM0 23h17v17H0z" transform="translate(0 0)"/><path d="M23 23h17v17H23z"/><path d="M17 17h6v6h-6z"/></g><g fill="var(--bg)"><path d="M0 0h4v4H0zm13 13h4v4h-4zM23 0h4v4h-4zm13 13h4v4h-4zM0 23h4v4H0zm13 13h4v4h-4zM23 23h4v4h-4zm13 13h4v4h-4z"/></g></svg>Phoebus</button>
+      <nav id="domains" aria-label="Management domains"></nav>
+      <div class="masttools">
+        <span id="liveStatus">Connecting</span>
+        <button class="searchbtn" data-signal-action="search" aria-label="Search"><svg class="ic" aria-hidden="true"><use href="#i-search"/></svg><span>Find a page</span><kbd>Ctrl K</kbd></button>
+        <button class="iconbtn" data-signal-action="theme" aria-label="Switch contrast theme"><svg class="ic" aria-hidden="true"><use href="#i-moon"/></svg></button>
+        <button class="iconbtn" data-signal-page="Settings" aria-label="Settings"><svg class="ic" aria-hidden="true"><use href="#i-settings"/></svg></button>
+      </div>
+        <button id="signOut">Sign out</button>
+    </header>
+    <div class="page-rail">
+      <button id="showNav" aria-label="Menu" aria-controls="nav" aria-expanded="false"><svg class="ic"><use href="#i-menu"/></svg> Sections</button>
+      <nav id="nav" aria-label="Router sections"></nav>
+    </div>
+    <div id="content" class="content">
+      <div class="page-title"><h1 id="pageTitle"></h1><span id="sectionName"></span></div>
+      <div id="dashboardView"></div>
+      <div id="adminPage" class="admin-page" hidden></div>
+      <footer class="signal-footer"><span id="managementStatus">Connecting</span><span>Session <span id="sessionCountdown"></span></span></footer>
     </div>
   </main>
-  <main id="adminPage" class="admin-page" hidden aria-live="off"></main>
-  <footer class="footer"><div id="footerShortcuts" class="keys"><span><strong>1-4</strong> focus</span><span><strong>m</strong> menu</span><span><strong>p</strong> pause</span><span><strong>b</strong> bits/bytes</span><span><strong>↑ ↓</strong> interface</span><span><strong>?</strong> help</span></div><span class="right"><button id="backToTop" class="command" title="Scroll to top" aria-label="Back to top">↑ top</button> <span class="soft">│</span> <button id="monitorOptions" class="command"><span class="hot">o</span>ptions</button> <span class="soft">│</span> <span id="managementStatus" class="yellow">RAM / LIVE</span> <span class="soft">│</span> <span id="sessionCountdown" class="timer">15:00</span></span></footer>
 </div>
-<div class="overlay" id="overlay" hidden><div class="dialog" role="dialog" aria-modal="true" aria-labelledby="dialogHeading"><div class="dialog-title" id="dialogTitle">OPTIONS</div><button id="closeDialog" class="dialog-close" aria-label="Close">[ esc ]</button><h2 id="dialogHeading">OPTIONS</h2><div id="dialogBody"></div></div></div>
+<nav class="navline" id="legacyNav" hidden></nav><div hidden><button id="menuButton"></button><button id="backToTop"></button><button id="monitorOptions"></button><span id="footerShortcuts"></span></div><div class="drawerbg" id="drawerbg"><aside class="drawer" id="drawer"></aside></div><div class="modalbg" id="searchbg"><div class="modal"><input id="q" class="input" placeholder="Find a page…" autocomplete="off"><div id="results" class="results"></div></div></div><div class="overlay" id="overlay" hidden><div class="dialog" role="dialog" aria-modal="true" aria-labelledby="dialogHeading"><div class="dialog-title" id="dialogTitle">OPTIONS</div><button id="closeDialog" class="dialog-close" aria-label="Close">[ esc ]</button><h2 id="dialogHeading">OPTIONS</h2><div id="dialogBody"></div></div></div>
 <div class="overlay" id="adminOverlay" hidden><div class="dialog" role="dialog" aria-modal="true" aria-labelledby="adminDialogTitle" style="width:min(700px,96vw);max-height:90vh;overflow-y:auto"><div class="dialog-title" id="adminDialogTitle">ROUTER MENU</div><button id="adminDialogClose" class="dialog-close" aria-label="Close">[ esc ]</button><div id="adminDialogBody" style="padding-top:10px"></div></div></div>
 <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
 
 
-<script src="/app.js" defer></script><script src="/monitor.js" defer></script><script src="/admin.js" defer></script></body>
-</html>
+<script src="/app.js" defer></script><script src="/monitor.js" defer></script><script src="/admin.js" defer></script></body></html>

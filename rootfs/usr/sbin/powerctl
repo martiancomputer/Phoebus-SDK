@@ -1,0 +1,18 @@
+#!/bin/sh
+# A no-argument reboot/halt/poweroff uses supervised clean shutdown. Explicit
+# BusyBox options, including -f recovery and -w, retain their existing behavior.
+set -eu
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+command=${0##*/}
+case "$command" in reboot|halt|poweroff) ;; *) echo 'Invoke as reboot, halt or poweroff' >&2; exit 2 ;; esac
+if [ "$#" != 0 ]; then exec /bin/busybox "$command" "$@"; fi
+[ "$(id -u)" = 0 ] || { echo 'Root is required' >&2; exit 1; }
+[ -p /run/service/power-control/supervise/control ] || { echo 'Clean shutdown service is unavailable' >&2; exit 1; }
+umask 077
+mkdir -p /run/power
+mkdir /run/power/active || { echo 'Shutdown is already in progress' >&2; exit 1; }
+printf '%s\n' "$command" > /run/power/action.new
+mv /run/power/action.new /run/power/action
+if ! /bin/s6-svc -o /run/service/power-control; then rmdir /run/power/active; exit 1; fi
+echo "Clean $command requested."

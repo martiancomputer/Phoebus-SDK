@@ -104,9 +104,11 @@ static int prepare_persistent(char *error, unsigned size)
     data = open("/data", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (data < 0 || fstatfs(data,&fs) || (unsigned long)fs.f_type != 0x24051905 ||
         fstat(data,&source) || source.st_uid || (source.st_mode & 0022)) goto out;
-    if (mkdirat(data,"xpkg",0755) && errno != EEXIST) goto out;
+    int created_store = mkdirat(data,"xpkg",0700);
+    if (created_store && errno != EEXIST) goto out;
     if (fsync(data)) goto out;
     store = openat(data,"xpkg",O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (store >= 0 && !created_store && (fchmod(store,0755) || fsync(store))) goto out;
     if (store < 0 || fstat(store,&source) || source.st_uid ||
         (source.st_mode & 0777) != 0755) goto out;
     run = open("/run", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);

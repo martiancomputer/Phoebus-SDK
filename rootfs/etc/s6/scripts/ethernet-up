@@ -12,8 +12,8 @@ done
 # so picking the right wan= is a one-look job rather than guesswork.
 for i in /sys/class/net/eth0.* /sys/class/net/nas*; do
 	[ -e "$i/carrier" ] || continue
-	c=$(cat "$i/carrier" 2>/dev/null)
-	[ "$c" = "1" ] && echo "network:   carrier UP on $(basename "$i")"
+	c=; IFS= read -r c < "$i/carrier" 2>/dev/null || :
+	[ "$c" = "1" ] && echo "network:   carrier UP on ${i##*/}"
 done
 
 exit 0

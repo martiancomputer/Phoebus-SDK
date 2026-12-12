@@ -1,0 +1,55 @@
+#!/bin/sh
+# Recompile persistent definitions; generated databases and supervision in RAM.
+set -eu
+[ "$(id -u)" = 0 ] || exit 1
+exec 8>/run/service-reload.lock
+flock -x 8
+candidate=$(mktemp -d /run/s6-rc/db.XXXXXX)
+rmdir "$candidate"
+/usr/libexec/boot-mark service-validation-start
+# Syntax checks are independent read-only work. Bound concurrency to four
+# children, reap every child, and reject the batch before compiling on failure.
+for directory in /etc/s6/scripts /etc/s6/source /etc/s6/sv; do
+ find "$directory" -type f | (
+  children= count=0
+  wait_batch() {
+   failed=0
+   for child in $children; do wait "$child" || failed=1; done
+   children= count=0
+   [ "$failed" = 0 ]
+  }
+  while IFS= read -r file; do
+   check=0
+   case "$file" in
+    /etc/s6/scripts/*) check=1 ;;
+    *) first=; IFS= read -r first < "$file" || :; case "$first" in '#!/bin/sh'*) check=1 ;; esac ;;
+   esac
+   if [ "$check" = 1 ]; then
+    /bin/sh -n "$file" &
+    children="$children $!"; count=$((count + 1))
+    if [ "$count" = 4 ]; then wait_batch || exit 1; fi
+   fi
+  done
+  wait_batch
+ )
+done
+/usr/libexec/boot-mark service-validation-end
+/usr/libexec/boot-mark service-compile-start
+s6-rc-compile "$candidate" /etc/s6/source
+/usr/libexec/boot-mark service-compile-end
+if [ "${1:-}" = --boot ]; then
+ mv "$candidate" /run/s6-rc/compiled
+ exit 0
+fi
+s6-rc-update -l /run/s6-rc/live "$candidate"
+# Direct scandir services have separate definitions. Keep supervision state.
+for service in /etc/s6/sv/*; do
+ [ -d "$service" ] || continue
+ name=${service##*/}
+ mkdir -p "/run/service/$name"
+ for file in run finish notification-fd timeout-kill timeout-finish; do
+  if [ -f "$service/$file" ]; then cp -p "$service/$file" "/run/service/$name/$file.new"; mv "/run/service/$name/$file.new" "/run/service/$name/$file"; fi
+ done
+done
+s6-svscanctl -a /run/service
+echo 'Service definitions compiled and activated; restart affected longruns to apply new arguments.'

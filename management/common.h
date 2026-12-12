@@ -46,7 +46,7 @@ struct json {
 };
 struct buffer {
   char *s;
-  size_t used, capacity;
+  size_t used, capacity, growth_limit;
   bool failed;
 };
 struct request {

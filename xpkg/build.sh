@@ -1,5 +1,5 @@
 #!/bin/sh
-# Build the RAM-boot package-container checker and its pinned static libraries.
+# Build XPKG, signed kernel firmware updates and pinned static libraries.
 set -eu
 HERE=$(CDPATH= cd -- "$(dirname "$0")" && pwd)
 BSP=$(CDPATH= cd -- "$HERE/../.." && pwd)
