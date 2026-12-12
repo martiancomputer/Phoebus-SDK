@@ -391,6 +391,11 @@ static int offload_mode(void) {
   int count = read_small("/proc/fc/ctrl/hwnat", value, sizeof(value));
   if (count < 0 && errno == ENOENT)
     return -1;
+#ifdef MGMT_TEST
+  /* A regular-file fixture cannot implement the procfs write/read protocol. */
+  if (mgmt_test && count >= 2 && value[0] >= '0' && value[0] <= '5' && value[1] == '\n')
+    return value[0] - '0';
+#endif
   return count > 2 && value[0] >= '0' && value[0] <= '5' && value[1] == ':'
              ? value[0] - '0'
              : -2;
@@ -447,6 +452,8 @@ static const struct settings_adapter accelerator_adapter = {
     "accelerator",     true, accelerator_read, accelerator_prepare,
     accelerator_apply, NULL};
 
+int settings_offload_current(void) { return offload_mode(); }
+int settings_offload_restore(int mode) { return offload_set(mode); }
 int settings_offload_quiesce(void) {
   int mode = offload_mode();
   return mode == -1 ? 0 : mode >= 0 ? offload_set(4) : -1;
@@ -646,6 +653,15 @@ static int launch_worker(bool rollback) {
   transaction.phase = rollback ? SETTINGS_REVERTING : SETTINGS_APPLYING;
   transaction.deadline = boottime_ms() + MGMT_APPLY_SECONDS * 1000u;
   return 0;
+}
+/* Mode 4 is transaction quiescence, not the administrator's selection.
+ * Accelerator transactions already applied their requested mode; other
+ * forwarding changes must restore the pre-transaction mode before publishing
+ * the confirmed configuration and its offload checkpoint.
+ */
+static int resume_confirmed_offload(void) {
+  if (!strcmp(transaction.component, "accelerator")) return 0;
+  return offload_set(transaction.previous_offload);
 }
 static void begin_rollback(void) {
   transaction.phase = SETTINGS_REVERTING;
@@ -1076,6 +1092,12 @@ void settings_request(int fd, enum role role, const struct request *request) {
           boottime_ms() >= transaction.deadline) {
         code = 409;
         error = "confirmation_not_ready_or_expired";
+        goto finish;
+      }
+      if (resume_confirmed_offload()) {
+        begin_rollback();
+        code = 503;
+        error = "offload_restore_failed";
         goto finish;
       }
       char replay_path[256];

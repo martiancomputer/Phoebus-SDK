@@ -1220,7 +1220,8 @@ static int radio_apply_locked(const char *target, const char *directory,
         continue;
       }
       if (wifi.enabled && wifi.band[band] &&
-          (bss_bridge(zone, (unsigned)band, wifi.isolate) ||
+          (ensure_virtual(zone, (unsigned)band) ||
+           bss_bridge(zone, (unsigned)band, wifi.isolate) ||
            service(bss_services[zone][band], true)))
         result = -1;
       explicit_bzero(&wifi, sizeof(wifi));

@@ -1,116 +1,505 @@
-
-(()=>{'use strict';
-const $=id=>document.getElementById(id);const clamp=(v,a,b)=>Math.max(a,Math.min(b,v));const lerp=(a,b,t)=>a+(b-a)*t;const hexCSS=n=>getComputedStyle(document.body).getPropertyValue('--'+n).trim();
-let latest=null;
-let options={interval:2000,graph:'lines',units:'bits',palette:'classic',paused:false};
-const LENGTH=480,SEC=120;let CORECOUNT=0,totalMem=1;const ifaces=[];let cpu=[],cores=[],cpuTimes=[],temperatures=[],mem=[],load1=[],load5=[],load15=[];
-let selected=0,step=0,dirty=false,focused='cpu',timer=null,elapsedSec=0;
-const last=a=>a[a.length-1];function fmtRate(mbps){if(mbps===null||!Number.isFinite(mbps))return 'n/a';if(options.units==='bytes'){const mb=mbps/8/1.048576;return mb>=1024?(mb/1024).toFixed(2)+' GiB/s':mb>=1?mb.toFixed(1)+' MiB/s':(mb*1024).toFixed(0)+' KiB/s'}return mbps>=1000?(mbps/1000).toFixed(2)+' Gb/s':mbps>=1?mbps.toFixed(1)+' Mb/s':(mbps*1000).toFixed(0)+' Kb/s'}
-function push(a,x){a.push(x);if(a.length>LENGTH)a.shift()}
-function tick(){refresh();}
-function sizeCtx(cv){const rect=cv.getBoundingClientRect();const w=Math.max(1,rect.width),h=Math.max(1,rect.height);const d=Math.min(window.devicePixelRatio||1,2);if(cv.width!==Math.round(w*d)||cv.height!==Math.round(h*d)){cv.width=Math.round(w*d);cv.height=Math.round(h*d)}const ctx=cv.getContext('2d');ctx.setTransform(d,0,0,d,0,0);ctx.clearRect(0,0,w,h);return{ctx,w,h}}
-function dottedGrid(ctx,w,h,rows=4){ctx.strokeStyle='#2a2a2a';ctx.lineWidth=1;ctx.setLineDash([1,5]);for(let i=1;i<rows;i++){let y=Math.round(h*i/rows)+.5;ctx.beginPath();ctx.moveTo(0,y);ctx.lineTo(w,y);ctx.stroke()}ctx.setLineDash([])}
-function drawCpu() {
- const {ctx,w,h}=sizeCtx($('cpuChart'));
- if(w<4||h<4||!cpuTimes.length)return;
- dottedGrid(ctx,w,h,4);
- const end=cpuTimes[cpuTimes.length-1],start=end-SEC*1000;
- const top=8,bottom=h-8;
- const palette=['teal','cyan','purple','yellow'];
- function trace(values,color,dashes) {
-  ctx.strokeStyle=hexCSS(color);
-  ctx.lineWidth=color==='orange'?2:1.4;
-  ctx.setLineDash(dashes);
-  ctx.beginPath();
-  let connected=false;
-  for(let i=0;i<cpuTimes.length;i++) {
-   const value=values[i];
-   if(cpuTimes[i]<start||typeof value!=='number'||!Number.isFinite(value)) {
-    connected=false;
-    continue;
-   }
-   const x=(cpuTimes[i]-start)/(SEC*1000)*w;
-   const y=bottom-clamp(value,0,100)/100*(bottom-top);
-   if(connected)ctx.lineTo(x,y);else ctx.moveTo(x,y);
-   connected=true;
+/* Signal Field instruments: real authenticated observations only. */
+let current='Overview';
+const e=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const I=n=>`<svg class="ic" aria-hidden="true"><use href="#i-${e(n)}"/></svg>`;
+function toast(message){const el=document.getElementById('toast');el.textContent=message;el.hidden=false;clearTimeout(toast.timer);toast.timer=setTimeout(()=>el.hidden=true,6000);}
+function drawer(title,sub,body){document.getElementById('drawer').innerHTML='<div class="drawerhead"><div><div class="caps">'+e(sub)+'</div><h2>'+e(title)+'</h2></div><button class="iconbtn" data-signal-action="close-drawer" aria-label="Close">×</button></div><div class="drawerbody">'+body+'</div>';document.getElementById('drawerbg').classList.add('show');}
+function closeDrawer(){document.getElementById('drawerbg').classList.remove('show');}
+function download(name,text,type){const url=URL.createObjectURL(new Blob([text],{type})),a=document.createElement('a');a.href=url;a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);}
+const Telemetry = (() => {
+  'use strict';
+  const PERIOD = 2000, STALE_MS = 10000, MAX_HISTORY = 900;
+  const state = {mode:'push',paused:false,range:300,sample:null,history:[],receivedAt:0,error:'',path:'',request:null,generation:0,lastTick:0,bootMs:Date.now(),plot:null,hover:null};
+  const MB = 1048576;
+  const numeric = (value,min=0,max=1e15) => {
+    if(value===undefined||value===null)return null;
+    if(typeof value!=='number'||!Number.isFinite(value)||value<min||value>max)return null;
+    return value;
+  };
+  // inventory.c reads hostapd's channel as text. Automatic selection
+  // has no observed channel until a positive channel number is available.
+  function radioChannel(raw) {
+    const value = typeof raw === 'string' && /^[0-9]{1,3}$/.test(raw) ? Number(raw) : raw;
+    return Number.isInteger(value) ? numeric(value,1,233) : null;
   }
-  ctx.stroke();
- }
- cores.forEach((values,index)=>trace(values,palette[index%palette.length],[]));
-
- ctx.setLineDash([]);
-}
-
-function linePlot(id,series,scale,min=0){
- const{ctx,w,h}=sizeCtx($(id));if(w<4||h<4||!cpuTimes.length||!(scale>min))return;
- dottedGrid(ctx,w,h,4);const end=last(cpuTimes),start=end-SEC*1000;
- for(const{values,color}of series){ctx.strokeStyle=hexCSS(color);ctx.lineWidth=1.5;ctx.setLineDash([]);ctx.beginPath();let connected=false;
-  values.forEach((v,i)=>{if(cpuTimes[i]<start||typeof v!=='number'||!Number.isFinite(v)){connected=false;return;}const x=(cpuTimes[i]-start)/(SEC*1000)*w,y=h-4-(clamp(v,min,scale)-min)/(scale-min)*(h-8);if(connected)ctx.lineTo(x,y);else ctx.moveTo(x,y);connected=true;});ctx.stroke();
- }
-}
-function drawMem(){linePlot('memChart',[{values:mem,color:'rose'}],totalMem);}
-function drawLoad(){linePlot('loadChart',[{values:load1,color:'yellow'},{values:load5,color:'cyan'},{values:load15,color:'purple'}],Math.max(4.2,...load1,...load5,...load15)*1.1);}
-function drawNet(){const f=ifaces[selected];if(!f)return;const scale=Math.max(1,...f.rh.filter(Number.isFinite),...f.th.filter(Number.isFinite))*1.1;linePlot('netChart',[{values:f.rh,color:'cyan'},{values:f.th.map(v=>v===null?null:-v),color:'orange'}],scale,-scale);}
-function drawTemperature(){linePlot('temperatureChart',[{values:temperatures,color:'orange'}],100);}
-function populateCores(){const container=$('coreRows');container.innerHTML='';for(let i=0;i<CORECOUNT;i++){const row=document.createElement('div');row.className='core-row';row.innerHTML=`<span class="dim">C${i}</span><span class="stat-value teal" id="corePct${i}">0%</span><canvas class="core-spark" id="coreGraph${i}" aria-label="Core ${i} history"></canvas><strong id="coreEnd${i}">0%</strong>`;container.appendChild(row);}}
-function renderCores(){for(let i=0;i<CORECOUNT;i++){const v=last(cores[i]);$('corePct'+i).textContent=$('coreEnd'+i).textContent=Number.isFinite(v)?Math.round(v)+'%':'n/a';linePlot('coreGraph'+i,[{values:cores[i],color:['teal','cyan','purple','yellow'][i%4]}],100);}}
-function renderInterfaces(){
-  const list = $('ifaceList');
-  while (list.children.length > ifaces.length) list.lastElementChild.remove();
-  let up = 0;
-  for (const [index, iface] of ifaces.entries()) {
-    let row = list.children[index];
-    if (!row) {
-      row = document.createElement('button');
-      row.type = 'button';
-      row.innerHTML = '<span class="iface-name"><strong></strong><small></small></span><span class="status"></span><span class="cell cyan"></span><span class="cell tx-accent"></span>';
-      row.addEventListener('click', () => { selected = index; refresh(); });
-      list.appendChild(row);
+  const string = (value,max=160) => {
+    if(value===undefined||value===null)return null;
+    if(typeof value!=='string'||value.length>max)throw new Error('Invalid text telemetry field');
+    return value;
+  };
+  const bool = value => {
+    if(value===undefined||value===null)return null;
+    if(typeof value!=='boolean')throw new Error('Invalid boolean telemetry field');
+    return value;
+  };
+  const object = value => {
+    if(value===undefined||value===null)return {};
+    if(typeof value!=='object'||Array.isArray(value))throw new Error('Expected a telemetry object');
+    return value;
+  };
+  const array = (value,max=64) => {
+    if(value===undefined||value===null)return null;
+    if(!Array.isArray(value)||value.length>max)throw new Error('Invalid telemetry array');
+    return value;
+  };
+  const enumeration = (value,values) => {
+    if(value===undefined||value===null)return null;
+    if(!values.includes(value))throw new Error('Invalid telemetry state');
+    return value;
+  };
+  const dateString = value => {
+    if(value===undefined||value===null)return null;
+    if(typeof value!=='string'||value.length>40||!/(Z|[+-]\d\d:\d\d)$/.test(value)||!Number.isFinite(Date.parse(value)))throw new Error('Invalid telemetry timestamp');
+    return new Date(value).toISOString();
+  };
+  function normalize(input) {
+    const x=object(input);
+    if(x.schema!=='phoebus.telemetry.v1')throw new Error('Expected schema phoebus.telemetry.v1');
+    const timestamp=dateString(x.timestamp);if(!timestamp)throw new Error('A measurement timestamp is required');
+    const r=object(x.router),w=object(x.wan),c=object(x.cpu),m=object(x.memory),t=object(x.thermal);
+    const f=object(x.forwarding),ct=object(f.conntrack),sw=object(f.software),hw=object(f.hardware),q=object(f.qos);
+    const n=object(x.network),dns=object(n.dns),dhcp=object(n.dhcp),vpn=object(n.vpn),cl=object(x.clients),s=object(x.storage);
+    const result={
+      schema:x.schema,timestamp,
+      router:{name:string(r.name),model:string(r.model),uptimeSeconds:numeric(r.uptimeSeconds)},
+      wan:{state:enumeration(w.state,['up','down','connecting']),carrier:bool(w.carrier),speedMbps:numeric(w.speedMbps),duplex:enumeration(w.duplex,['full','half']),ipv4:string(w.ipv4),gateway:string(w.gateway),ipv6:string(w.ipv6),rxMbps:numeric(w.rxMbps),txMbps:numeric(w.txMbps),rxBytes:numeric(w.rxBytes),txBytes:numeric(w.txBytes),latencyMs:numeric(w.latencyMs),lossPct:numeric(w.lossPct,0,100),probeTarget:string(w.probeTarget),probeWindowSeconds:numeric(w.probeWindowSeconds)},
+      cpu:{utilizationPct:numeric(c.utilizationPct,0,100),frequencyMHz:numeric(c.frequencyMHz),policy:string(c.policy),vpes:array(c.vpes,32)?.map(p=>numeric(p,0,100))??null,load:array(c.load,3)?.map(p=>numeric(p))??null,throttled:bool(c.throttled)},
+      memory:{totalBytes:numeric(m.totalBytes),availableBytes:numeric(m.availableBytes),usedBytes:numeric(m.usedBytes),cacheBytes:numeric(m.cacheBytes)},
+      thermal:{socC:numeric(t.socC,-50,250),tripC:numeric(t.tripC,-50,250)},
+      interfaces:array(x.interfaces,64)?.map(value=>{const p=object(value);return {id:string(p.id),label:string(p.label),role:enumeration(p.role,['wan','lan','other']),ipv4:string(p.ipv4),adminUp:bool(p.adminUp),carrier:bool(p.carrier),speedMbps:numeric(p.speedMbps),duplex:enumeration(p.duplex,['full','half']),rxMbps:numeric(p.rxMbps),txMbps:numeric(p.txMbps),rxErrors:numeric(p.rxErrors),txErrors:numeric(p.txErrors),rxDrops:numeric(p.rxDrops),txDrops:numeric(p.txDrops)};})??null,
+      radios:array(x.radios,16)?.map(value=>{const p=object(value);return {id:string(p.id),band:string(p.band),enabled:bool(p.enabled),channel:radioChannel(p.channel),widthMHz:numeric(p.widthMHz,0,320),stations:numeric(p.stations,0,100000),utilizationPct:numeric(p.utilizationPct,0,100)};})??null,
+      clients:{online:numeric(cl.online),wired:numeric(cl.wired),wireless:numeric(cl.wireless),blocked:numeric(cl.blocked),items:array(cl.items,256)?.map(value=>{const p=object(value);return {id:string(p.id),name:string(p.name),address:string(p.address),link:string(p.link),online:bool(p.online),downMbps:numeric(p.downMbps),upMbps:numeric(p.upMbps),rssiDbm:numeric(p.rssiDbm,-150,0)};})??null},
+      forwarding:{conntrack:{count:numeric(ct.count),limit:numeric(ct.limit)},software:{enabled:bool(sw.enabled),flows:numeric(sw.flows)},hardware:{requested:bool(hw.requested),activeFlows:numeric(hw.activeFlows),health:string(hw.health)},qos:{enabled:bool(q.enabled),downMbps:numeric(q.downMbps),upMbps:numeric(q.upMbps),backlogBytes:numeric(q.backlogBytes),drops:numeric(q.drops),ecn:numeric(q.ecn)}},
+      network:{lanIPv4:string(n.lanIPv4),dns:{state:enumeration(dns.state,['running','stopped','unavailable']),cacheEntries:numeric(dns.cacheEntries),hitRatePct:numeric(dns.hitRatePct,0,100),upstreams:array(dns.upstreams,8)?.map(p=>string(p))??null},dhcp:{enabled:bool(dhcp.enabled),leases:numeric(dhcp.leases),poolSize:numeric(dhcp.poolSize)},vpn:{configured:bool(vpn.configured),peers:numeric(vpn.peers),lastHandshake:dateString(vpn.lastHandshake)}},
+      services:array(x.services,64)?.map(value=>{const p=object(value),metrics=object(p.metrics);return {id:string(p.id),label:string(p.label),state:enumeration(p.state,['running','stopped','package absent','unknown']),metrics:{uptimeSeconds:numeric(metrics.uptimeSeconds),restartCount:numeric(metrics.restartCount),health:string(metrics.health),healthCheckedAt:dateString(metrics.healthCheckedAt)}};})??null,
+      storage:{rootMode:string(s.rootMode),dataMount:string(s.dataMount),usedBytes:numeric(s.usedBytes),totalBytes:numeric(s.totalBytes),badBlocks:numeric(s.badBlocks),eccUncorrectable:numeric(s.eccUncorrectable)},
+      events:array(x.events,64)?.map(value=>{const p=object(value);return {time:dateString(p.time),label:string(p.label),text:string(p.text,500),severity:enumeration(p.severity,['info','warn','error']),source:string(p.source)};})??null
+    };
+    if(result.memory.availableBytes!==null&&result.memory.totalBytes!==null&&result.memory.availableBytes>result.memory.totalBytes)throw new Error('Available memory exceeds total memory');
+    if(result.memory.usedBytes!==null&&result.memory.totalBytes!==null&&result.memory.usedBytes>result.memory.totalBytes)throw new Error('Used memory exceeds total memory');
+    if(result.storage.usedBytes!==null&&result.storage.totalBytes!==null&&result.storage.usedBytes>result.storage.totalBytes)throw new Error('Used storage exceeds reported capacity');
+    if(result.clients.wired!==null&&result.clients.wireless!==null&&result.clients.online!==null&&result.clients.wired+result.clients.wireless!==result.clients.online)throw new Error('Client counts are inconsistent');
+    return result;
+  }
+  const fmt=(v,d=0)=>v===null||v===undefined?'—':Number(v).toLocaleString('en-GB',{minimumFractionDigits:d,maximumFractionDigits:d});
+  const amount=v=>v===null||v===undefined?'—':v>=1073741824?fmt(v/1073741824,2)+' GiB':v>=MB?fmt(v/MB,1)+' MiB':fmt(v/1024,1)+' KiB';
+  const duration=v=>v===null||v===undefined?'—':Math.floor(v/86400)+'d '+String(Math.floor(v%86400/3600)).padStart(2,'0')+'h '+String(Math.floor(v%3600/60)).padStart(2,'0')+'m';
+  const time=v=>v?new Date(v).toLocaleTimeString('en-GB',{hour12:false}):'—';
+  const onOff=v=>v===null||v===undefined?'Unreported':v?'Enabled':'Disabled';
+  const valText=(id,value)=>{const el=document.getElementById(id);if(el)el.textContent=value;};
+  const html=(id,value)=>{const el=document.getElementById(id);if(el&&el.innerHTML!==value)el.innerHTML=value;};
+  const percent=(a,b)=>a!==null&&a!==undefined&&b>0?Math.min(100,Math.max(0,a/b*100)):null;
+  const pair=(label,value)=>'<div><dt>'+e(label)+'</dt><dd>'+e(value)+'</dd></div>';
+  function accept(raw,mode) {
+    if(state.paused)return {accepted:false,error:'Telemetry is paused'};
+    const value = normalize(raw);
+    const at = raw.boottime;
+    if (!Number.isFinite(at)) throw new Error('Missing monotonic timestamp');
+    const previous = state.history.at(-1)?.at;
+    if (state.mode !== mode || at < previous) reset(mode);
+    state.sample = value;
+    state.error = '';
+    if (at === previous) { update(); return {accepted:false,reason:'duplicate'}; }
+    state.receivedAt = Date.now();
+    state.receiptClock = performance.now();
+    state.history.push({at,rx:value.wan.rxMbps,tx:value.wan.txMbps});
+    if(state.history.length>MAX_HISTORY)state.history.splice(0,state.history.length-MAX_HISTORY);
+    update();return {accepted:true};
+  }
+  function reset(mode) {
+    state.generation++;state.request?.abort();state.request=null;state.mode=mode;state.sample=null;state.history=[];state.receivedAt=0;state.error='';state.hover=null;state.plot=null;state.lastTick=0;
+  }
+  function freshness() {
+    if(state.paused)return {label:'PAUSED',detail:'Held at '+time(state.sample?.timestamp),stale:false};
+    if(!state.sample)return {label:state.error?'DISCONNECTED':'WAITING FOR DATA',detail:state.error||'No samples received',stale:true};
+    const age = performance.now() - state.receiptClock;
+    if (state.error) return {label:'DISCONNECTED',detail:state.error,stale:true};
+    if (age > STALE_MS) return {label:'STALE',detail:'Last sample '+Math.floor(age/1000)+'s ago',stale:true};
+    return {label:state.mode==='demo'?'WAITING FOR DATA':'LIVE TELEMETRY',detail:state.mode==='demo'?'Authenticated telemetry · awaiting sample':'Read-only '+(state.mode==='http'?'router feed':'adapter feed'),stale:false};
+  }
+  function disconnect(){state.paused=false;reset('push');update();}
+  function togglePause(){
+    state.paused=!state.paused;state.hover=null;
+    if(state.paused){state.generation++;state.request?.abort();state.request=null;}
+    update();
+  }
+  function setRange(seconds){if(![60,300,900].includes(seconds))return;state.range=seconds;state.hover=null;drawTraffic();document.querySelectorAll('[data-tl-range]').forEach(b=>b.setAttribute('aria-pressed',String(Number(b.dataset.tlRange)===seconds)));}
+  function sourceDrawer(){drawer('Telemetry source','Authenticated router observations','<dl class="tl-pairs">'+pair('Transport','HTTPS / server-sent events')+pair('Source','statsd / kernel counters')+pair('Status',freshness().label)+pair('Last measurement',state.sample?.timestamp||'Waiting')+'</dl><p class="mini-note">One server sampler. Missing sensors remain unreported. Telemetry collection continues across console pages.</p>');}
+  function exportSnapshot(){if(!state.sample)return toast('No telemetry sample is available.');download('phoebus-telemetry-snapshot.json',JSON.stringify({source:state.mode,sourceStatus:freshness().label,receivedAt:new Date(state.receivedAt).toISOString(),sample:state.sample},null,2),'application/json');}
+  const panelHead=(title,icon,page)=>'<div class="tl-panel-head"><h2 class="tl-title">'+I(icon)+e(title)+'</h2><button class="tl-link" data-signal-action="navigate(\''+page+'\')">Details</button></div>';
+  const vital=(label,icon,id,unit)=>'<div class="tl-vital"><div class="tl-vital-label">'+e(label)+I(icon)+'</div><div class="tl-vital-value"><span id="tl-'+id+'">—</span><small>'+unit+'</small></div><div class="tl-vital-foot" id="tl-'+id+'-foot">Unreported</div></div>';
+  function view() {
+    return '<div class="tl-head"><div><div class="tl-kicker">Network telemetry / Observation 01</div><h1>SIGNAL <span>FIELD.</span></h1></div><div class="tl-head-right"><div class="tl-source-label"><i class="tl-dot" id="tl-source-dot"></i><span id="tl-source-label">WAITING FOR DATA</span></div><small id="tl-source-detail">Authenticated telemetry · awaiting sample</small></div></div>'+
+      '<div id="tl-board" class="tl-board"><div class="tl-bar"><div class="tl-bar-left"><span id="tl-router">ROUTER</span><span class="tl-dim tl-freshness" id="tl-freshness">Awaiting sample</span></div><div class="tl-bar-right"><button class="tl-button" data-signal-action="Telemetry.togglePause()" id="tl-pause" aria-pressed="false">Pause</button><button class="tl-button" data-signal-action="Telemetry.sourceDrawer()">'+I('activity')+' Source</button><button class="tl-button" data-signal-action="Telemetry.exportSnapshot()" aria-label="Export current telemetry snapshot">'+I('download')+' Snapshot</button></div></div>'+
+      '<div class="tl-vitals">'+vital('WAN download','down','rx','Mb/s')+vital('WAN upload','updown','tx','Mb/s')+vital('Internet RTT','activity','latency','ms')+vital('CPU utilization','cpu','cpu','%')+vital('Memory used','memory','ram','MiB')+vital('SoC temperature','temp','temp','°C')+'</div>'+
+      '<div class="tl-primary"><section class="tl-traffic" aria-label="WAN traffic history"><div class="tl-traffic-head"><div><h2 class="tl-title">'+I('activity')+' Throughput / WAN</h2><div class="tl-traffic-sub"><span class="tl-key">Download</span><span class="tl-key upload">Upload</span></div></div><div class="tl-ranges" role="group" aria-label="Traffic history window">'+[60,300,900].map(v=>'<button data-tl-range="'+v+'" aria-pressed="'+(state.range===v)+'" data-signal-action="Telemetry.setRange('+v+')">'+v/60+'m</button>').join('')+'</div></div>'+
+      '<div id="tl-chart" class="tl-chart" data-signal-move="Telemetry.chartPointer(event)" data-signal-leave="Telemetry.clearPointer()"></div><div class="tl-traffic-foot"><span id="tl-link-summary">WAN link unreported</span><span id="tl-chart-summary">No samples</span></div></section>'+
+      '<section class="tl-compute" aria-label="Compute telemetry">'+panelHead('Compute / memory','cpu','System')+'<div class="tl-cpu-caption"><b id="tl-frequency">— MHz</b><small id="tl-policy">Policy unreported</small></div><div id="tl-vpes" class="tl-vpes"></div><div class="tl-inline-stats"><span>LOAD / 1 · 5 · 15m</span><span id="tl-load">— / — / —</span></div>'+
+      '<div class="tl-memory"><div class="tl-memory-line"><span>MEMORY</span><strong id="tl-memory-summary">— / — MiB</strong></div><div class="tl-track" role="meter" aria-label="Memory used" aria-valuemin="0" aria-valuemax="100" id="tl-memory-meter"><i id="tl-memory-fill"></i></div><div class="tl-memory-foot"><span id="tl-memory-available">Available —</span><span id="tl-memory-cache">Cache —</span></div></div>'+
+      '<div class="tl-compute-end"><span>UPTIME <b id="tl-uptime">—</b></span><span id="tl-throttle">Throttling —</span></div></section></div>'+
+      '<div class="tl-bottom"><section class="tl-region" aria-label="Physical port telemetry">'+panelHead('Physical links','port','Networks')+'<div class="tl-ports" id="tl-ports"></div><div class="tl-ports-caption">RX / TX Mb/s · direction at router interface<br><span id="tl-port-errors">Errors / drops unreported</span></div></section>'+
+      '<section class="tl-region" aria-label="Radio telemetry">'+panelHead('Radios','wifi','Wireless')+'<div id="tl-radios"></div></section>'+
+      '<section class="tl-region" aria-label="Forwarding telemetry">'+panelHead('Forwarding','shield','Acceleration')+'<dl class="tl-pairs" id="tl-forwarding"></dl></section></div></div>'+
+      '<div class="tl-support"><section class="tl-region" aria-label="Connected clients">'+panelHead('Clients / top activity','monitor','Clients')+'<div class="tl-clients-summary"><strong id="tl-client-count">—</strong><span id="tl-client-summary">Online clients unreported</span></div><div class="tl-client-list" id="tl-client-list"></div></section>'+
+      '<section class="tl-region" aria-label="Network services">'+panelHead('Network services','network','Services')+'<dl class="tl-pairs" id="tl-services"></dl><div class="tl-smallnote" id="tl-network-addresses"></div></section>'+
+      '<section class="tl-region" aria-label="Storage and health">'+panelHead('Storage / health','storage','Storage')+'<dl class="tl-pairs" id="tl-storage"></dl><div class="tl-smallnote" id="tl-storage-note">Missing health counters are unreported.</div></section></div>'+
+      '<section class="tl-events" aria-label="Recent observations"><div class="tl-panel-head"><h2 class="tl-title">'+I('clock')+' Recent observations</h2><button class="tl-link" data-signal-action="navigate(\'Events\')">Session activity</button></div><div class="tl-event-list" id="tl-event-list"></div></section>';
+  }
+  function update() {
+    if(!['Overview','Traffic'].includes(current)||!document.getElementById('tl-board'))return;
+    const s=state.sample||normalize({schema:'phoebus.telemetry.v1',timestamp:new Date().toISOString()}),status=freshness(),demo=state.mode==='demo';
+    const board=document.getElementById('tl-board');board.classList.toggle('tl-frozen',state.paused);board.classList.toggle('tl-stale',status.stale);
+    valText('tl-source-label',status.label);valText('tl-source-detail',status.detail);
+    document.getElementById('tl-source-dot').classList.toggle('hollow',status.stale||state.paused);
+    valText('tl-router','R-01 / '+(s.router.name||'ROUTER').toUpperCase());
+    valText('tl-freshness',state.sample?(state.paused?'HELD ':'UPDATED ')+time(s.timestamp)+(demo?' · SAMPLE':''):'NO MEASUREMENT');
+    document.getElementById('tl-freshness').classList.toggle('warn',status.stale);
+    document.getElementById('tl-freshness').title=state.sample?'Source timestamp: '+s.timestamp:'No telemetry received';
+    valText('tl-pause',state.paused?'Resume':'Pause');document.getElementById('tl-pause').setAttribute('aria-pressed',String(state.paused));
+    valText('tl-rx',fmt(s.wan.rxMbps,1));valText('tl-tx',fmt(s.wan.txMbps,1));
+    valText('tl-rx-foot','RX total '+amount(s.wan.rxBytes));valText('tl-tx-foot','TX total '+amount(s.wan.txBytes));
+    valText('tl-latency',fmt(s.wan.latencyMs,1));valText('tl-latency-foot',fmt(s.wan.lossPct,1)+'% loss · '+(s.wan.probeWindowSeconds===null?'—':fmt(s.wan.probeWindowSeconds)+'s'));
+    document.getElementById('tl-latency-foot').title='Probe target: '+(s.wan.probeTarget||'Unreported');
+    valText('tl-cpu',fmt(s.cpu.utilizationPct,1));valText('tl-cpu-foot',s.cpu.vpes?s.cpu.vpes.length+' VPE · '+fmt(s.cpu.frequencyMHz)+' MHz':'VPEs / frequency unreported');
+    valText('tl-ram',s.memory.usedBytes===null?'—':fmt(s.memory.usedBytes/MB,0));valText('tl-ram-foot',s.memory.totalBytes===null?'Capacity unreported':'of '+fmt(s.memory.totalBytes/MB)+' MiB · '+fmt(percent(s.memory.usedBytes,s.memory.totalBytes))+'%');
+    valText('tl-temp',fmt(s.thermal.socC,1));valText('tl-temp-foot',s.thermal.tripC===null?'Thermal trip unreported':'Trip '+fmt(s.thermal.tripC,1)+' °C');
+    valText('tl-frequency',fmt(s.cpu.frequencyMHz)+' MHz');valText('tl-policy',(demo?'Demo target · ':'Observed clock · ')+(s.cpu.policy||'policy unreported'));
+    html('tl-vpes',s.cpu.vpes?.length?s.cpu.vpes.map((v,i)=>'<div class="tl-vpe"><span>VPE '+i+'</span><div class="tl-track"><i style="width:'+(v??0)+'%"></i></div><b>'+fmt(v)+'%</b></div>').join(''):'<div class="tl-empty">VPE load unreported</div>');
+    valText('tl-load',s.cpu.load?.length?s.cpu.load.map(v=>fmt(v,2)).join(' / '):'— / — / —');
+    valText('tl-memory-summary',(s.memory.usedBytes===null?'—':fmt(s.memory.usedBytes/MB))+' / '+(s.memory.totalBytes===null?'—':fmt(s.memory.totalBytes/MB))+' MiB');
+    const memoryPct=percent(s.memory.usedBytes,s.memory.totalBytes);
+    document.getElementById('tl-memory-fill').style.width=(memoryPct??0)+'%';
+    const meter=document.getElementById('tl-memory-meter');if(memoryPct===null){meter.removeAttribute('aria-valuenow');meter.setAttribute('aria-valuetext','Memory usage unreported');}else{meter.setAttribute('aria-valuenow',memoryPct.toFixed(1));meter.setAttribute('aria-valuetext',memoryPct.toFixed(1)+' percent used');}
+    valText('tl-memory-available','Available '+amount(s.memory.availableBytes));valText('tl-memory-cache','Cache '+amount(s.memory.cacheBytes));
+    valText('tl-uptime',duration(s.router.uptimeSeconds));valText('tl-throttle','Throttling '+(s.cpu.throttled===null?'—':s.cpu.throttled?'active':'inactive'));
+    const link=s.wan.carrier===null?'Carrier —':s.wan.carrier?'Link up':'Link down';
+    valText('tl-link-summary','WAN '+(s.wan.state||'—')+' · '+link+' · '+fmt(s.wan.speedMbps)+' Mb/s · '+(s.wan.duplex||'—'));
+    updatePorts(s);updateRadios(s);updateForwarding(s);updateClients(s);updateServices(s);updateStorage(s);
+    html('tl-event-list',s.events?.length?s.events.slice(0,3).map(x=>'<article class="tl-event"><div class="tl-event-head"><span>'+e(x.label||'Event')+' / '+e(x.source||'Feed')+'</span><time>'+e(time(x.time))+'</time></div><p>'+(x.severity==='warn'?'△ ':x.severity==='error'?'! ':'')+e(x.text||'Unreported')+'</p></article>').join(''):'<div class="tl-empty">No events reported by this source.</div>');
+    const footer=document.querySelector('#content>.footer');if(footer){const spans=footer.querySelectorAll(':scope>span');if(spans[0])spans[0].textContent='PHOEBUS / '+(s.router.model||'ROUTER');if(spans[1])spans[1].textContent='LOCAL CONFIG MODEL · '+status.label;}
+    drawTraffic();
+  }
+  function updatePorts(s) {
+    const ports=s.interfaces?.filter(p=>p.role==='wan'||p.role==='lan')||[];
+    const container=document.getElementById('tl-ports'),active=document.activeElement;
+    const focusedKey=container?.contains(active)?active.getAttribute('data-tl-port-key'):null;
+    html('tl-ports',ports.length?ports.slice(0,5).map((p,index)=>{
+      const key=p.role+'|'+(p.id||p.label||String(index));
+      const speed=p.speedMbps===null?'—':p.speedMbps>=1000?fmt(p.speedMbps/1000,Number.isInteger(p.speedMbps/1000)?0:1)+' GbE':fmt(p.speedMbps)+' Mb/s';
+      const status=p.adminUp===false?'Disabled':p.carrier===false?'No link':p.carrier===true?(p.duplex||'—'):'Unreported';
+      const title=(p.label||p.id||'Port')+' · RX / TX errors '+fmt(p.rxErrors)+' / '+fmt(p.txErrors)+' · drops '+fmt(p.rxDrops)+' / '+fmt(p.txDrops);
+      return '<button class="tl-port '+(p.carrier?'up':'')+'" data-tl-port-key="'+e(key)+'" title="'+e(title)+'" data-signal-action="navigate(\''+(p.role==='wan'?'Internet':'Networks')+'\')"><span class="tl-port-label">'+e(p.label||p.id||'Port')+'<i class="tl-dot '+(p.carrier?'':'hollow')+'"></i></span><span class="tl-port-face" aria-hidden="true"></span><span class="tl-port-speed">'+speed+'</span><small>'+e(p.ipv4||status)+'</small><span class="tl-port-rates">'+fmt(p.rxMbps,1)+' / '+fmt(p.txMbps,1)+'</span></button>';
+    }).join(''):'<div class="tl-empty">'+(s.interfaces===null?'Port state unreported':'No WAN/LAN ports in this sample')+'</div>');
+    if(focusedKey!==null){const replacement=[...container.querySelectorAll('[data-tl-port-key]')].find(p=>p.getAttribute('data-tl-port-key')===focusedKey);if(replacement&&replacement!==document.activeElement)replacement.focus({preventScroll:true});}
+    const errors=ports.length&&ports.every(p=>p.rxErrors!==null&&p.txErrors!==null)?ports.reduce((n,p)=>n+p.rxErrors+p.txErrors,0):null;
+    const drops=ports.length&&ports.every(p=>p.rxDrops!==null&&p.txDrops!==null)?ports.reduce((n,p)=>n+p.rxDrops+p.txDrops,0):null;
+    valText('tl-port-errors','Errors '+fmt(errors)+' · drops '+fmt(drops)+' · cumulative');
+  }
+  function updateRadios(s) {
+    html('tl-radios',s.radios?.length?s.radios.map(r=>'<div class="tl-radio"><div class="tl-radio-band">'+e(r.band||r.id||'Radio')+'<small>'+e(r.enabled===null?'UNKNOWN':r.enabled?'ON':'OFF')+'</small></div><div class="tl-radio-info">CH '+fmt(r.channel)+' / '+fmt(r.widthMHz)+' MHz<br>Airtime '+(r.utilizationPct===null?'unreported':fmt(r.utilizationPct)+'%')+'</div><div class="tl-radio-count">'+fmt(r.stations)+'<small>clients</small></div></div>').join(''):'<div class="tl-empty">Radio state unreported</div>');
+  }
+  function updateForwarding(s) {
+    const f=s.forwarding,ct=f.conntrack,pct=percent(ct.count,ct.limit);
+    html('tl-forwarding',pair('Conntrack',fmt(ct.count)+' / '+fmt(ct.limit))+'<div class="tl-track" aria-hidden="true"><i style="width:'+(pct??0)+'%"></i></div>'+
+      pair('Software flowtable',onOff(f.software.enabled))+pair('HW acceleration',f.hardware.requested===null?'Unreported':f.hardware.requested?'Requested':'Disabled')+
+      pair('Hardware flows',fmt(f.hardware.activeFlows))+pair('Engine health',f.hardware.health||'Unreported')+pair('CAKE',onOff(f.qos.enabled)));
+  }
+  function updateClients(s) {
+    valText('tl-client-count',fmt(s.clients.online));
+    valText('tl-client-summary','online · '+fmt(s.clients.wired)+' wired / '+fmt(s.clients.wireless)+' wireless · '+fmt(s.clients.blocked)+' blocked');
+    const items=s.clients.items?.filter(c=>c.online!==false).sort((a,b)=>(b.downMbps??-1)-(a.downMbps??-1)).slice(0,6);
+    html('tl-client-list',items?.length?'<div class="tl-client-row tl-client-head"><span class="tl-client-name">CLIENT</span><span>LINK</span><span class="tl-client-rate">↓ Mb/s</span></div>'+items.map(c=>'<div class="tl-client-row" title="'+e((c.address||'Address unreported')+' · upload '+fmt(c.upMbps,1)+' Mb/s'+(c.rssiDbm===null?'':' · '+fmt(c.rssiDbm)+' dBm'))+'"><div class="tl-client-name"><i class="tl-dot '+(c.online===true?'':'hollow')+'"></i><span>'+e(c.name||c.id||'Unknown client')+'</span></div><span class="tl-client-link">'+e(c.link||'—')+'</span><span class="tl-client-rate">'+fmt(c.downMbps,1)+'</span></div>').join(''):'<div class="tl-empty">'+(s.clients.items===null?'Client inventory unreported.':'No active clients in this sample.')+'</div>');
+  }
+  function updateServices(s) {
+    const n=s.network,svc=s.services,running=svc?.filter(p=>p.state==='running').length,stopped=svc?.filter(p=>p.state==='stopped').length;
+    const serviceText=svc?running+' / '+svc.length+' running':'Unreported';
+    html('tl-services',pair('Services',serviceText)+pair('DNS resolver',n.dns.state===null?'Unreported':n.dns.state[0].toUpperCase()+n.dns.state.slice(1))+
+      pair('DNS cache',fmt(n.dns.cacheEntries)+' entries')+pair('DHCP leases',n.dhcp.enabled===false?'Disabled':fmt(n.dhcp.leases)+' / '+fmt(n.dhcp.poolSize)+' pool')+
+      pair('VPN peers',fmt(n.vpn.peers))+pair('WAN IPv4',s.wan.ipv4||'Unreported'));
+    html('tl-network-addresses','LAN '+e(n.lanIPv4||'unreported')+'<br>IPv6 '+e(s.wan.ipv6||'unreported')+
+      (stopped?'<br><b>'+stopped+' service'+(stopped===1?'':'s')+' stopped</b>':''));
+  }
+  function updateStorage(s) {
+    const st=s.storage,space=st.usedBytes===null||st.totalBytes===null?'Unreported':amount(st.usedBytes)+' / '+amount(st.totalBytes);
+    html('tl-storage',pair('Root filesystem',st.rootMode||'Unreported')+pair('Persistent data',st.dataMount||'Unreported')+pair('Used / capacity',space)+pair('Bad blocks',fmt(st.badBlocks))+pair('Uncorrectable ECC',fmt(st.eccUncorrectable)));
+    valText('tl-storage-note',state.mode==='demo'?'Reference layout: 126 MiB system UBI. Usable space and NAND health require device measurements.':'— means this source did not report the measurement.');
+  }
+  function drawTraffic() {
+    const el=document.getElementById('tl-chart');if(!el)return;
+    const end=state.history.at(-1)?.at ?? 0,start=end-state.range*1000;
+    const held=!!state.sample&&(state.paused||freshness().stale),endpoint=held?time(state.sample.timestamp):state.sample?'Now':'—';
+    const endpointNote=held?'Ends at '+(state.paused?'held':'last')+' sample '+time(state.sample.timestamp):'';
+    const points=state.history.filter(p=>p.at>=start&&p.at<=end),values=points.flatMap(p=>[p.rx,p.tx]).filter(v=>typeof v==='number');
+    const maximum=values.length?Math.max(...values,10):100,step=maximum>400?100:maximum>160?50:maximum>60?20:10,ceiling=Math.ceil(maximum*1.12/step)*step;
+    const style=getComputedStyle(el),width=Math.max(280,el.clientWidth-parseFloat(style.paddingLeft)-parseFloat(style.paddingRight)),height=el.clientHeight||221,left=width<480?36:47,right=width-15,top=25,bottom=height-38;
+    const x=t=>left+(t-start)/(end-start)*(right-left),y=v=>bottom-v/ceiling*(bottom-top);
+    function paths(key,area){
+      const segments=[];let seg=[],last=null;
+      for(const p of points){if(p[key]===null||p[key]===undefined||(last!==null&&p.at-last>PERIOD*3)){if(seg.length)segments.push(seg);seg=[];}if(typeof p[key]==='number')seg.push(p);last=p.at;}
+      if(seg.length)segments.push(seg);
+      return segments.map(segment=>{
+        const path=segment.map((p,i)=>(i?'L':'M')+x(p.at).toFixed(1)+','+y(p[key]).toFixed(1)).join(' ');
+        return '<path class="'+(area?'tl-area':key==='rx'?'tl-rx':'tl-tx')+'" d="'+path+(area?' L'+x(segment[segment.length-1].at).toFixed(1)+','+bottom+' L'+x(segment[0].at).toFixed(1)+','+bottom+' Z':'')+'"/>';
+      }).join('');
     }
-    const online = iface.state === 'up';
-    if (online) up++;
-    row.className = 'iface-item' + (selected === index ? ' selected' : '');
-    row.setAttribute('aria-label', iface.name + ' ' + iface.title);
-    row.setAttribute('aria-pressed', String(selected === index));
-    const [name, status, rx, tx] = row.children;
-    name.firstElementChild.textContent = iface.name;
-    name.lastElementChild.textContent = iface.title;
-    status.className = online ? 'status' : 'status down';
-    status.textContent = online ? '● up' : '● down';
-    rx.textContent = fmtRate(iface.rx);
-    tx.textContent = fmtRate(iface.tx);
+    let grid='';
+    [0,.25,.5,.75,1].forEach(v=>{const level=ceiling*v,yp=y(level);grid+='<line class="'+(v===0?'tl-axis':'tl-gridline')+'" x1="'+left+'" y1="'+yp+'" x2="'+right+'" y2="'+yp+'"/><text text-anchor="end" x="'+(left-9)+'" y="'+(yp+3)+'">'+fmt(level)+'</text>';});
+    (width<480?[0,.5,1]:[0,.25,.5,.75,1]).forEach(v=>{const xp=left+(right-left)*v;grid+='<text text-anchor="'+(v===0?'start':v===1?'end':'middle')+'" x="'+xp+'" y="'+(height-14)+'">'+(v===1?e(endpoint):fmt(state.range*(1-v)/60,Number.isInteger(state.range*(1-v)/60)?0:1)+(held?'m before':'m ago'))+'</text>';});
+    const last=points[points.length-1];
+    const dots=last?['rx','tx'].filter(k=>last[k]!==null).map(k=>'<circle cx="'+x(last.at)+'" cy="'+y(last[k])+'" r="'+(k==='rx'?3:2.5)+'" fill="'+(k==='rx'?'var(--accent)':'var(--blue)')+'"/>').join(''):'';
+    el.innerHTML='<svg viewBox="0 0 '+width+' '+height+'" role="img" aria-label="WAN download and upload over a '+state.range/60+' minute window. '+(endpointNote?e(endpointNote)+'. ':'')+(last?'Latest download '+fmt(last.rx,1)+' and upload '+fmt(last.tx,1)+' megabits per second.':'No measurements available.')+'"><defs><linearGradient id="tl-traffic-fill" x1="0" x2="0" y1="0" y2="1"><stop offset="0%" stop-color="#e4e5de" stop-opacity=".14"/><stop offset="100%" stop-color="#e4e5de" stop-opacity=".015"/></linearGradient></defs><text x="'+left+'" y="13">Mb/s</text>'+grid+paths('rx',true)+paths('rx',false)+paths('tx',false)+dots+(!values.length?'<text x="'+((left+right)/2)+'" y="'+(height/2)+'" text-anchor="middle">Awaiting traffic measurements</text>':'')+'<g id="tl-chart-hover"></g></svg>';
+    state.plot={points,start,end,x,y,left,right,width,height,bottom};
+    const sampled=points.length>1?Math.max(0,(points[points.length-1].at-points[0].at)/1000):0;
+    valText('tl-chart-summary',(state.paused?'HELD · ':state.mode==='demo'?'DEMO · ':'')+(sampled>=60?fmt(sampled/60,1)+'m':fmt(sampled)+'s')+' sampled / '+state.range/60+'m window'+(endpointNote?' · '+endpointNote:''));
+    if(state.hover!==null)drawHover(state.hover);
   }
-  $('linkCount').textContent=up+' up / '+ifaces.length+' total';const f=ifaces[selected];if(!f)return;$('netSelected').textContent=f.name;$('netPanelName').textContent=f.name;$('netDesc').textContent='· '+f.title;$('netRX').textContent=fmtRate(f.rx);$('netTX').textContent=fmtRate(f.tx);$('ifaceAddress').textContent=f.address;$('ifaceMTU').textContent=f.mtu;$('ifaceSpeed').textContent=f.link;$('netTotal').textContent=`Total ${f.down.toFixed(1)} GiB ↓ / ${f.up.toFixed(1)} GiB ↑`}
-function refresh(){if(!latest)return;const v=latest,n=x=>typeof x==='number'&&Number.isFinite(x),m=x=>n(x)?(x/1048576).toFixed(0)+' MiB':'n/a';const total=last(cpu);$('cpuTop').textContent='CPU '+(n(total)?total.toFixed(1)+'%':'n/a');$('cpuTotalPct').textContent=n(total)?total.toFixed(1)+'%':'n/a';$('cpuTotalMeter').style.setProperty('--v',(n(total)?total:0)+'%');$('cpuPeak').textContent='peak '+Math.max(0,...cpu.filter(n)).toFixed(1)+'%';$('temp').textContent=n(v.soc_temperature_millicelsius)?(v.soc_temperature_millicelsius/1000).toFixed(1)+'°C':'n/a';$('cpuFreq').textContent=n(v.cpu_frequency_khz)?(v.cpu_frequency_khz/1000).toFixed(0)+'M':'n/a';renderCores();const used=v.memory_total_bytes-v.memory_available_bytes,cache=v.memory_cached_bytes,available=v.memory_available_bytes,p=used/v.memory_total_bytes*100;$('memTotal').textContent=m(v.memory_total_bytes);$('memUsed').textContent=m(used);$('memCached').textContent=m(cache);$('memAvailable').textContent=m(available);$('memHeadline').textContent=n(p)?p.toFixed(1)+'%':'n/a';$('memPlotLabel').textContent=m(used);$('memUsedBar').style.width=p+'%';$('memCacheBar').style.width=(cache/v.memory_total_bytes*100)+'%';$('memAvailBar').style.width=(available/v.memory_total_bytes*100)+'%';$('memPages').textContent='Active '+m(v.memory_active_bytes)+' · Slab '+m(v.memory_slab_bytes);const la=v.load_averages||[null,null,null];la.forEach((x,i)=>$('load'+[1,5,15][i]).textContent=n(x)?x.toFixed(2):'n/a');$('smallLoad').textContent=la.map(x=>n(x)?x.toFixed(2):'n/a').join(' ');$('loadState').textContent=la[0]>CORECOUNT?'elevated':'normal';$('sampleMs').textContent=options.interval+'ms'+(options.paused?' / PAUSED':'');$('loadScale').textContent='scale 0–'+Math.ceil(Math.max(4.2,...load1,...load5,...load15)*1.1);renderInterfaces();drawCpu();drawTemperature();drawMem();drawLoad();drawNet();}
-function focusPanel(name){focused=name;document.querySelectorAll('.panel').forEach(p=>p.classList.remove('focused'));const p=$('panel-'+name);if(p){p.classList.add('focused');p.scrollIntoView({block:'nearest',behavior:'smooth'})}}
-function setIntervalTimer(){if(timer)clearInterval(timer);timer=null;}
-function togglePause(){options.paused=!options.paused;window.management.setPaused(options.paused);refresh()}
-function toggleUnits(){options.units=options.units==='bits'?'bytes':'bits';refresh()}
-function overlay(type){const container=$('dialogBody');$('overlay').hidden=false;$('dialogTitle').textContent=type==='help'?'HELP':'OPTIONS';$('dialogHeading').textContent=type==='help'?'KEYBOARD / HELP':'MONITOR OPTIONS';if(type==='help'){
- container.innerHTML='<div class="help-grid"><code>1 / 2 / 3 / 4</code><span>Focus CPU, memory, load, or network</span><code>↑ / ↓</code><span>Select the next/previous network interface</span><code>m</code><span>Open router menu</span><code>o</code><span>Open monitor graph options</span><code>p</code><span>Pause/resume the live telemetry</span><code>b</code><span>Toggle network speed units</span><code>?</code><span>Open this help window</span><code>escape</code><span>Close overlay</span></div><div class="dialog-note">Authenticated router telemetry.</div>';
- }else{
- container.innerHTML=`<div class="dialog-sec"><h3>Graphing</h3><label class="option-row"><span>Refresh interval<small>Sampling and redraw frequency</small></span><select id="optInterval"><option value="250">250 ms</option><option value="500">500 ms</option><option value="750">750 ms</option><option value="1000">1000 ms</option><option value="2000">2000 ms</option><option value="5000">5000 ms</option></select></label><label class="option-row"><span>Network units<small>Bit-rate or byte-rate per second</small></span><select id="optUnits"><option value="bits">bits per second</option><option value="bytes">bytes per second</option></select></label></div><div class="dialog-sec"><h3>Appearance &amp; runtime</h3><label class="option-row"><span>Theme<small>Muted color or monochrome terminal</small></span><select id="optPalette"><option value="classic">btop-inspired</option><option value="mono">Monochrome</option></select></label><label class="option-row"><span>Telemetry<small>Server-sampled kernel counters</small></span><select id="optPaused"><option value="false">Running</option><option value="true">Paused</option></select></label></div><div class="dialog-note"><span class="orange">Note:</span> Measurements come from statsd. Unavailable sensors are shown as n/a.</div>`;
- $('optInterval').value=String(options.interval);$('optUnits').value=options.units;$('optPalette').value=options.palette;$('optPaused').value=String(options.paused);
- $('optInterval').addEventListener('change',e=>{options.interval=Number(e.target.value);setIntervalTimer();refresh()});$('optUnits').addEventListener('change',e=>{options.units=e.target.value;refresh()});$('optPalette').addEventListener('change',e=>{options.palette=e.target.value;document.body.classList.toggle('mono',options.palette==='mono');refresh()});$('optPaused').addEventListener('change',e=>{options.paused=e.target.value==='true';window.management.setPaused(options.paused);refresh()});}
- $('closeDialog').focus();}
-function closeOverlay(){$('overlay').hidden=true;$('menuButton').focus()}
-$('closeDialog').addEventListener('click',closeOverlay);$('overlay').addEventListener('click',e=>{if(e.target===$('overlay'))closeOverlay()});$('menuButton').addEventListener('click',()=>window.routerAdmin?.openMenu());$('menuButton').addEventListener('monitor-options',()=>overlay('options'));$('unitsButton').addEventListener('click',toggleUnits);document.querySelectorAll('[data-focus]').forEach(b=>b.addEventListener('click',()=>focusPanel(b.dataset.focus)));
-document.addEventListener('keydown',e=>{if(e.key==='Escape'&&!$('overlay').hidden){e.preventDefault();closeOverlay();return}if(!$('overlay').hidden)return;if(/^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement.tagName))return;const k=e.key.toLowerCase();if(k==='m'){overlay('options')}else if(k==='?'){overlay('help')}else if(k==='p'){togglePause()}else if(k==='b'){toggleUnits()}else if(k==='1'){focusPanel('cpu')}else if(k==='2'){focusPanel('memory')}else if(k==='3'){focusPanel('load')}else if(k==='4'){focusPanel('network')}else if(k==='arrowup'||k==='arrowdown'){e.preventDefault();selected=(selected+(k==='arrowdown'?1:-1)+ifaces.length)%ifaces.length;focusPanel('network');refresh()}});
-function updateClock(){const dt=new Date();$('clock').textContent=dt.toLocaleTimeString('en-GB',{hour12:false});const v=Math.floor(elapsedSec);$('uptime').textContent='up '+String(Math.floor(v/3600)).padStart(2,'0')+':'+String(Math.floor(v%3600/60)).padStart(2,'0')+':'+String(v%60).padStart(2,'0')}
-const ro=new ResizeObserver(()=>{if(latest){drawCpu();drawTemperature();drawMem();drawLoad();drawNet()}});['cpuChart','temperatureChart','memChart','loadChart','netChart'].forEach(id=>ro.observe($(id)));
-let stamp=0,lastRender=0;
-window.addEventListener('router:snapshot',event=>{
- const v=event.detail;if(options.paused||!v||v.sample_boottime_ms<=stamp)return;stamp=v.sample_boottime_ms;latest=v;elapsedSec=v.uptime_seconds;
- if(CORECOUNT!==(v.cpus||[]).length){CORECOUNT=(v.cpus||[]).length;cores=Array.from({length:CORECOUNT},()=>[]);cpu=[];cpuTimes=[];temperatures=[];populateCores();$('cpuVpes').textContent=CORECOUNT+' VPEs';$('vpeCount').textContent=CORECOUNT+' VPEs';}
- push(cpuTimes,v.sample_boottime_ms);push(temperatures,typeof v.soc_temperature_millicelsius==='number'?v.soc_temperature_millicelsius/1000:null);
- totalMem=v.memory_total_bytes/1073741824;push(cpu,v.cpu_usage_percent);(v.cpus||[]).forEach((c,i)=>push(cores[i],c.usage_percent));push(mem,(v.memory_total_bytes-v.memory_available_bytes)/1073741824);[load1,load5,load15].forEach((a,i)=>push(a,v.load_averages?.[i]??null));
- const titles={wan:'WAN',lan:'LAN bridge',lan1:'LAN 1',lan2:'LAN 2',lan3:'LAN 3',lan4:'LAN 4',wifi_2g:'2.4 GHz / Wi-Fi 4',wifi_5g:'5 GHz / Wi-Fi 6'};
- const old=new Map(ifaces.map(f=>[f.id,f]));const selectedId=ifaces[selected]?.id;ifaces.length=0;
- for(const x of v.interfaces||[]){if(!titles[x.id])continue;const f=old.get(x.id)||{id:x.id,rh:Array(Math.max(0,cpuTimes.length-1)).fill(null),th:Array(Math.max(0,cpuTimes.length-1)).fill(null)};Object.assign(f,{name:x.name,title:titles[x.id],state:x.carrier?'up':'down',address:x.ipv4_address?x.ipv4_address+(x.ipv4_source==='lan_bridge'?' (LAN bridge)':''):'n/a',mtu:x.mtu??'n/a',link:x.speed_mbps?x.speed_mbps+' Mb/s':'n/a',cap:1,rx:x.rx_bytes_per_second==null?null:x.rx_bytes_per_second*8/1e6,tx:x.tx_bytes_per_second==null?null:x.tx_bytes_per_second*8/1e6,down:x.rx_bytes/1073741824,up:x.tx_bytes/1073741824});push(f.rh,f.rx);push(f.th,f.tx);ifaces.push(f);}
- selected=Math.max(0,ifaces.findIndex(f=>f.id===selectedId));
- if(!document.hidden&&!$('dashboardView').hidden&&performance.now()-lastRender>=options.interval){lastRender=performance.now();refresh();updateClock();}
-});
-window.addEventListener('router:visible',()=>{if(latest){refresh();updateClock();}});
-window.addEventListener('router:dashboard',()=>{if(latest){refresh();updateClock();}});
-window.addEventListener('router:logout',()=>{latest=null;stamp=0;cpu=[];cores=[];cpuTimes=[];temperatures=[];mem=[];load1=[];load5=[];load15=[];ifaces.length=0;CORECOUNT=0;populateCores();});
+  function drawHover(at) {
+    const plot=state.plot;if(!plot||!plot.points.length)return;
+    const p=plot.points.reduce((a,b)=>Math.abs(a.at-at)<Math.abs(b.at-at)?a:b),xp=plot.x(p.at),boxX=Math.min(plot.right-168,Math.max(plot.left,xp-84));
+    html('tl-chart-hover','<line class="tl-cross" x1="'+xp+'" y1="22" x2="'+xp+'" y2="'+plot.bottom+'"/><rect class="tl-hover-bg" x="'+boxX+'" y="29" width="168" height="46"/><text class="tl-hover-text" x="'+(boxX+9)+'" y="46">'+e(time(Date.parse(state.sample.timestamp) + p.at - state.history.at(-1).at))+'</text><text class="tl-hover-text" x="'+(boxX+9)+'" y="64">↓ '+fmt(p.rx,1)+'  ↑ '+fmt(p.tx,1)+' Mb/s</text>');
+  }
+  function chartPointer(event) {
+    const svg=document.querySelector('#tl-chart svg'),plot=state.plot;if(!svg||!plot)return;
+    const box=svg.getBoundingClientRect(),scale=Math.min(box.width/plot.width,box.height/plot.height),offset=(box.width-plot.width*scale)/2,xp=(event.clientX-box.left-offset)/scale;
+    if(xp<plot.left||xp>plot.right)return clearPointer();
+    state.hover=plot.start+(xp-plot.left)/(plot.right-plot.left)*(plot.end-plot.start);drawHover(state.hover);
+  }
+  function clearPointer(){state.hover=null;html('tl-chart-hover','');}
+  setInterval(update,1000);
+  return {view,push:raw=>accept(raw,'push'),reset:disconnect,togglePause,setRange,sourceDrawer,exportSnapshot,chartPointer,clearPointer};
 })();
+
+/* Shell navigation shares the existing validated configuration adapters. */
+const SignalPages=[
+ ['Observe',[['Overview','dashboard'],['Topology','topology'],['Clients','devices'],['Traffic','dashboard'],['Acceleration','network','hardware'],['Events','events'],['Logs','diagnostics','logs']]],
+ ['Configure',[['Internet','network','wan'],['Wireless','network','wireless'],['SSIDs','wifi'],['Networks','network','zones'],['Firewall','network','firewall'],['Device rules','network','policies'],['QoS','network','sqm'],['DNS & DHCP','network','dns'],['VPN','network','wireguard'],['Tailscale','network','tailscale'],['Routes','network','routing']]],
+ ['Maintain',[['System','administration','system'],['Storage','storage'],['Packages','packages'],['Services','administration','services'],['Updates','updates'],['Recovery','recovery'],['Diagnostics','diagnostics','tools'],['Ethernet ports','diagnostics','ports'],['Optics','diagnostics','pon'],['Terminal','administration','shell'],['Settings','administration','access'],['GPIO / LEDs','administration','leds']]]
+];
+const pageLabels = {
+  Overview:'Resource monitor', SSIDs:'Wi-Fi networks', Networks:'LAN & VLANs',
+  Wireless:'Radio settings', VPN:'WireGuard', Settings:'Access & SSH',
+  Internet:'Internet / WAN', Routes:'Routes & IPv6', QoS:'Traffic shaping'
+};
+const pageLabel = name => pageLabels[name] || name;
+const resourceSamples = [];
+let windowSeconds = 120;
+const resourcePlots = [
+  {title:'CPU utilization',icon:'cpu',labels:['Core 0','Core 1','Core 2','Core 3'],
+   unit:'%', values:s=>(s.cpus||[]).map(c=>c.usage_percent)},
+  {title:'Memory',icon:'memory',labels:['Used','Available'],unit:' MiB',
+   values:s=>[s.memory_available_bytes == null || s.memory_total_bytes == null ? null :
+     (s.memory_total_bytes - s.memory_available_bytes)/1048576,
+     s.memory_available_bytes == null ? null : s.memory_available_bytes/1048576]},
+  {title:'SoC temperature',icon:'temp',labels:['Temperature'],unit:' °C',
+   values:s=>[s.soc_temperature_millicelsius == null ? null : s.soc_temperature_millicelsius/1000]},
+  {title:'System load',icon:'activity',labels:['1 min','5 min','15 min'],unit:'',
+   values:s=>s.load_averages||[]}
+];
+function cpuDial() {
+  // Project tilted rings once. Only the four utilization arcs change per sample.
+  const rings = [];
+  for (let layer=0; layer<36; layer++) {
+    const theta=layer*Math.PI/36;
+    const radius=102+14*Math.cos(theta*6);
+    const aspect=.58+.16*Math.sin(theta*4);
+    rings.push(`<ellipse rx="${radius.toFixed(1)}" ry="${(radius*aspect).toFixed(1)}" transform="rotate(${layer*5})"/>`);
+  }
+  const ticks=[];
+  for(let i=0;i<120;i++){
+    ticks.push(`<path transform="rotate(${i*3})" d="M0 -127v${i%10===0?10:i%5===0?6:3}"/>`);
+  }
+  const tracks = [0,1,2,3].map(i=>
+    `<g transform="rotate(${i*90-88})">
+      <circle class="track" r="111" pathLength="400" stroke-dasharray="95 305"/>
+      <circle id="arc-${i}" class="trace-${i}" r="111" pathLength="400" stroke-dasharray="0 400"/>
+    </g>`).join('');
+  return `<div class="dial" aria-hidden="true">
+    <svg viewBox="-155 -140 310 280" fill="none" stroke="currentColor">
+      <g opacity=".42" stroke-width=".55">${rings.join('')}</g>
+      <g opacity=".8" stroke-width=".85">${ticks.join('')}</g>
+      <g stroke-width="3">${tracks}</g>
+      <path stroke-width=".7" opacity=".65" d="M-148 0H148 M0 -136V136"/>
+      <circle r="49" fill="#101111" stroke="#646662"/>
+      <g stroke="none" fill="currentColor" text-anchor="middle">
+        <text id="dial-value" y="5">—</text>
+        <text y="22">CPU</text>
+        <text x="116" y="-94">C0</text><text x="116" y="98">C1</text>
+        <text x="-116" y="98">C2</text><text x="-116" y="-94">C3</text>
+      </g>
+    </svg>
+  </div>`;
+}
+function resourceView() {
+  const plot = (p,i) => `<section class="instrument plot-${i}">
+    <header><h2>${p.title}</h2><small id="detail-${i}"></small></header>
+    <div class="plot-body">
+      <div id="reading-${i}" class="reading">—</div>
+      <div class="plot">
+        <div class="scale" id="scale-${i}"></div>
+        <svg viewBox="0 0 400 100" preserveAspectRatio="none" role="img" aria-label="${p.title} history">
+          ${p.labels.map((_,k)=>`<g class="trace-${k}"><path id="line-${i}-${k}"/><circle id="point-${i}-${k}" r="0"/></g>`).join('')}
+        </svg>
+      </div>
+      <div class="time-axis" id="axis-${i}"></div>
+      <div class="resource-values">${p.labels.map((label,k)=>
+        `<span class="trace-${k}"><i class="trace-${k}"></i>${label} <b id="legend-${i}-${k}">—</b></span>`).join('')}</div>
+    </div>
+  </section>`;
+  return `<div class="overview-tools">
+    <div class="uptime">Uptime <strong id="uptimeValue">—</strong></div>
+    <div class="ranges" aria-label="Graph history">${[30,60,120].map(s=>
+      `<button data-period="${s}" aria-pressed="${s===windowSeconds}">${s===30?'30 s':s/60+' min'}</button>`).join('')}</div>
+    </div>
+    <div class="resource-grid">
+      <div class="processor">${cpuDial()}${plot(resourcePlots[0],0)}</div>
+      ${resourcePlots.slice(1).map((p,i)=>plot(p,i+1)).join('')}
+    </div>
+    <div class="quick-links">${[['Clients','Connected clients'],['Traffic','WAN download'],['Acceleration','Flow acceleration']].map(([page,title],i)=>
+      `<button data-signal-page="${page}"><span>${title}<strong id="quick-${i}">—</strong></span>${I('external')}</button>`).join('')}</div>`;
+}
+function drawResources() {
+  if (current !== 'Overview' || document.hidden || !resourceSamples.length) return;
+  const latest=resourceSamples.at(-1), end=latest.sample_boottime_ms;
+  const samples=resourceSamples.filter(row=>row.sample_boottime_ms>=end-windowSeconds*1000);
+  const s=signalSnapshot;
+  const number=(v,digits=1)=>Number.isFinite(v)?v.toFixed(digits):'—';
+  const byId=id=>document.getElementById(id);
+  if(!byId('dial-value'))return;
+  function setText(id,text) {
+    const el=byId(id);
+    if(el && el.textContent!==text)el.textContent=text;
+  }
+  const up=s.uptime_seconds;
+  setText('uptimeValue',Number.isFinite(up)?Math.floor(up/86400)+'d '+Math.floor(up%86400/3600)+'h '+Math.floor(up%3600/60)+'m':'—');
+  const clients=signalState?.devices?.items;
+  const wan=s.interfaces?.find(item=>item.id==='wan');
+  const mode=signalState?.offload?.mode;
+  setText('quick-0',clients?clients.filter(c=>c.current===true).length+' online':'—');
+  setText('quick-1',wan?.rx_bytes_per_second==null?'—':number(wan.rx_bytes_per_second*8/1e6)+' Mb/s');
+  setText('quick-2',['Disabled','Hardware + software','Software only','Hardware only','CPU only','Downstream only'][mode]||'—');
+  const capacity=s.memory_total_bytes/1048576;
+  const highlights=[s.cpu_usage_percent,latest.plots[1][0],latest.plots[2][0],latest.plots[3][0]];
+  const detail=[s.cpu_frequency_khz?number(s.cpu_frequency_khz/1000,0)+' MHz':'',
+    capacity?number(capacity,0)+' MiB total':'','0–100 °C','1 min average'];
+  setText('dial-value',number(s.cpu_usage_percent)+'%');
+  resourcePlots.forEach(({labels,unit},i)=>{
+    setText('detail-'+i,detail[i]);
+    const top=i===3?Math.max(1,Math.ceil(Math.max(...samples.flatMap(row=>row.plots[i]).filter(Number.isFinite)))):i===1?capacity||1:100;
+    setText('reading-'+i,number(highlights[i],i===3?2:1)+unit);
+    const scale=byId('scale-'+i);
+    if(scale.dataset.limit!==String(top)){
+      scale.dataset.limit=String(top);
+      scale.innerHTML=[number(top,0),number(top/2,top%2?1:0),0].map(v=>`<span>${v}</span>`).join('');
+    }
+    const axis=byId('axis-'+i);
+    if(axis.dataset.seconds!==String(windowSeconds)){
+      axis.innerHTML=`<span>−${windowSeconds}s</span><span>−${windowSeconds/2}s</span><span>Now</span>`;
+      axis.dataset.seconds=windowSeconds;
+    }
+    labels.forEach((label,k)=>{
+      const value=latest.plots[i][k];
+      setText(`legend-${i}-${k}`,number(value,i===3?2:1)+unit);
+      if(i===0)byId('arc-'+k).setAttribute('stroke-dasharray',((value||0)*.95).toFixed(1)+' 400');
+      let path='',last=-Infinity,x,y;
+      for(const row of samples){
+        const v=row.plots[i][k],t=row.sample_boottime_ms;
+        if(!Number.isFinite(v)){last=-Infinity;continue;}
+        x=(400*(1+(t-end)/(windowSeconds*1000))).toFixed(2);
+        y=(100-100*Math.min(1,Math.max(0,v/top))).toFixed(2);
+        path+=(t-last>3500?'M':'L')+x+' '+y+' ';
+        last=t;
+      }
+      byId(`line-${i}-${k}`).setAttribute('d',path);
+      const point=byId(`point-${i}-${k}`);
+      point.setAttribute('r',path?'1.8':'0');
+      if(path){point.setAttribute('cx',x);point.setAttribute('cy',y);}
+    });
+  });
+}
+function dashboardMarkup(){return current==='Overview'?resourceView():Telemetry.view();}
+let signalNavigating=false,signalState=null,signalSnapshot=null;
+function signalNav() {
+  const nav=document.getElementById('nav');
+  const group=SignalPages.find(g=>g[1].some(([page])=>page===current));
+  document.getElementById('sectionName').textContent=group?.[0]||'Observe';
+  document.getElementById('pageTitle').textContent=pageLabel(current);
+  const domains=document.getElementById('domains');
+  domains.innerHTML=SignalPages.map(([label,pages])=>
+    `<button data-signal-page="${pages[0][0]}" ${group?.[0]===label?'aria-current="true"':''}>${label}</button>`).join('');
+  nav.innerHTML=group[1].map(([page])=>
+    `<button data-signal-page="${page}" ${page===current?'aria-current="page"':''}>${pageLabel(page)}</button>`).join('');
+  document.querySelector('#nav [aria-current]')?.scrollIntoView({block:'nearest',inline:'nearest'});
+  setNavigation(false);
+}
+function setNavigation(open) {
+  document.getElementById('app').classList.toggle('menu-open',open);
+  document.getElementById('showNav').setAttribute('aria-expanded',String(open));
+}
+document.addEventListener('click',event=>{
+  const button=event.target.closest('button');
+  if(!button)return;
+  if(button.id==='showNav')setNavigation(!document.getElementById('app').classList.contains('menu-open'));
+  if(button.id==='hideNav'||button.id==='navShade')setNavigation(false);
+  if(button.id==='signOut')window.management.logout();
+  if(button.dataset.period){
+    windowSeconds=Number(button.dataset.period);
+    document.querySelectorAll('[data-period]').forEach(b=>b.setAttribute('aria-pressed',String(Number(b.dataset.period)===windowSeconds)));
+    drawResources();
+  }
+});
+document.addEventListener('keydown',event=>{if(event.key==='Escape')setNavigation(false);});
+const observations=[];
+function recordObservation(label,text) {
+  if (!window.management.remaining()) return;
+  observations.unshift({time:new Date().toISOString(),label,text,source:'Console',severity:'info'});
+  if (observations.length > 48) observations.pop();
+  if (current === 'Events') document.getElementById('dashboardView').innerHTML=signalCustom('Events');
+}
+window.addEventListener('router:session',()=>recordObservation('Session','Signed in'));
+window.addEventListener('router:error',event=>recordObservation('Request failed',event.detail.code));
+function signalCustom(name){
+ if(name==='Events'){
+   return '<section class="section"><h2>Session activity</h2>'+
+     (observations.map(item=>`<div class="strip"><span>${e(item.label)} · ${e(item.text)}</span><small>${e(new Date(item.time).toLocaleTimeString())}</small></div>`).join('')||'<p>No observations yet.</p>')+'</section>';
+ }
+ const packages=signalState?.packages||{},observed=Object.entries(packages).map(([k,v])=>'<tr><td>'+e(k.replaceAll('_',' '))+'</td><td>'+e(v?'Installed':'Not detected')+'</td></tr>').join('');const cards={Storage:['Persistent storage',signalState?.persistent_storage?'Persistent configuration storage is mounted. Saved settings, identities and keys are retained.':'Persistent storage status is not available.'],Updates:['Firmware updates','Firmware updates use the signed XPKG workflow. The current API does not expose a browser firmware-upload operation.'],Recovery:['Configuration recovery','Configuration changes use the server-owned confirmation deadline and automatic rollback. Use System for supported backup and restore actions.'],Packages:['Package capabilities','These capabilities are observed on the router. Package installation remains available through XPKG; this API does not expose package mutations.']};const card=cards[name];return '<div class="signal-page-head"><span class="caps">Maintain / '+e(name)+'</span><h1>'+e(card[0])+'</h1></div><section class="section"><div class="pad"><p>'+e(card[1])+'</p>'+(name==='Packages'?'<table><thead><tr><th>Capability</th><th>Observed state</th></tr></thead><tbody>'+observed+'</tbody></table>':'')+'<div class="actions"><button class="btn" data-signal-page="System">System configuration</button><button class="btn" data-signal-page="Diagnostics">Diagnostics</button></div></div></section>';}
+function signalTopology(){const devs=signalState?.devices?.items||[];return '<div class="signal-page-head"><span class="caps">Observe / current topology</span><h1>Network topology</h1><p>Observed links and IPv4 addresses.</p></div><section class="section"><div class="sectionhead"><h2>'+I('topology')+' Clients / LAN</h2><button class="btn small" data-signal-page="Clients">Client controls</button></div><div class="pad"><table><thead><tr><th>Device</th><th>IPv4</th><th>Link</th><th>Zone</th><th>Observed state</th></tr></thead><tbody>'+devs.map(d=>'<tr><td>'+e(d.name||d.hostname||'Unnamed device')+'</td><td class="mono">'+e(d.ipv4||d.ip||'Unreported')+'</td><td>'+e(d.medium||'Unreported')+'</td><td>'+e(d.zone)+'</td><td>'+e(d.current===true?'Current':d.current===false?'Recorded':'Unknown')+'</td></tr>').join('')+'</tbody></table></div></section>';}
+function navigate(name){const page=SignalPages.flatMap(g=>g[1]).find(p=>p[0]===name);if(!page)return;current=name;signalNavigating=true;closeDrawer();document.getElementById('searchbg').classList.remove('show');if(page[1]==='topology'||['storage','packages','updates','recovery','events'].includes(page[1])){window.routerAdmin?.nav('dashboard');document.getElementById('dashboardView').innerHTML=page[1]==='topology'?signalTopology():signalCustom(name);}else if(page[1]==='dashboard'){window.routerAdmin?.nav('dashboard');document.getElementById('dashboardView').innerHTML=dashboardMarkup();if(signalSnapshot)signalIngest(signalSnapshot);}else if(page[2])window.routerAdmin?.sub(page[1],page[2]);else window.routerAdmin?.nav(page[1]);signalNavigating=false;signalNav();try{history.replaceState(null,'','#'+encodeURIComponent(name));}catch{}window.scrollTo({top:0,behavior:'instant'});}
+function signalIngest(s){
+ const previousWAN=signalSnapshot?.interfaces?.find(x=>x.id==='wan');
+ const nextWAN=s.interfaces?.find(x=>x.id==='wan');
+ if(previousWAN && nextWAN && previousWAN.carrier!==nextWAN.carrier)
+   recordObservation('WAN',nextWAN.carrier?'Link up':'Link down');
+ signalSnapshot=s;
+ const t=s.sample_boottime_ms;
+ if(Number.isFinite(t)&&resourceSamples.at(-1)?.sample_boottime_ms!==t){
+   if(resourceSamples.length&&resourceSamples.at(-1).sample_boottime_ms>t)resourceSamples.length=0;
+   resourceSamples.push({sample_boottime_ms:t, plots:resourcePlots.map(plot=>plot.values(s))});
+   while(resourceSamples.length>480||resourceSamples[0].sample_boottime_ms<t-120000)resourceSamples.shift();
+ }
+ drawResources();const v=signalState||{},interfaces=s.interfaces||[],wan=interfaces.find(x=>x.id==='wan'),lan=interfaces.find(x=>x.id==='lan'),devices=v.devices?.items||[],active=devices.filter(d=>d.current===true),wireless=active.filter(d=>/wireless|wi-fi|wlan|ghz/i.test(d.medium||'')),wired=active.filter(d=>/wired|ethernet|^lan/i.test(d.medium||'')),classified=wireless.length+wired.length===active.length;const mbps=x=>typeof x==='number'&&Number.isFinite(x)?x*8/1e6:null;const mode=v.offload?.mode;
+ const sample={schema:'phoebus.telemetry.v1',boottime:t,events:observations,timestamp:s.sample_time||new Date().toISOString(),router:{model:window.management.summary?.device?.platform,uptimeSeconds:s.uptime_seconds},wan:{state:wan?.carrier?'up':'down',carrier:wan?.carrier,speedMbps:wan?.speed_mbps,ipv4:wan?.ipv4_address,rxMbps:mbps(wan?.rx_bytes_per_second),txMbps:mbps(wan?.tx_bytes_per_second),rxBytes:wan?.rx_bytes,txBytes:wan?.tx_bytes},cpu:{utilizationPct:s.cpu_usage_percent,frequencyMHz:s.cpu_frequency_khz==null?null:s.cpu_frequency_khz/1000,vpes:s.cpus?.map(c=>c.usage_percent),load:s.load_averages},memory:{totalBytes:s.memory_total_bytes,availableBytes:s.memory_available_bytes,usedBytes:s.memory_total_bytes==null||s.memory_available_bytes==null?null:s.memory_total_bytes-s.memory_available_bytes,cacheBytes:s.memory_cached_bytes},thermal:{socC:s.soc_temperature_millicelsius==null?null:s.soc_temperature_millicelsius/1000},interfaces:interfaces.filter(x=>x.id==='wan'||/^lan[1-4]$/.test(x.id)).map(x=>({id:x.id,label:x.id==='wan'?'WAN':'LAN '+x.id.slice(3),role:x.id==='wan'?'wan':'lan',ipv4:x.ipv4_address,adminUp:x.admin_up,carrier:x.carrier,speedMbps:x.speed_mbps,rxMbps:mbps(x.rx_bytes_per_second),txMbps:mbps(x.tx_bytes_per_second)})),radios:[['band2','2.4 GHz'],['band5','5 GHz']].map(([key,band])=>{const r=v.wifi?.home?.[key]||{};return{id:key,band,enabled:r.carrier,channel:r.channel,widthMHz:r.width_mhz};}),clients:{online:active.length,wired:classified?wired.length:null,wireless:classified?wireless.length:null,items:devices.map(d=>({id:d.mac,name:d.name||d.hostname,address:d.ipv4||d.ip,link:d.medium,online:d.current}))},forwarding:{conntrack:{count:v.conntrack?.count,limit:v.conntrack?.maximum},software:{enabled:mode==null?null:[1,2].includes(mode)},hardware:{requested:mode==null?null:[1,3].includes(mode),health:mode==null?'Unreported':'Mode '+mode+' observed; flow counts unreported'}},network:{lanIPv4:lan?.ipv4_address,dns:{},dhcp:{},vpn:{}},services:(v.services||[]).map(x=>({id:x.name,label:x.name,state:x.pid?'running':'unknown'})),storage:{rootMode:v.persistent_storage?'SquashFS / persistent configuration':null,dataMount:v.persistent_storage?'UBIFS / rootdata':null}};
+ try{Telemetry.push(sample);}catch(error){document.getElementById('liveStatus').textContent='TELEMETRY ERROR';toast('Telemetry: '+error.message);}
+}
+function signalSearch(){const q=document.getElementById('q').value.toLowerCase();document.getElementById('results').innerHTML=SignalPages.flatMap(g=>g[1]).filter(p=>(p[0]+' '+pageLabel(p[0])).toLowerCase().includes(q)).map(p=>'<button class="result" data-signal-page="'+e(p[0])+'">'+e(pageLabel(p[0]))+'</button>').join('');}
+document.addEventListener('click',ev=>{const page=ev.target.closest('[data-signal-page]');if(page){navigate(page.dataset.signalPage);return;}const el=ev.target.closest('[data-signal-action]');if(!el)return;const action=el.dataset.signalAction;const navigation=/^navigate\('([^']+)'\)$/.exec(action);if(navigation){navigate(navigation[1]);return;}const range=/^Telemetry\.setRange\((60|300|900)\)$/.exec(action);if(range){Telemetry.setRange(Number(range[1]));return;}const actions={'Telemetry.togglePause()':()=>Telemetry.togglePause(),'Telemetry.sourceDrawer()':()=>Telemetry.sourceDrawer(),'Telemetry.exportSnapshot()':()=>Telemetry.exportSnapshot(),'close-drawer':closeDrawer,theme:()=>{const dark=document.body.classList.toggle('console-dark');
+ try{localStorage.setItem('console-contrast',dark?'dark':'paper');}catch{}},search:()=>{document.getElementById('searchbg').classList.add('show');document.getElementById('q').value='';signalSearch();document.getElementById('q').focus();}};actions[action]?.();});
+document.addEventListener('mousemove',ev=>{if(ev.target.closest('#tl-chart'))Telemetry.chartPointer(ev);});
+document.addEventListener('mouseout',ev=>{const c=ev.target.closest('#tl-chart');if(c&&!c.contains(ev.relatedTarget))Telemetry.clearPointer();});
+document.addEventListener('keydown',ev=>{if(!window.management.remaining())return;if((ev.ctrlKey||ev.metaKey)&&ev.key.toLowerCase()==='k'){ev.preventDefault();document.querySelector('[data-signal-action="search"]').click();}if(ev.key==='Escape'){closeDrawer();document.getElementById('searchbg').classList.remove('show');}});
+window.addEventListener('router:snapshot',ev=>signalIngest(ev.detail));
+window.addEventListener('router:state',ev=>{signalState=ev.detail;if(signalSnapshot)signalIngest(signalSnapshot);if(current==='Topology')document.getElementById('dashboardView').innerHTML=signalTopology();});
+window.addEventListener('router:logout',()=>{
+ closeDrawer();
+ document.getElementById('drawer').replaceChildren();
+ document.getElementById('lastApiError')?.remove();
+ document.getElementById('toast').hidden=true;
+ setNavigation(false);
+ document.getElementById('searchbg').classList.remove('show');
+ document.getElementById('adminPage').replaceChildren();
+ document.getElementById('adminDialogBody').replaceChildren();
+ observations.length=0;resourceSamples.length=0;signalState=signalSnapshot=null;Telemetry.reset();document.getElementById('dashboardView').replaceChildren();});
+window.addEventListener('router:navigation',ev=>{if(signalNavigating)return;const {page,sub}=ev.detail;const match=SignalPages.flatMap(g=>g[1]).find(p=>p[1]===page&&(!p[2]||p[2]===sub[page]));if(match){current=match[0];signalNav();if(page==='dashboard')document.getElementById('dashboardView').innerHTML=dashboardMarkup();}});
+document.addEventListener('DOMContentLoaded',()=>{document.getElementById('q').addEventListener('input',signalSearch);document.getElementById('drawerbg').addEventListener('click',ev=>{if(ev.target===ev.currentTarget)closeDrawer();});document.getElementById('searchbg').addEventListener('click',ev=>{if(ev.target===ev.currentTarget)ev.currentTarget.classList.remove('show');});try{document.body.classList.toggle('light',localStorage.getItem('signal-field-theme')==='light');document.body.classList.toggle('console-dark',localStorage.getItem('console-contrast')==='dark');}catch{}const hash=decodeURIComponent(location.hash.slice(1));navigate(SignalPages.flatMap(g=>g[1]).some(p=>p[0]===hash)?hash:'Overview');});
+
+window.addEventListener('router:visible',drawResources);

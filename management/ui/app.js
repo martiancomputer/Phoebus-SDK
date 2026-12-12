@@ -50,7 +50,7 @@ async function api(path, method='GET', body, retryCsrf=true) {
  error.requestId = requestId;
  if (generation === sessionGeneration && path !== '/auth/login' && path !== '/auth/session')
   emit('error', {status:response.status, code, requestId, path});
- if (response.status === 401 && path !== '/auth/login' && generation === sessionGeneration)
+ if (response.status === 401 && path !== '/auth/login' && path !== '/auth/session' && generation === sessionGeneration)
   logoutView('Session expired or invalidated.');
  throw error;
 }
@@ -58,18 +58,58 @@ async function api(path, method='GET', body, retryCsrf=true) {
 function disconnect(){if(feed)feed.close();feed=null;if(retry)clearTimeout(retry);retry=null;if(stateTimer)clearTimeout(stateTimer);stateTimer=null;}
 function logoutView(message){sessionGeneration++;disconnect();csrf='';expires=0;state=summary=snapshot=null;$('app').hidden=true;$('loginView').hidden=false;$('loginMessage').textContent=message;emit('logout');}
 async function refreshState(){if(!csrf||document.hidden)return;if(stateTimer)clearTimeout(stateTimer);stateTimer=null;const owner=csrf;try{const value=await api('/ui/state');if(csrf!==owner)return;state=value;emit('state',state);}catch(e){if(e.status!==401&&csrf===owner)$('managementStatus').textContent='STATE UNAVAILABLE';}finally{if(csrf===owner&&!document.hidden)stateTimer=setTimeout(refreshState,10000);}}
-function connect(){
- if(!csrf||feed||paused)return;
- const generation=sessionGeneration;
- $('liveStatus').textContent='● CONNECTING';feed=new EventSource('/api/v1/telemetry/stream');
- feed.addEventListener('snapshot',event=>{if(generation!==sessionGeneration)return;try{snapshot=JSON.parse(event.data);emit('snapshot',snapshot);$('liveStatus').textContent='● LIVE';}catch{disconnect();$('liveStatus').textContent='DATA ERROR';}});
- feed.onerror=()=>{if(generation!==sessionGeneration)return;disconnect();$('liveStatus').textContent='DISCONNECTED';retry=setTimeout(async()=>{try{await api('/auth/session');if(generation!==sessionGeneration)return;connect();refreshState();}catch(e){if(e.status!==401)$('liveStatus').textContent='BACKEND UNAVAILABLE';}},3000);};
+let reconnectDelay = 1000;
+function scheduleReconnect(generation) {
+ if (generation !== sessionGeneration || !csrf || paused || retry) return;
+ retry = setTimeout(async () => {
+  retry = null;
+  if (generation !== sessionGeneration || paused || feed) return;
+  try {
+   await api('/auth/session');
+   if (generation !== sessionGeneration || paused || feed) return;
+   connect();
+   refreshState();
+  } catch (error) {
+   if (generation !== sessionGeneration || feed) return;
+   if (error.status === 401) return logoutView('Session expired.');
+   $('liveStatus').textContent = 'RECONNECTING';
+   scheduleReconnect(generation);
+  }
+ }, reconnectDelay);
+ reconnectDelay = Math.min(30000, reconnectDelay * 2);
 }
+function connect() {
+ if (!csrf || feed || paused) return;
+ clearTimeout(retry);
+ retry = null;
+ const generation = sessionGeneration;
+ $('liveStatus').textContent = '● CONNECTING';
+ const stream = new EventSource('/api/v1/telemetry/stream');
+ feed = stream;
+ function failed() {
+  if (stream !== feed) return;
+  disconnect();
+  $('liveStatus').textContent = 'DISCONNECTED';
+  scheduleReconnect(generation);
+ }
+ stream.addEventListener('snapshot', event => {
+  if (stream !== feed) return;
+  try { snapshot = JSON.parse(event.data); }
+  catch { failed(); return; }
+  reconnectDelay = 1000;
+  $('liveStatus').textContent = '● LIVE';
+  emit('snapshot', snapshot);
+ });
+ stream.onerror = failed;
+}
+window.addEventListener('online', () => {
+ if (csrf && !paused && !feed) { connect(); refreshState(); }
+});
 async function authenticated(data){
  const seconds=data?.session?.expires_in_seconds;
  if(!/^[0-9a-f]{64}$/i.test(data?.csrf_token)||!Number.isFinite(seconds)||seconds<=0||seconds>900)throw new Error('invalid_session');
  sessionGeneration++;disconnect();csrf=data.csrf_token;expires=performance.now()+seconds*1000;paused=false;$('loginView').hidden=true;$('app').hidden=false;
- emit('session',{remaining:seconds});summary=await api('/system/summary');emit('summary',summary);connect();await refreshState();
+ emit('session',{remaining:seconds});connect();const owner=sessionGeneration;void api('/system/summary').then(value=>{if(owner===sessionGeneration){summary=value;emit('summary',summary);}}).catch(()=>{});await refreshState();
 }
 window.management={api,refresh:refreshState,remaining:()=>Math.max(0,Math.ceil((expires-performance.now())/1000)),get state(){return state;},get summary(){return summary;},get snapshot(){return snapshot;},
  setPaused(value){paused=Boolean(value);if(paused)disconnect();else{connect();refreshState();}},
@@ -79,5 +119,5 @@ $('loginForm').addEventListener('submit',async event=>{event.preventDefault();$(
 document.addEventListener('visibilitychange',()=>{if(!document.hidden&&csrf){connect();refreshState();emit('visible');}});
 setInterval(()=>{if(csrf&&!window.management.remaining())logoutView('Session expired.');},1000);
 const initialGeneration=sessionGeneration;
-api('/auth/session').then(data=>{if(initialGeneration===sessionGeneration)return authenticated(data);}).catch(()=>{if(initialGeneration===sessionGeneration)logoutView('Authenticate to access the router console.');});
+api('/auth/session').then(data=>{if(initialGeneration===sessionGeneration)return authenticated(data);}).catch(()=>{if(initialGeneration===sessionGeneration)logoutView('');});
 })();

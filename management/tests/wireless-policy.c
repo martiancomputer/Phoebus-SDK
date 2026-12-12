@@ -11,6 +11,7 @@ static char filter4[32768], filter6[32768], nat4[32768], mangle4[32768],
     mangle6[2048], route_commands[16384];
 static unsigned fail_restore;
 static bool fail_channels;
+static bool cold_vap_check, cold_vap_created;
 #define CHECK(x)                                                               \
   do {                                                                         \
     assertions++;                                                              \
@@ -23,6 +24,13 @@ int platform_run(const char *const argv[], const char *input, size_t size,
                  char *output, size_t capacity, unsigned timeout) {
   (void)timeout;
   commands++;
+  if (cold_vap_check && !strcmp(argv[0], "/usr/sbin/iw") &&
+      argv[1] && !strcmp(argv[1], "dev") && argv[3] &&
+      !strcmp(argv[3], "interface") && argv[4] && !strcmp(argv[4], "add") &&
+      argv[5] && !strcmp(argv[5], "wlan0-iot")) cold_vap_created = true;
+  if (cold_vap_check && !strcmp(argv[0], "/usr/sbin/ip-full") &&
+      argv[1] && !strcmp(argv[1], "link") && argv[4] &&
+      !strcmp(argv[4], "wlan0-iot") && !cold_vap_created) return -1;
   if (input && strstr(input, "*mangle")) {
     bool ipv6 = strstr(argv[0], "ip6tables") != NULL;
     char *destination = ipv6 ? mangle6 : mangle4;
@@ -181,7 +189,9 @@ static void fixture(void) {
   file("/etc/dnsmasq-zones.conf", "");
   file("/etc/dnsmasq-policy.conf", "");
   unsigned char lease[44] = {0};
-  lease[11] = 1;
+  uint64_t written = (uint64_t)time(NULL);
+  for (unsigned i = 0; i < 8; i++) lease[7-i] = (unsigned char)(written >> (i*8));
+  lease[9] = 1; lease[10] = 0x51; lease[11] = 0x80;
   lease[12] = 198;
   lease[13] = 18;
   lease[14] = 0;
@@ -272,6 +282,17 @@ static void channel_tests(void) {
   CHECK(settings_get(TX, "radio-new0", output, sizeof(output)) > 0 && !strstr(output, "channel=0\n"));
   CHECK(settings_get(TX, "radio-new-state", output, sizeof(output)) > 0 && strstr(output, "\"channel\":\"auto\""));
   CHECK(!radio_apply("r5", TX, false));
+  /* Cold boot has saved IoT state but no dynamically created G6 VAP yet.
+   * Radio replay precedes Wi-Fi replay, so it must create before link/bridge. */
+  file(WIRELESS_STATE "/wifi-iot.json", "{\"enabled\":true,\"band2\":false,\"band5\":true,\"clientIsolation\":true}");
+  file("/etc/hostapd-iot5.conf", "interface=wlan0-iot\nbridge=br-iot\nssid=FixtureIoT\nwpa_key_mgmt=SAE\nsae_password=public-test-fixture\n");
+  cold_vap_check = true; cold_vap_created = false; mgmt_boot_restore = true;
+  CHECK(!radio_apply("r5", TX, false));
+  CHECK(cold_vap_created);
+  cold_vap_check = false; mgmt_boot_restore = false;
+  char cold_path[768];
+  path_name(cold_path,sizeof(cold_path),WIRELESS_STATE "/wifi-iot.json"); CHECK(!unlink(cold_path));
+  path_name(cold_path,sizeof(cold_path),"/etc/hostapd-iot5.conf"); CHECK(!unlink(cold_path));
   struct radio_config value;
   CHECK(!load_radio(1, &value) && !strcmp(value.channel, "auto") && value.operating_channel == 149);
   CHECK(!radio_apply("r5", TX, true));free(j);
@@ -572,6 +593,45 @@ static void policy_tests(void) {
         strstr(output, "static_lease 02:00:00:00:00:01 198.18.0.110"));
   CHECK(!policy_apply("02:00:00:00:00:01", TX, true));
   free(j);
+  file(POLICY_STATE,
+       "{\"devices\":[{\"mac\":\"02:00:00:00:00:01\",\"ip\":\"198.18.0.100\","
+       "\"zone\":\"home\",\"blocked\":false,\"reserved\":false,\"via\":\"wg-ui0\","
+       "\"mode\":\"all\",\"failClosed\":false,\"exitNode\":\"\",\"rules\":[]}],\"forwards\":[]}");
+  directory("/proc/fc"); directory("/proc/fc/ctrl");
+  file("/proc/fc/ctrl/hwnat", "1: acceleration\n");
+  unsigned char updated_lease[45];
+  CHECK(settings_read_file("/var/lib/misc/udhcpd.leases", (char *)updated_lease, sizeof(updated_lease)) == 44);
+  updated_lease[15] = 107;
+  CHECK(!platform_write("/var/lib/misc/udhcpd.leases", updated_lease, sizeof(updated_lease)-1, 0600));
+  CHECK(!policy_refresh_leases());
+  CHECK(strstr(filter4, "! -s 198.18.0.107") != NULL);
+  CHECK(settings_offload_current() == 1);
+  /* Simulate interruption after publishing the model but before restoring FC. */
+  file(RUNTIME "/mgmtd/lease-resume", "2");
+  file("/proc/fc/ctrl/hwnat", "4: CPU mode\n");
+  CHECK(!policy_refresh_leases());
+  CHECK(settings_offload_current() == 1);
+  unsigned unchanged_commands = commands;
+  CHECK(!policy_refresh_leases());
+  CHECK(commands == unchanged_commands);
+  struct policy_model *lease_model = calloc(1, sizeof(*lease_model));
+  CHECK(lease_model && !load_model(lease_model));
+  CHECK(lease_model->count == 1);
+  lease_model->devices[0].reserved = true;
+  updated_lease[15] = 108;
+  CHECK(!platform_write("/var/lib/misc/udhcpd.leases", updated_lease, sizeof(updated_lease)-1, 0600));
+  CHECK(refresh_lease_addresses(lease_model) == 0);
+  CHECK(!strcmp(lease_model->devices[0].ip, "198.18.0.107"));
+  lease_model->devices[0].reserved = false;
+  lease_model->count = 2;
+  strcpy(lease_model->devices[1].ip, "198.18.0.108");
+  strcpy(lease_model->devices[1].mac, "02:00:00:00:00:09");
+  CHECK(refresh_lease_addresses(lease_model) < 0);
+  free(lease_model);
+  updated_lease[8] = updated_lease[9] = updated_lease[10] = updated_lease[11] = 0;
+  CHECK(!platform_write("/var/lib/misc/udhcpd.leases", updated_lease, sizeof(updated_lease)-1, 0600));
+  char expired_ip[16], expired_zone[6];
+  CHECK(lease_identity("02:00:00:00:00:01", expired_ip, expired_zone, true) < 0);
   CHECK(commands > 100);
 }
 static int cleanup(const char *path, const struct stat *st, int kind,
@@ -593,10 +653,10 @@ int main(void) {
        "198.18.0.111 0x1 0x2 02:00:00:00:00:03 * fixture-wan\n"
        "198.18.0.112 0x1 0x0 02:00:00:00:00:04 * br0\n");
   char static_ip[16], static_zone[6], static_config[2048];
-  CHECK(!lease_identity("02:00:00:00:00:02", static_ip, static_zone));
+  CHECK(!lease_identity("02:00:00:00:00:02", static_ip, static_zone, false));
   CHECK(!strcmp(static_ip,"198.18.0.110")&&!strcmp(static_zone,"home"));
-  CHECK(lease_identity("02:00:00:00:00:03", static_ip, static_zone)<0);
-  CHECK(lease_identity("02:00:00:00:00:04", static_ip, static_zone)<0);
+  CHECK(lease_identity("02:00:00:00:00:03", static_ip, static_zone, false)<0);
+  CHECK(lease_identity("02:00:00:00:00:04", static_ip, static_zone, false)<0);
   CHECK(policy_read_component("deviceblock","02:00:00:00:00:02",static_config,sizeof(static_config))>0);
   delayed_ap_status_test();
   wireless_tests();

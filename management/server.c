@@ -312,7 +312,11 @@ int mgmtd_main(void) {
   struct ipc_client clients[MGMT_IPC_CLIENTS];
   for (unsigned i = 0; i < MGMT_IPC_CLIENTS; i++)
     clients[i].fd = -1;
-  int terminal_watch = -1;
+  int terminal_watch = -1, lease_watch = -1;
+  pid_t lease_worker = 0;
+  bool lease_pending = !mgmt_test;
+  unsigned lease_attempts = 0;
+  uint64_t lease_deadline = 0, lease_retry = 0;
   pid_t worker = 0;
   roles_write(services, 0);
   terminal_init();
@@ -342,6 +346,9 @@ int mgmtd_main(void) {
     if (boot_watch < 0 || inotify_add_watch(boot_watch, runtime_path,
         IN_CREATE | IN_MOVED_TO | IN_CLOSE_WRITE) < 0 ||
         epoll_add(ep, boot_watch, 7, EPOLLIN)) return 1;
+    lease_watch = inotify_add_watch(boot_watch, "/var/lib/misc",
+                                   IN_CLOSE_WRITE | IN_MOVED_TO);
+    if (lease_watch < 0) return 1;
     tailscale_network_event();
   }
   bool running = true, watching = false, scan_network = true;
@@ -384,6 +391,25 @@ int mgmtd_main(void) {
     uint64_t next = wifi_tick(), now = boottime_ms();
     uint64_t platform_deadline=platform_tick();
     if (platform_deadline<next) next=platform_deadline;
+    if (lease_worker) {
+      if (now >= lease_deadline) { kill(lease_worker, SIGKILL); lease_deadline = now + 1000; }
+      if (lease_deadline < next) next = lease_deadline;
+    } else if (lease_pending) {
+      if (!settings_busy() && !wifi_busy() && !settings_recovery_required() && now >= lease_retry) {
+        pid_t parent = getpid(), child = fork();
+        if (!child) {
+          if (prctl(PR_SET_PDEATHSIG, SIGKILL) || getppid() != parent) _exit(125);
+          for (int fd = 3; fd < 128; fd++) close(fd);
+          _exit(policy_refresh_leases() ? 1 : 0);
+        }
+        if (child > 0) {
+          lease_worker = child; lease_pending = false;
+          lease_deadline = now + MGMT_APPLY_SECONDS * 1000u;
+          if (lease_deadline < next) next = lease_deadline;
+        } else { lease_retry = now + 1000; }
+      }
+      if (lease_pending && lease_retry > now && lease_retry < next) next = lease_retry;
+    }
     int terminal_current = terminal_fd();
     if (terminal_watch != terminal_current) {
       if (terminal_watch >= 0) epoll_ctl(ep, EPOLL_CTL_DEL, terminal_watch, NULL);
@@ -458,6 +484,13 @@ int mgmtd_main(void) {
           for (char *p = events; p + sizeof(struct inotify_event) <= events + length;) {
             const struct inotify_event *event = (const void *)p;
             if (p + sizeof(*event) + event->len > events + length) break;
+            if ((event->mask & IN_Q_OVERFLOW) ||
+                (event->wd == lease_watch && event->len &&
+                 (!strcmp(event->name, "udhcpd.leases") ||
+                  !strcmp(event->name, "udhcpd-iot.leases") ||
+                  !strcmp(event->name, "udhcpd-guest.leases")))) {
+              lease_pending = true; lease_attempts = 0; lease_retry = boottime_ms() + 100;
+            }
             if (event->len && !strcmp(event->name, "config-restored"))
               tailscale_network_event();
             p += sizeof(*event) + event->len;
@@ -564,6 +597,8 @@ int mgmtd_main(void) {
             reply_send(clients[i].fd, r.id, services[role].pid ? 200 : 503,
                        "backend_unavailable", "{}");
           }
+        } else if ((lease_worker || !access(RUNTIME "/mgmtd/lease-resume", F_OK)) && (!strcmp(r.op,"settings.apply") || !strcmp(r.op,"wifi.apply"))) {
+          reply_send(clients[i].fd, r.id, 409, "transaction_busy", NULL);
         } else if (!strncmp(r.op,"wifi.",5)) {
           wifi_request(clients[i].fd,clients[i].role,&r);
         } else if (!strncmp(r.op,"tailscale.",10) || (!strncmp(r.op,"settings.",9)||!strncmp(r.op,"terminal.",9)||!strcmp(r.op,"diagnostic.run"))) {
@@ -587,6 +622,17 @@ int mgmtd_main(void) {
     int status;
     pid_t dead;
     while ((dead = waitpid(-1, &status, WNOHANG)) > 0) {
+      if (dead == lease_worker) {
+        lease_worker = 0;
+        bool ok = WIFEXITED(status) && WEXITSTATUS(status) == 0;
+        safe_log("policy", "lease-refresh", ok ? 200 : 500, 0);
+        if (!ok && (++lease_attempts < 3 ||
+                    !access(RUNTIME "/mgmtd/lease-resume", F_OK))) {
+          lease_pending = true;
+          lease_retry = boottime_ms() + (lease_attempts < 3 ? 1000 : 30000);
+        } else if (ok) lease_attempts = 0;
+        continue;
+      }
       if (wifi_reaped(dead,status) || settings_reaped(dead,status) || terminal_reaped(dead,status)) continue;
       for (unsigned r = 1; r < ROLES; r++)
         if (services[r].pid == dead) {
@@ -602,6 +648,7 @@ int mgmtd_main(void) {
         }
     }
   }
+  if (lease_worker) { kill(lease_worker, SIGKILL); while (waitpid(lease_worker, NULL, 0) < 0 && errno == EINTR) {} }
   terminal_shutdown();
   settings_shutdown();
   wifi_shutdown();

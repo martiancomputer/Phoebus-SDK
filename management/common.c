@@ -342,6 +342,21 @@ void buffer_printf(struct buffer *b, const char *fmt, ...) {
   va_start(ap, fmt);
   int n = vsnprintf(b->s + b->used, b->capacity - b->used, fmt, ap);
   va_end(ap);
+  /* Only opt-in heap buffers may grow. Fixed IPC buffers keep their limits. */
+  if (n >= 0 && b->growth_limit > b->capacity &&
+      (size_t)n >= b->capacity - b->used &&
+      (size_t)n < b->growth_limit - b->used) {
+    size_t capacity = b->capacity;
+    while (capacity <= b->used + (size_t)n)
+      capacity = capacity > b->growth_limit / 2 ? b->growth_limit : capacity * 2;
+    char *larger = realloc(b->s, capacity);
+    if (!larger) { b->failed = true; return; }
+    b->s = larger;
+    b->capacity = capacity;
+    va_start(ap, fmt);
+    n = vsnprintf(b->s + b->used, capacity - b->used, fmt, ap);
+    va_end(ap);
+  }
   if (n < 0 || (size_t)n >= b->capacity - b->used)
     b->failed = true;
   else

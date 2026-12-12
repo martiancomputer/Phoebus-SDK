@@ -89,6 +89,23 @@ int main(void) {
     assert(settings_get(SETTINGS_DIRECTORY,"accelerator-new",accelerator,sizeof accelerator)>0);
     assert(!strcmp(accelerator,data));
   }
+  /* Confirming a forwarding change must not persist temporary CPU mode.
+   * An explicit accelerator change must retain its candidate instead.
+   */
+  memset(&transaction, 0, sizeof(transaction));
+  strcpy(transaction.component, "wireguard");
+  transaction.previous_offload = 1;
+  assert(!resume_confirmed_offload());
+  assert(offload_mode() == 1);
+  assert(!platform_write("/proc/fc/ctrl/hwnat", "4: CPU mode\n", 12, 0600));
+  strcpy(transaction.component, "accelerator");
+  assert(!resume_confirmed_offload());
+  assert(offload_mode() == 4);
+  strcpy(transaction.component, "wireguard");
+  transaction.previous_offload = -1;
+  assert(!resume_confirmed_offload());
+  assert(offload_mode() == 4);
+
   const char *invalid[]={"{\"mode\":5}","{\"mode\":-1}","{\"mode\":1,\"extra\":1}","{\"mode\":true}"};
   for(unsigned i=0;i<4;i++){struct json parsed;assert(!json_parse(&parsed,invalid[i],strlen(invalid[i])));assert(accelerator_prepare(&parsed,0,"router",SETTINGS_DIRECTORY));}
 
