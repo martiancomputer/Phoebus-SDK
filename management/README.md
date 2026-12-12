@@ -1,19 +1,21 @@
-# RAM-trial router console
+# Phoebus Management
 
-This is an embedded, LAN-only HTTPS console with the supplied responsive
-six-tab presentation and the existing Argon2id login. The supplied stylesheet
-is preserved byte-for-byte. Dashboard data comes from statsd; Wi-Fi configuration
-metadata, bounded DHCP lease inventory, management service roster, conntrack
-occupancy and accelerator mode come from read-only native adapters.
+**UI 1.16 · Firmware 1.47** · [Console gallery](https://github.com/martiancomputer/PhoebusBSP-7/tree/main/docs/screenshots) · [Access policy](docs/access-validation.md)
 
-This is a RAM-only configuration trial. Native adapters cover Wi-Fi SSIDs,
+The console serves local HTML, CSS, JavaScript and SVG over HTTPS on port 443.
+The LAN address is the normal entry point. Administrators can authorize a
+separate listener on the Tailscale interface. Observe uses the shared telemetry
+stream and native system inventory. Configure and Maintain use the typed
+settings API.
+
+Native adapters cover Wi-Fi SSIDs,
 security and credentials, radio channels and power, Home/IoT/Guest networking,
 WAN, DNS, IPv6, static routes, CAKE, device rules, reservations, port forwarding,
 WireGuard, Tailscale registration, system identity, NTP, LED modes and optional
 services. SSH leases use separate key-only LAN ports 2230–2233. The WebShell
 uses a dedicated unprivileged UID, a bounded PTY and a memory cgroup.
 
-## Authenticated RAM configuration
+## Authenticated configuration
 
 The generic routes are `POST /api/v1/settings/read`,
 `POST /api/v1/settings/apply`, `GET /api/v1/settings/transaction`,
@@ -21,40 +23,34 @@ The generic routes are `POST /api/v1/settings/read`,
 An apply contains `component`, `target`, `revision`, `idempotency_key` and
 `params`. Read results contain the stable public configuration and its revision.
 Each accepted mutation invalidates cached revisions, including password-only
-changes. Secrets stay in private router RAM and are excluded from read results.
+changes. Read results exclude secrets.
 
-The supervisor owns one transaction, a 30-second apply watchdog and a
-90-second confirmation window. Snapshots and a recovery journal precede apply.
-The bounded worker uses fixed executables and typed arguments. Configuration
-service failure triggers recovery. Supervisor restart recovers pending RAM
-state. A freshly authenticated administrator can confirm after a LAN address
-change. The existing Argon2id login and absolute sessions of 15, 30 or 60 minutes apply.
+The supervisor owns one transaction and a 30-second apply watchdog. Snapshots
+and a recovery journal precede apply. The confirmation window defaults to
+90 seconds. **Maintain → System** accepts 15–600 seconds or immediate saving.
+A change to the rollback policy itself requires confirmation within 90 seconds.
+A freshly authenticated administrator can confirm after a LAN address change.
 
-Every confirmed configuration disappears on reboot. The image's configuration
-returns after power loss. Persistent storage and production reboot-durability
-gates require a later implementation and physical validation.
+Persistent installations restore confirmed configuration from rootdata.
+A RAM-only development boot loses its transient changes at power-off. See
+[persistence and SSH](../docs/persistence.md) for migration and recovery.
 
-Policy-sensitive changes first select accelerator mode 4 and verify readback.
-Inactive, unused WireGuard profile imports preserve the current offload state.
-Successful policy changes retain CPU forwarding. Rollback restores the old
-policy before restoring the previous accelerator mode. On-device testing must
-verify that existing accelerated flows obey this quiescence path.
+Policy changes temporarily quiesce hardware forwarding. An inactive WireGuard
+profile import leaves the existing offload mode alone. CAKE/SQM keeps traffic
+on the CPU path while shaping is active. Check the forwarding policy and live
+hardware flows after changing either setting.
 
-Tailscale pairing uses its root-only LocalAPI and an interactive authorization
-link. Its keys and state live under `/run/tailscale`. Tailscale SSH stays disabled.
-An optional exit-node configuration affects the router's egress. Per-device
-selection must match the configured exit node. Account-wide peer management
-opens the official Tailscale administrator console.
-
-NTP starts as an outbound client by default. The pinned Mozilla CA bundle
-supports Tailscale's HTTPS authentication. All VPN services start on demand.
-The original development SSH service remains separate from expiring SSH leases.
+Tailscale pairs through the local API. Its socket lives under
+`/run/tailscale` and persistent installations keep identity in
+`/data/tailscale/state`. *Shields Up* blocks incoming tailnet connections
+independently of route advertisements. To reach the router directly, allow
+incoming traffic and enable the intended service under **Maintain → Access & SSH**.
+Dropbear enforces separate admin and root policy. Tailscale's built-in SSH
+server stays disabled.
 
 Wi-Fi zones use separate VLAN-aware bridges with their selected internal
 PVIDs and untagged wireless members. Home retains its native bridge mapping.
-Physical LAN trunk assignment is unavailable. Radio power levels select
-35%, 70% or 100% of the factory-calibrated power setting through the drivers'
-RAM-only MIB, with readback and rollback of the previous percentage.
+See [Web radio tuning](#web-radio-tuning) for hardware controls.
 
 ### Capability boundaries
 
@@ -66,7 +62,7 @@ RAM-only MIB, with readback and rollback of the previous percentage.
   require an explicit, verified port-assignment adapter.
 - Disable IPv6 and SQM before changing the WAN interface or VLAN.
 - WPS-button reassignment requires verified input-event mapping.
-- Firmware flashing and bulk configuration restore require recovery support.
+- System restores supported settings sections. Signed kernel updates use [XPKG](../xpkg/README.md).
 - Physical PTY isolation, SSH lease termination, forwarding-policy enforcement,
   radio behavior and target memory/performance gates require on-device tests.
 
@@ -88,7 +84,8 @@ is allocated per active client and grows only within the existing limits.
 ## Compressed RAM programs and optional tools
 
 BSP-7 keeps `/bin`, `/sbin`, `/lib` and `/usr` in a read-only SquashFS image in
-RAM. `/etc`, `/run`, `/tmp` and `/var` remain writable RAM state. Linux needs
+RAM. Selected configuration directories use persistent mounts. Runtime state
+and temporary files stay in RAM. Linux needs
 built-in loop and SquashFS/XZ support. A separate static BusyBox bootstrap mounts
 the image before the ordinary s6 init, and supplies a console rescue shell on
 mount/exec failure. The ordinary uncompressed staging tree is preserved.
@@ -98,10 +95,8 @@ intentionally read-only after boot. No flash partition is used for this storage.
 Optional upstream tools are cross-built for MIPS32: WireGuard tools, iproute2
 (`tc` and `ip-full`) and a reduced Tailscale combined daemon/CLI. Existing
 BusyBox ntpd runs as an outbound client. WireGuard and CAKE are built into the
-kernel. rtk_fc remains a loadable module. Tailscale does not auto-start or inherit keys,
-VPN routing is not enabled, and CAKE requires explicit opt-in so that installing
-`tc` cannot unexpectedly change forwarding. Tailscale's reduced build retains
-OS routing and NAT traversal, not every desktop or cloud integration.
+kernel. The `rtk_fc` module is loadable. Administrators opt into CAKE and
+VPN routing. Persistent installations replay confirmed settings on startup.
 
 Compressed program size is an artifact measurement, not a live RAM benchmark.
 Keep reporting `MemTotal - MemAvailable` and measure the below-110-MiB idle goal
@@ -126,17 +121,17 @@ Enter the new management password twice at the prompt (12–256 UTF-8 bytes).
 Do not pass it through argv, environment variables, shell history or a file.
 There is no built-in/default web password and SSH credentials are not reused.
 
-Open `https://<router-LAN-IPv4>/`. Verify the per-boot certificate's SHA-256
+Open `https://<router-LAN-IPv4>/`. Verify the certificate's SHA-256
 fingerprint against the trusted console/SSH result before entering a password.
 The certificate is self-signed; it is not production trust enrollment. Its
 test validity range accommodates an unsynchronized router clock; session and
 worker deadlines use CLOCK_BOOTTIME, not that wall clock. There is no plaintext
 HTTP login fallback, HSTS enrollment, WAN listener or reverse-proxy trust.
 
-Reboot discards management credentials, TLS keys and sessions. authd restart
-retains the RAM verifier but revokes all sessions and closes the web process.
-Root-console password replacement also revokes sessions. The HTTP password-
-change endpoint returns 503 because durable replacement is unavailable.
+A persistent installation retains the password verifier and TLS identity across
+a normal reboot. Active sessions end on reboot, authentication service restart
+or password replacement. Choose a 15-, 30- or 60-minute absolute lifetime in
+**Maintain → Access & SSH**.
 
 ## Monitoring
 
@@ -148,8 +143,8 @@ Load averages are shown separately and do not imply CPU utilization.
 Network counters come from allowlisted Linux interfaces. Hardware-offloaded
 traffic may not be represented identically by every Linux netdev counter; no
 guessed correction is applied. Rates are null after reset/recreation or until
-a valid interval exists. History is bounded to the last 120 observed seconds
-in browser memory only. Pausing or hiding the tab closes its telemetry stream.
+a valid interval exists. The browser keeps up to 120 seconds of resource samples. Returning to the tab
+refreshes state and reconnects the stream if necessary.
 
 LAN ports show the LAN bridge IPv4 only when actual bridge membership is
 confirmed, explicitly labelled `LAN bridge`. WAN shows its own IPv4. IPv6 and
@@ -168,15 +163,14 @@ pages can be proportionally shared: mgmtd, webd, authd, statsd and configd.
 They are separate fork/exec processes, not threads or wrappers around a single
 privileged HTTP parser. The KDF worker is a separate minimal executable.
 
-- mgmtd: root guardian/activation; retains only CHOWN, KILL, SETUID, SETGID and
-  NET_ADMIN and NET_RAW capabilities, plus no_new_privs. NET_RAW is needed to bind the listener
-  specifically to the LAN device. It never parses HTTP or passwords.
-- webd/authd/statsd: dedicated UIDs, no supplementary groups or capabilities.
-- configd: dedicated unprivileged UID. The supervisor independently authorizes and
-  validates mutations before launching a bounded apply worker.
-- KDF worker: private inherited channel, one job, parent-death signal, bounded
-  CPU/address space, positive nice/SCHED_BATCH, syscall allowlist. No file opens,
-  socket creation, arbitrary commands or plugin loading during hashing.
+- **mgmtd** retains CHOWN, KILL, SETUID, SETGID, NET_ADMIN, NET_RAW and
+  NET_BIND_SERVICE with no_new_privs. It binds the HTTPS sockets to the
+  authorized interfaces and port 443.
+- **webd, authd and statsd** run with separate UIDs and no capabilities.
+- **configd** dispatches requests under a dedicated unprivileged UID. The
+  supervisor independently validates mutations before launching an apply worker.
+- **KDF worker** receives one job through an inherited private channel. CPU,
+  memory and syscall limits apply while hashing.
 
 The runtime socket directories are protected; accepted connections are checked
 with SO_PEERCRED and registered service PID/UID. There are no caller-supplied
@@ -298,14 +292,19 @@ require the custom firmware on the board.
 
 ## Web radio tuning
 
-Radio Advanced exposes the requested channel width and TX power on each band.
+**Configure → Radio settings** exposes the requested channel width and TX power on each band.
 The widths are 20/40 MHz for 2.4 GHz and 20/40/80 MHz for 5 GHz. Power supports
 35/70/100 percent presets and custom integer percentages from 1 through 100.
 Changing the numeric power field selects Custom. Other radio edits preserve
 the exact existing power unless a power change is explicitly selected. The
 adapter snapshots and restores the original percentage and verifies readback.
 
-The manual channels are 1/6/11 and 36/44/149. Auto and DFS choices are marked
-unavailable pending coordinated ACS/CAC handling within the transaction timing
-contract. The current hostapd build uses fixed channels. Requested HT40 can
-negotiate HT20 through standard coexistence behavior.
+The live PHY and regulatory data determine the channel list. The 5 GHz
+adapter can offer guarded automatic channel selection. DFS choices stay
+hidden. Coexistence can reduce a 40 MHz request to 20 MHz on 2.4 GHz.
+
+The adapter reads the transmit role and driver controls before exposing
+beamforming. Disabling beamforming can clear its advertised capability bits,
+so those bits alone cannot determine editability. The OFDMA switch controls
+both directions together. TWT responder capability is read-only. A successful
+configuration readback does not establish what a client negotiated.

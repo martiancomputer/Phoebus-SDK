@@ -1,20 +1,37 @@
 # Phoebus-SDK
 
-**The shared runtime, networking and management layer for RTL9607C / RTL9607Cv2 routers.**
+**The shared userspace, network services and management console for RTL9607C and RTL9607Cv2.**
 
-Phoebus-SDK turns the board-support work into an administrable router: supervised
-services, persistent configuration and identities, a lightweight web console,
-network policy, VPN integration and signed package updates. Its purpose is to
-keep these pieces coherent across kernel upgrades while preserving the board's
-hardware acceleration and limited memory budget.
+The SDK connects the Linux board port to the controls an administrator uses.
+For example, a route change in the topology map travels through the authenticated
+API, a typed configuration adapter and a supervised transaction. The router
+can roll it back even if the browser loses its connection.
 
-[Active BSP](https://github.com/martiancomputer/PhoebusBSP-7) · [Persistence](docs/persistence.md) · [XPKG](xpkg/README.md) · [Branch guide](docs/development-branches.md)
+**Management UI 1.16** · **BSP-7 firmware 1.47** · **s6 / s6-rc** · **XPKG**
 
-[![Phoebus console resource monitor](https://raw.githubusercontent.com/martiancomputer/PhoebusBSP-7/main/docs/screenshots/resource-monitor.jpg)](https://github.com/martiancomputer/PhoebusBSP-7/tree/main/docs/screenshots)
+[Build with BSP-7](#build-and-validation) · [Source map](#what-lives-here) · [Persistence](docs/persistence.md) · [XPKG](xpkg/README.md) · [Branch guide](docs/development-branches.md)
 
-*The shared management UI. Screenshot values are synthetic illustrations, not
-hardware measurements. The [gallery](https://github.com/martiancomputer/PhoebusBSP-7/tree/main/docs/screenshots)
-includes the sign-in, Traffic and radio settings screens.*
+[![Topology in Phoebus Management](https://raw.githubusercontent.com/martiancomputer/PhoebusBSP-7/main/docs/screenshots/topology.jpg)](https://raw.githubusercontent.com/martiancomputer/PhoebusBSP-7/main/docs/screenshots/topology-4k.jpg)
+
+*The shipped topology editor with illustrative clients and routes. [Browse all 11 screenshots in 4K](https://github.com/martiancomputer/PhoebusBSP-7/tree/main/docs/screenshots).*
+
+## What's in firmware 1.47
+
+| Area | Runtime behavior | Start here |
+| --- | --- | --- |
+| Observation | Per-VPE traces, temperature, traffic history, hardware flows and client topology | [UI](management/ui/) · [Inventory](management/inventory.c) |
+| Radio controls | Read driver controls even when beamforming is off. A shared PHY query supplies channels and capabilities. | [Wireless adapter](management/wireless.c) |
+| Remote access | Configure Tailscale inbound policy separately from route advertisements. Web, admin SSH and root SSH have separate permissions. | [Tailscale](management/tailscale.c) · [SSH policy](management/ssh-policy.h) |
+| CPU policy | One shared policy, frequency and governor readback, independent timer checks and opt-in boost | [Performance adapter](management/performance.h) |
+| DNS and queues | Optional AdGuard Home with dnsmasq, plus CAKE/SQM with coordinated offload changes | [DNS integration](management/docs/adguard.md) · [Network adapter](management/network.c) |
+| Maintenance | Physical NAND allocation, searchable signed package index, service controls, settings restore, rollback and restart | [Storage](management/maintenance.h) · [Catalog](xpkg/catalog.c) |
+
+<table>
+<tr>
+<td width="50%"><a href="https://raw.githubusercontent.com/martiancomputer/PhoebusBSP-7/main/docs/screenshots/tailscale-4k.jpg"><img src="https://raw.githubusercontent.com/martiancomputer/PhoebusBSP-7/main/docs/screenshots/tailscale.jpg" alt="Tailscale in Phoebus Management" /></a><br/><strong>Tailscale</strong><br/>Manage peers, route advertisements, exit nodes and incoming connections independently.</td>
+<td width="50%"><a href="https://raw.githubusercontent.com/martiancomputer/PhoebusBSP-7/main/docs/screenshots/access-ssh-4k.jpg"><img src="https://raw.githubusercontent.com/martiancomputer/PhoebusBSP-7/main/docs/screenshots/access-ssh.jpg" alt="Access &amp; SSH in Phoebus Management" /></a><br/><strong>Access &amp; SSH</strong><br/>Set session limits and choose which accounts may connect over the tailnet.</td>
+</tr>
+</table>
 
 ## Project direction
 
@@ -58,6 +75,7 @@ pin with the appropriate build and hardware checks.
 | [`s6/`](s6/) and [`s6-hpd/`](s6-hpd/) | Supervision build and kernel-uevent integration |
 | [`gpio/`](gpio/) | Event-driven LED/button daemon and bounded control interface |
 | [`management/`](management/) | Native HTTPS/API backend, authentication, telemetry and typed configuration adapters |
+| [`access-guard/`](access-guard/) | Source-based admission controls and temporary blocks for management traffic |
 | [`management/ui/`](management/ui/) | HTML, CSS, JavaScript and local SVG instruments |
 | [`xpkg/`](xpkg/) | Signed package repositories, immutable package generations and kernel firmware updates |
 | [`net/`](net/) and [`ap/`](ap/) | Networking and access-point build/integration material |
@@ -102,8 +120,10 @@ configure the listener and authentication policy, then use `ssh-reload` to
 validate and apply it. Dropbear and the IPv4/IPv6 ingress policy consume the same
 validated configuration. The deployment default port is **20001**.
 
-Existing valid host keys are retained. Ed25519 authentication and the integrated
-Dropbear hybrid ML-KEM exchange are supported. Disable password authentication
+The BSP-7 Dropbear build retains valid supported host keys and disables RSA.
+Ed25519 and the composite ML-DSA-44 + Ed25519 signature path are distinct from
+the ML-KEM/X25519 key exchange. Composite authentication requires a compatible
+client. Disable password authentication
 only after verifying persistent key-based access. Expiring management SSH leases
 retain their separate restrictions.
 
@@ -119,7 +139,19 @@ The console groups tools into **Observe**, **Configure** and **Maintain**. It
 uses local assets, ordinary DOM/SVG rendering and a shared telemetry stream.
 There is no external font or CDN dependency.
 
-The native services separate responsibilities:
+The LAN listener serves HTTPS on **443**. The optional tailnet listener binds
+to the Tailscale interface. The supervisor owns the sockets and hands connections
+to a separate web process. [Access validation](management/docs/access-validation.md)
+documents per-source budgets and test coverage.
+
+<table>
+<tr>
+<td width="50%"><a href="https://raw.githubusercontent.com/martiancomputer/PhoebusBSP-7/main/docs/screenshots/login-4k.jpg"><img src="https://raw.githubusercontent.com/martiancomputer/PhoebusBSP-7/main/docs/screenshots/login.jpg" alt="Sign in in Phoebus Management" /></a><br/><strong>Sign in</strong><br/>The local management console uses a self-signed HTTPS certificate and Argon2id authentication.</td>
+<td width="50%"><a href="https://raw.githubusercontent.com/martiancomputer/PhoebusBSP-7/main/docs/screenshots/terminal-4k.jpg"><img src="https://raw.githubusercontent.com/martiancomputer/PhoebusBSP-7/main/docs/screenshots/terminal.jpg" alt="Terminal in Phoebus Management" /></a><br/><strong>Terminal</strong><br/>The optional WebShell runs under a dedicated unprivileged account.</td>
+</tr>
+</table>
+
+### Management processes
 
 | Service | Role |
 | --- | --- |
@@ -127,13 +159,14 @@ The native services separate responsibilities:
 | `webd` | HTTPS, API and static UI delivery |
 | `authd` | Authentication and absolute session lifetime |
 | `statsd` | Shared read-only resource sampling |
-| `configd` | Privileged typed configuration work |
+| `configd` | Session checks and dispatch of typed requests to the supervisor |
 
-Argon2id verification runs in an isolated worker, with **one active and one
-waiting request**. Sessions expire after **900 seconds without sliding renewal**.
-Disruptive configuration changes have a supervisor-owned apply watchdog and
-**90-second confirmation window**. Recovery does not depend on the browser
-remaining connected.
+The isolated Argon2id worker accepts one active verification and one waiting
+request. Absolute session lifetimes are configurable at 15, 30 or 60 minutes.
+The router owns the apply watchdog and rollback timer. The default confirmation
+window is 90 seconds. Administrators can choose 15–600 seconds or disable
+confirmation in **Maintain → System**. Changing that policy itself requires
+confirmation.
 
 The **20 MiB combined backend PSS ceiling** remains an acceptance requirement,
 with only an identifiable temporary Argon2id working region eligible for
@@ -172,10 +205,14 @@ supported. The `rpk` alias and existing signature formats remain compatible.
 
 ```sh
 xpkg -Q
-xpkg -S tcpdump
+xpkg -Sy
+xpkg catalog 0
 xpkg -Syu
 xpkg firmware status
 ```
+
+`xpkg -Sy` refreshes the signed index. The **Packages & updates** view searches
+the cached catalog locally. `xpkg -Syu` also upgrades installed packages.
 
 Signed firmware downloads and installations are separate commands. The updater
 checks board/ABI compatibility, validates the existing target volume, writes the
@@ -208,6 +245,9 @@ complete router image. See [userspace integration](docs/userspace.md).
 Useful focused host checks include:
 
 ```sh
+node management/tests/radio-features.mjs
+node management/tests/performance-ui.mjs
+python3 management/tests/tailscale.py
 node management/tests/traffic.mjs
 node management/tests/csrf-refresh.mjs
 node management/tests/radio-channels-ui.js
