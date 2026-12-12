@@ -21,3 +21,14 @@ for (const [channel, expected] of [['149',149], ['6',6], [11,11], ['auto',null],
   assert.equal(result.cpu.utilizationPct,12);
 }
 console.log('PASS Traffic accepts firmware channel strings and isolates unavailable channels');
+
+const address=vm.runInNewContext('('+source.slice(source.indexOf('function linkAddress('),source.indexOf('function signalIngest('))+')');
+const bridge={ipv4_address:'192.0.2.1'},port={id:'lan2',name:'eth0.3',carrier:true,admin_up:true,ipv4_source:'lan_bridge',...bridge};
+const peer={medium:port.name,ip:'192.0.2.41',current:true};
+assert.equal(address(port,bridge,[]),null);
+assert.equal(address({...port,carrier:false},bridge,[peer]),null);
+assert.equal(address(port,bridge,[{...peer,current:false}]),null);
+assert.equal(address(port,bridge,[peer]),peer.ip);
+assert.equal(address(port,bridge,[peer,{...peer,ip:'192.0.2.42'}]),'2 clients');
+assert.equal(address({...port,id:'wan',ipv4_address:'198.51.100.2'},bridge,[peer]),'198.51.100.2');
+console.log('PASS bridge address excluded, only current clients attributed to live ports');

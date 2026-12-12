@@ -44,6 +44,9 @@ struct wifi_config {
 };
 struct radio_config {
   bool enabled;
+  int feature[5];
+  bool twt_responder;
+  unsigned tx_chains, rx_chains;
   unsigned width, operating_width, operating_channel, center;
   int secondary;
   char channel[8], power[12];
@@ -794,7 +797,9 @@ static int channel_rows(struct radio_channels *caps, unsigned band,
   }
   return 0;
 }
-static int discover_channels(unsigned band, struct radio_channels *caps) {
+static void radio_features(unsigned band, struct radio_config *value, const char *text);
+static int discover_channels(unsigned band, struct radio_channels *caps,
+                             struct radio_config *value) {
   char info[2048], phy[24], rows[4096];
   char *text = malloc(32768);
   unsigned index;
@@ -810,6 +815,8 @@ static int discover_channels(unsigned band, struct radio_channels *caps) {
   const char *const query[] = {"/usr/sbin/iw", "phy", phy, "info", NULL};
   count = platform_run(query, NULL, 0, text, 32768, 1500);
   if (count <= 0 || count >= 32767) goto fail;
+  /* A single PHY snapshot supplies both the channel table and the controls. */
+  radio_features(band, value, text);
   for (unsigned slot = 0; slot < (band ? 3u : 2u); slot++) {
     const char *width = slot == 2 ? "width=80" : slot == 1 ? "width=40" : "width=20";
     const char *const parse[] = {"/bin/busybox", "awk", "-v", "mode=channels",
@@ -849,6 +856,7 @@ static struct channel_option *find_channel(struct radio_channels *caps, unsigned
         (caps->option[i].mask & (1u << slot))) return &caps->option[i];
   return NULL;
 }
+static const char *const feature_keys[5];
 static int radio_json(const struct radio_config *value, char *output,
                       size_t capacity) {
   struct buffer b;
@@ -863,8 +871,13 @@ static int radio_json(const struct radio_config *value, char *output,
     buffer_printf(&b, "null");
   buffer_printf(&b, ",\"power\":");
   buffer_string(&b, value->power);
-  buffer_printf(&b, ",\"txpowerPercent\":%u,\"powerAvailable\":%s}",
+  buffer_printf(&b, ",\"txpowerPercent\":%u,\"powerAvailable\":%s",
                 value->percentage, value->percentage ? "true" : "false");
+  for (unsigned i=0;i<5;i++) {
+    buffer_printf(&b,",\"%s\":",feature_keys[i]);
+    if (value->feature[i]>=0) buffer_printf(&b,"%s",value->feature[i] ? "true" : "false"); else buffer_printf(&b,"null");
+  }
+  buffer_printf(&b,"}");
   return b.failed ? -1 : (int)b.used;
 }
 /* The G6 cfg80211 TX-power callback returns success without programming power.
@@ -930,6 +943,76 @@ static int radio_percentage(unsigned band, unsigned *percentage, bool set) {
   }
   return 0;
 }
+/* Each operation addresses a fixed, audited RAM MIB. Unavailable MIBs never
+ * turn into an enabled UI value. OFDMA bit 0 is dynamic combined DL/UL; other
+ * bits select driver fixed/test modes and are deliberately not exposed. */
+static const char *const feature_keys[] = {"suBeamforming","muMimo","ofdma","twt","airtimeFairness"};
+static const char *const feature_mibs[] = {"txbf","txbf_mu","ofdma_enable","twt_enable","atm_en"};
+static int radio_feature(unsigned band, unsigned feature, unsigned *value, bool set) {
+  /* txbfer is a read-only prerequisite here, never an apply target. */
+  if (band > 1 || feature > 5 || (set && (feature >= 3 || *value > 1))) return -1;
+#ifdef MGMT_TEST
+  if (mgmt_test) {
+    if (feature == 5) { *value=1; return 0; }
+    char path[192], text[16];
+    snprintf(path,sizeof(path),WIRELESS_STATE "/feature-%s-%s",band ? "r5" : "r24",feature_keys[feature]);
+    if (set) { int n=snprintf(text,sizeof(text),"%u",*value); return platform_write(path,text,(size_t)n,0600); }
+    int n=settings_read_file(path,text,sizeof(text));
+    if (n != 1 || (text[0] != '0' && text[0] != '1')) return -1;
+    *value=(unsigned)(text[0]-'0'); return 0;
+  }
+#endif
+  unsigned char data[64]={0};
+  snprintf((char *)data,sizeof(data),set ? "%s=%u" : "%s",feature == 5 ? "txbfer" : feature_mibs[feature],*value);
+  struct iwreq request={0};
+  snprintf(request.ifr_name,sizeof(request.ifr_name),"%s",root_interfaces[band]);
+  request.u.data.pointer=data; request.u.data.length=(unsigned short)(strlen((char *)data)+1);
+  unsigned operation=SIOCDEVPRIVATE+(set ? 1u : 2u);
+  if (band) { request.u.data.flags=(unsigned short)operation; operation=SIOCDEVPRIVATE+2u; }
+  int fd=socket(AF_INET,SOCK_DGRAM|SOCK_CLOEXEC,0);
+  if (fd < 0) return -1;
+  int result=ioctl(fd,operation,&request); close_fd(&fd);
+  if (result < 0) return -1;
+  if (!set) {
+    unsigned observed=0;
+    if (request.u.data.length == 1) observed=data[0];
+    else if (request.u.data.length == sizeof(observed)) memcpy(&observed,data,sizeof(observed));
+    else return -1;
+    if (observed > 1) return -1;
+    *value=observed;
+  }
+  return 0;
+}
+static void radio_features(unsigned band, struct radio_config *value, const char *text) {
+  unsigned tx=0,rx=0;
+  const char *antennas=strstr(text,"Available Antennas:");
+  if (antennas && sscanf(antennas,"Available Antennas: TX 0x%x RX 0x%x",&tx,&rx)==2 && tx && rx && tx<=15 && rx<=15) {
+    value->tx_chains=(unsigned)__builtin_popcount(tx);
+    value->rx_chains=(unsigned)__builtin_popcount(rx);
+  }
+  bool he_ap=false;
+  for (const char *he=text; (he=strstr(he,"HE Iftypes:")); he+=11) {
+    const char *end=strchr(he,'\n'), *ap=strstr(he,"AP");
+    if (!ap || !end || ap>=end) continue;
+    he_ap=true;
+    const char *next=strstr(end,"HE Iftypes:"), *twt=strstr(end,"TWT Responder");
+    value->twt_responder=twt && (!next || twt<next);
+    break;
+  }
+  /* rtw_update_sw_cap() clears the advertised beamformer bits when txbf
+   * is off. Using those bits as a prerequisite locks out re-enabling it.
+   * Require multiple TX chains, the transmit role and readable boolean MIBs. */
+  unsigned role=0, observed=0;
+  if (value->tx_chains>=2 && !radio_feature(band,5,&role,false) && role &&
+      !radio_feature(band,0,&observed,false)) {
+    value->feature[0]=(int)observed;
+    if (band && !radio_feature(band,1,&observed,false))
+      value->feature[1]=(int)observed;
+  }
+  if (band && he_ap && !radio_feature(band,2,&observed,false))
+    value->feature[2]=(int)observed;
+  /* twt_enable gates firmware TX, not AP responder advertisement. */
+}
 static unsigned radio_width_from_status(const char *status) {
   char field[32];
   if (config_value(status, "state", field, sizeof(field)) <= 0 ||
@@ -981,11 +1064,13 @@ static void radio_observed_json(struct buffer *b,const struct radio_config *v){
   }
 }
 
-static int load_radio(unsigned band, struct radio_config *value) {
+static int load_radio(unsigned band, struct radio_config *value, struct radio_channels *caps) {
   memset(value, 0, sizeof(*value));
   value->enabled = true;
   for(unsigned i=0;i<8;i++)value->observed[i]=-1;
   value->width = 20;
+  for (unsigned i=0;i<5;i++) value->feature[i]=-1;
+  (void)discover_channels(band,caps,value);
   char path[128], text[CONF_MAX], field[64];
   config_path(0, band, path, sizeof(path));
   if (settings_read_file(path, text, sizeof(text)) <= 0)
@@ -1044,9 +1129,9 @@ static int load_radio(unsigned band, struct radio_config *value) {
 static int radio_read(const char *target, char *output, size_t capacity) {
   int band = band_index(target);
   struct radio_config value;
-  if (band < 0 || load_radio((unsigned)band, &value)) return -1;
   struct radio_channels caps;
-  if (discover_channels((unsigned)band, &caps)) current_channels((unsigned)band, &value, &caps);
+  if (band < 0 || load_radio((unsigned)band, &value, &caps)) return -1;
+  if (!caps.live) current_channels((unsigned)band, &value, &caps);
   char state[512];
   int n = radio_json(&value, state, sizeof(state));
   if (n < 1) return -1;
@@ -1067,6 +1152,8 @@ static int radio_read(const char *target, char *output, size_t capacity) {
   }
   buffer_printf(&b, "]");
   radio_observed_json(&b,&value);
+  buffer_printf(&b,",\"twtResponderCapability\":%s",value.twt_responder ? "true" : "false");
+  buffer_printf(&b,",\"txChains\":%u,\"rxChains\":%u,\"ofdmaIndependent\":false",value.tx_chains,value.rx_chains);
   buffer_printf(&b,"}");
   return b.failed ? -1 : (int)b.used;
 }
@@ -1110,17 +1197,28 @@ static int radio_text(const char *source, unsigned band,
   }
   return b.failed ? -1 : (int)b.used;
 }
+static int radio_allowed_keys(const struct json *j,int object,const char *const *keys,size_t count) {
+  if (object<0 || j->t[object].type!='{') return -1;
+  unsigned seen=0;
+  for (int t=object+1;t<j->t[object].next;) {
+    char key[40]; if (json_string(j,t,key,sizeof(key))<0) return -1;
+    size_t i=0; for (;i<count && strcmp(key,keys[i]);i++);
+    if (i==count || (seen & (1u<<i))) return -1;
+    seen |= 1u<<i; t=j->t[j->t[t].next].next;
+  }
+  return 0;
+}
 static int radio_prepare(const struct json *j, int params, const char *target,
                          const char *directory) {
   const char *const keys[] = {"enabled", "channel", "width", "power",
-                              "txpowerPercent"};
+                              "txpowerPercent", "suBeamforming", "muMimo", "ofdma", "twt", "airtimeFairness"};
   const char *const powers[] = {"low", "medium", "high", "unchanged", "custom"};
   int band = band_index(target);
   struct radio_config old, value;
+  struct radio_channels caps;
   memset(&value, 0, sizeof(value));
-  if (band < 0 || state_directory() || load_radio((unsigned)band, &old) ||
-      json_keys(j, params, keys,
-                json_get(j, params, "txpowerPercent") >= 0 ? 5 : 4) ||
+  if (band < 0 || state_directory() || load_radio((unsigned)band, &old, &caps) ||
+      radio_allowed_keys(j, params, keys, 10) ||
       settings_boolean(j, params, "enabled", &value.enabled) ||
       settings_string(j, params, "channel", value.channel,
                       sizeof(value.channel), true) < 0 ||
@@ -1131,8 +1229,16 @@ static int radio_prepare(const struct json *j, int params, const char *target,
       (value.width != 20 && value.width != 40 && value.width != 80) ||
       (!band && value.width == 80))
     return -1;
-  struct radio_channels caps;
-  bool live = !discover_channels((unsigned)band, &caps);
+  for (unsigned i=0;i<5;i++) {
+    value.feature[i]=old.feature[i];
+    if (json_get(j,params,feature_keys[i]) >= 0) {
+      bool enabled;
+      if (old.feature[i]<0 || settings_boolean(j,params,feature_keys[i],&enabled)) return -1;
+      value.feature[i]=enabled;
+    }
+  }
+  if (value.feature[1] == 1 && value.feature[0] != 1) return -1;
+  bool live = caps.live;
   unsigned channel = 0, slot = value.width == 80 ? 2 : value.width == 40 ? 1 : 0;
   bool automatic = !strcmp(value.channel, "auto");
   if ((!automatic && channel_number(value.channel, &channel)) ||
@@ -1244,6 +1350,14 @@ static int radio_apply_locked(const char *target, const char *directory,
   if (link_up(root_interfaces[band], false) ||
       (power && radio_percentage((unsigned)band, &power, true)))
     return -1;
+  for (unsigned i=0;i<5;i++) {
+    int token=json_get(&j,0,feature_keys[i]);
+    if (token < 0 || (j.t[token].type == 'p' && !strncmp(j.s+j.t[token].start,"null",4))) continue;
+    bool selected;
+    if (settings_boolean(&j,0,feature_keys[i],&selected)) return -1;
+    unsigned desired=selected;
+    if (radio_feature((unsigned)band,i,&desired,true)) return -1;
+  }
   if (enabled) {
     if (link_up(root_interfaces[band], true))
       result = -1;
@@ -1273,6 +1387,13 @@ static int radio_apply_locked(const char *target, const char *directory,
   if (power &&
       (radio_percentage((unsigned)band, &observed, false) || observed != power))
     result = -1;
+  for (unsigned i=0;i<5;i++) {
+    int token=json_get(&j,0,feature_keys[i]);
+    if (token < 0 || (j.t[token].type == 'p' && !strncmp(j.s+j.t[token].start,"null",4))) continue;
+    bool selected; unsigned observed=0;
+    if (settings_boolean(&j,0,feature_keys[i],&selected) ||
+        radio_feature((unsigned)band,i,&observed,false) || observed != (unsigned)selected) result=-1;
+  }
   return result;
 }
 

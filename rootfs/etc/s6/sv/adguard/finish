@@ -1,0 +1,5 @@
+#!/bin/sh
+# The package lives on rootdata. Release the loop device before clean shutdown.
+if grep -q ' /run/adguard-engine squashfs ' /proc/mounts; then
+ umount /run/adguard-engine || exit 1
+fi

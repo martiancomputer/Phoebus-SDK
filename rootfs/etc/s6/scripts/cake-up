@@ -16,6 +16,10 @@
 # convenient.
 set -e
 
+# Management owns its qdisc handles and IFB exclusively once configured.
+if [ -f /run/router-mgmt/mgmtd/network-sqm.json ]; then
+    exec /usr/sbin/config-store --sqm-reconcile
+fi
 CONF=/etc/cake.conf
 [ -r "$CONF" ] && . "$CONF"
 
@@ -38,6 +42,11 @@ WAN=$(cat /run/wan_iface 2>/dev/null)
 
 command -v tc >/dev/null 2>&1 || { echo "cake: no tc binary; skipping"; exit 0; }
 
+# Legacy explicit configuration must also prevent accelerator bypass.
+if [ -e /proc/fc/ctrl/hwnat ]; then
+    printf '4\n' > /proc/fc/ctrl/hwnat
+    grep -q '^4:' /proc/fc/ctrl/hwnat || exit 1
+fi
 IFB=ifb0
 
 # Egress ----------------------------------------------------------------------

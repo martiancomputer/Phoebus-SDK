@@ -1,0 +1,14 @@
+#!/bin/sh
+# Restrict the unauthenticated engine control socket before its listener starts.
+# Mangle OUTPUT survives the established filter/NAT policy reload paths.
+set -eu
+. "${PHOEBUS_FIREWALL_COMMON:-/etc/s6/scripts/firewall-lock}"
+command -v iptables >/dev/null
+# Direct rule at position 1 prevents an earlier OUTPUT accept from bypassing it.
+# The supervisor (UID 0) owns the native engine API; web/auth/stats/config workers
+# and ordinary SSH accounts must use its authenticated broker.
+iptables -w 10 -t mangle -C OUTPUT -o lo -d 127.0.0.1/32 -p tcp --dport 3001 -m owner ! --uid-owner 0 -j DROP 2>/dev/null ||
+ iptables -w 10 -t mangle -I OUTPUT 1 -o lo -d 127.0.0.1/32 -p tcp --dport 3001 -m owner ! --uid-owner 0 -j DROP
+# Unsupported owner match, missing xtables extension or failed insertion aborts
+# startup. Never start the engine with an unprotected local control listener.
+iptables -w 10 -t mangle -C OUTPUT -o lo -d 127.0.0.1/32 -p tcp --dport 3001 -m owner ! --uid-owner 0 -j DROP

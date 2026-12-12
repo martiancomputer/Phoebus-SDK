@@ -98,6 +98,20 @@ static void dns_roundtrip(const char *transaction) {
   file("/etc/resolv.conf", old);
   struct json j = parsed("{\"dns1\":\"198.51.100.53\",\"dns2\":\"\","
                          "\"forceIoTDns\":false,\"forceGuestDns\":true}");
+  /* Upgrading a router with saved upstream and forced DNS settings must
+   * not block boot replay when filtering has subsequently been enabled. */
+  directory("/etc/adguard");
+  file("/etc/adguard/enabled", "1\n");
+  assert(dns_prepare(&j, 0, "router", transaction));
+  mgmt_boot_restore = true;
+  assert(!dns_prepare(&j, 0, "router", transaction));
+  assert(!dns_apply("router", transaction, false));
+  char marker[8];
+  assert(settings_read_file("/etc/adguard/enabled", marker, sizeof(marker)) == 2);
+  assert(!strcmp(marker, "1\n"));
+  mgmt_boot_restore = false;
+  assert(!dns_apply("router", transaction, true));
+  file("/etc/adguard/enabled", "0\n");
   assert(!dns_prepare(&j, 0, "router", transaction));
   assert(!dns_apply("router", transaction, false));
   char actual[2048];
@@ -126,6 +140,50 @@ static void wan_roundtrip(const char *transaction) {
   assert(read_wan("router", actual, sizeof(actual)) > 0 &&
          strstr(actual, "\"wanMode\":\"dhcp\""));
 }
+static void sqm_roundtrip(void) {
+  const char *directory_name = RUNTIME "/mgmtd/sqm-test";
+  directory(directory_name);
+  const char *policy = "{\"enabled\":true,\"algorithm\":\"cake\",\"interface\":\"testwan\",\"down\":80,\"up\":85,\"natAware\":true,\"overhead\":46,\"mpu\":84,\"diffserv\":\"diffserv3\",\"fairness\":\"triple-isolate\"}";
+  struct json json = parsed(policy);
+  struct sqm_config config = {0};
+  assert(!parse_sqm(&json,0,&config));
+  assert(config.overhead == 46 && config.mpu == 84 && !strcmp(config.diffserv,"diffserv3"));
+  assert(!sqm_prepare(&json,0,"router",directory_name));
+  assert(!sqm_apply("router",directory_name,false));
+  assert(network_sqm_enabled() == 1);
+  assert(settings_offload_current() == 4);
+  assert(network_sqm_restore_mode(-2) == 1);
+  assert(!settings_offload_restore(1) && settings_offload_current() == 4);
+  char output[12288];
+  assert(read_sqm("router",output,sizeof(output)) > 0 && !strcmp(output,policy));
+  assert(network_sqm_status(output,sizeof(output)) > 0);
+  assert(!json_parse(&json,output,strlen(output)));
+  assert(strstr(output,"\"bypassPrevented\":true"));
+  assert(!sqm_apply("router",directory_name,true));
+  assert(network_sqm_enabled() == 0);
+  assert(network_sqm_restore_mode(-1) == -1);
+  assert(!settings_offload_restore(1));
+  /* Replay must retain the saved administrator mode instead of checkpointing
+   * temporary boot quiescence as the pre-SQM policy. */
+  file(NETWORK_STATE "sqm-offload","2\n");
+  mgmt_boot_restore = true;
+  directory(RUNTIME "/mgmtd/sqm-boot-test");
+  json = parsed(policy);
+  assert(!sqm_prepare(&json,0,"router",RUNTIME "/mgmtd/sqm-boot-test"));
+  assert(!sqm_apply("router",RUNTIME "/mgmtd/sqm-boot-test",false));
+  assert(network_sqm_restore_mode(-1) == 2);
+  mgmt_boot_restore = false;
+  /* Unknown keys, injected options and unsupported enum values are rejected. */
+  const char *invalid[] = {
+    "{\"enabled\":true,\"algorithm\":\"cake\",\"interface\":\"testwan\",\"down\":80,\"up\":85,\"natAware\":true,\"diffserv\":\"diffserv4;id\"}",
+    "{\"enabled\":true,\"algorithm\":\"cake\",\"interface\":\"testwan\",\"down\":80,\"up\":85,\"natAware\":true,\"overhead\":257}",
+    "{\"enabled\":true,\"algorithm\":\"cake\",\"interface\":\"testwan\",\"down\":80,\"up\":85,\"natAware\":true,\"fairness\":\"none\"}",
+    "{\"enabled\":true,\"algorithm\":\"cake\",\"interface\":\"testwan\",\"down\":80,\"up\":85,\"natAware\":true,\"unknown\":0}"
+  };
+  for (unsigned n=0;n<sizeof(invalid)/sizeof(invalid[0]);n++) {
+    json=parsed(invalid[n]); assert(parse_sqm(&json,0,&config));
+  }
+}
 static int remove_fixture(const char *path, const struct stat *st, int type,
                           struct FTW *walk) {
   (void)st;
@@ -145,9 +203,12 @@ int main(void) {
   directory(RUNTIME "/mgmtd/settings");
   directory("/etc");
   file("/run/wan_iface", "testwan\n");
+  directory("/proc"); directory("/proc/fc"); directory("/proc/fc/ctrl");
+  file("/proc/fc/ctrl/hwnat","1: acceleration\n");
   validate();
   dns_roundtrip(RUNTIME "/mgmtd/settings");
   wan_roundtrip(RUNTIME "/mgmtd/settings");
+  sqm_roundtrip();
   assert(!nftw(root, remove_fixture, 16, FTW_DEPTH | FTW_PHYS));
   puts("network validation, secret redaction and RAM apply/rollback passed");
   return 0;

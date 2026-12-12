@@ -1,0 +1,30 @@
+#!/bin/sh
+# Apply before filter INPUT, including established connections. Only management
+# packets enter the port chains. Never flush forwarding, marking or NAT rules.
+set -eu
+. /etc/s6/scripts/firewall-lock
+config=/run/ssh/server.conf
+[ -f "$config" ] || config=/ssh/server.conf
+[ -f "$config" ] || config=/usr/share/ssh/server.conf
+port=$(/usr/libexec/ssh-config --port "$config")
+for family in 4 6; do
+  case $family in
+    4) table=/sbin/iptables; af=inet ;;
+    6) table=/sbin/ip6tables; af=inet6 ;;
+  esac
+  /usr/sbin/ipset -exist create "guard$family" hash:ip family "$af" maxelem 256 timeout 120
+  chain="MGMT_GUARD$family"
+  existing=$("$table" -w 2 -t mangle -S INPUT)
+  {
+    printf '*mangle\n:%s - [0:0]\n-F %s\n' "$chain" "$chain"
+    printf '%s\n' "-A $chain -m set --match-set guard$family src -j DROP"
+    # Reserve LAN capacity. Limit SYNs only, never established session data.
+    printf '%s\n' "-A $chain -i tailscale0 -p tcp --syn -m limit --limit 24/second --limit-burst 32 -j RETURN"
+    printf '%s\n' "-A $chain -i tailscale0 -p tcp --syn -j DROP"
+    printf '%s\n' "$existing" | sed -n "s/^-A INPUT \\(.* -j $chain\\)$/-D INPUT \\1/p"
+    for tcp in 443 "$port" 2230:2233; do
+      printf '%s\n' "-I INPUT 1 -p tcp --dport $tcp -j $chain"
+    done
+    echo COMMIT
+  } | "${table}-restore" -w 2 --noflush
+done

@@ -12,7 +12,9 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "ssh-composite.h"
 int main(int argc, char **argv) {
+  if (argc==2 && !strcmp(argv[1],"--verify-composite")) return composite_verify();
 #ifdef MGMT_TEST
   const char *root = getenv("MGMT_TEST_ROOT"),
              *executable = getenv("MGMT_TEST_EXECUTABLE"),
@@ -41,6 +43,8 @@ int main(int argc, char **argv) {
     argc--;
     argv++;
   }
+  if (!strcmp(name, "config-store") && argc == 2 && !strcmp(argv[1], "--sqm-reconcile"))
+    return network_sqm_reconcile() ? 1 : 0;
   if (!strcmp(name, "config-store") && argc == 2 && !strcmp(argv[1], "--forwarding-ready"))
     return network_forwarding_ready() ? 1 : 0;
   if (!strcmp(name, "config-store") && argc == 2 && !strcmp(argv[1], "--start-uplink"))

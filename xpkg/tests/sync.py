@@ -62,8 +62,19 @@ int rpk_transaction_sync(const char *const *p,unsigned np,const char *const *r,u
     def run(action):
         return lib.rpk_sync(action, requests, 1, 0, error, len(error))
     assert run(1) == 0, error.value
+    cached = ram/'catalog'
+    assert cached.read_bytes()==(d/'snapshot').read_bytes()
+    inode = cached.stat().st_ino
+    def local():
+        return lib.rpk_index_read(C.create_string_buffer(65536),error,len(error))
+    assert local()==0
     assert run(2) == 0, error.value
-    assert C.c_int.in_dll(lib, 'calls').value == 1
+    assert cached.stat().st_ino==inode
+    cached.write_bytes(b'changed')
+    assert local()==-1
+    assert run(1)==0 and local()==0
+    assert run(3)==0 and local()==0
+    assert C.c_int.in_dll(lib, 'calls').value == 2
     snapshot(1, '2')
     assert run(1) == -1  # Same sequence with changed bytes is equivocation.
     snapshot(2)
@@ -73,10 +84,11 @@ int rpk_transaction_sync(const char *const *p,unsigned np,const char *const *r,u
     snapshot(3)
     (d / 'snapshot.sig').write_text('RPK-SIG-1 repo ' + '00' * 64 + '\n')
     assert run(1) == -1
+    assert local()==0 and b'sequence 2\n' in cached.read_bytes()
     snapshot(3)
     (d / 'app.pkg.tar.zst').write_bytes(b'tampered bytes')
     assert run(2) == -1
-    assert C.c_int.in_dll(lib, 'calls').value == 1
+    assert C.c_int.in_dll(lib, 'calls').value == 2
     assert not list((ram / 'cache').iterdir())
     snapshot(4)
     accepted = ram / 'snapshot.accepted'

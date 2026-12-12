@@ -1,0 +1,41 @@
+#!/bin/sh
+# DNS remains owned by dnsmasq; this opt-in engine listens only on loopback.
+set -eu
+umask 077
+if [ "$(cat /etc/adguard/enabled 2>/dev/null || true)" != 1 ]; then
+ exec /bin/sleep 2147483647
+fi
+engine=/usr/sbin/AdGuardHome
+if [ ! -x "$engine" ]; then
+ # Hold the package generation stable until the verified volume is mounted.
+ exec 8<>/run/rpk/lock
+ timeout 5 flock -s 8 || exit 1
+ volume=/usr/local/share/adguard/engine.sqfs
+ [ -f "$volume" ] || { echo 'AdGuard Home package required' >&2; exit 1; }
+ read -r hash < /usr/share/adguard/engine.sha256
+ printf '%s  %s\n' "$hash" "$volume" | sha256sum -s -c - || exit 1
+ # A previous failed finish must never leave a second mount underneath.
+ if grep -q ' /run/adguard-engine squashfs ' /proc/mounts; then
+  umount /run/adguard-engine || exit 1
+ fi
+ mkdir -p /run/adguard-engine
+ mount -t squashfs -o loop,ro,nodev,nosuid "$volume" /run/adguard-engine
+ exec 8>&-
+ engine=/run/adguard-engine/AdGuardHome
+ [ -x "$engine" ]
+fi
+[ -f /etc/adguard/AdGuardHome.yaml ]
+/bin/sh /etc/s6/scripts/adguard-control-policy
+limit=$(cat /etc/adguard/memory)
+case "$limit" in ''|*[!0-9]*) exit 1 ;; esac
+[ "$limit" -ge 16 ] && [ "$limit" -le 128 ]
+export GOMEMLIMIT="${limit}MiB"
+# GOMEMLIMIT is a soft Go runtime target, never an OOM guarantee.
+work=/run/adguard
+if [ -e /etc/persistent-config-required ]; then
+ [ -d /data/config ] || exit 1
+ work=/data/adguard
+fi
+mkdir -p "$work"
+chmod 0700 "$work"
+exec "$engine" --no-check-update --web-addr 127.0.0.1:3001 --config /etc/adguard/AdGuardHome.yaml --work-dir "$work"

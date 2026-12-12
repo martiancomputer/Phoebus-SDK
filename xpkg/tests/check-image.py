@@ -31,12 +31,15 @@ with tempfile.TemporaryDirectory(prefix='rpk-image-') as temp:
         elif file.is_file():body=file.read_bytes()
         else:continue
         entries[str(file.relative_to(root/'programs'))]=(file.lstat().st_mode,0,0,body)
-    required=['usr/bin/rpk','etc/rpk/root.pub','etc/rpk/authorization','etc/rpk/authorization.sig','etc/rpk/abi','etc/rpk/repository.conf','usr/share/rpk/trial/rpk-demo-1.0.pkg.tar.zst','usr/share/rpk/trial/rpk-demo-1.0.pkg.tar.zst.sig','etc/profile','etc/s6/sv/rc-bootstrap/run']
+    alias=entries['usr/bin/rpk']
+    assert stat.S_ISLNK(alias[0]) and alias[1:3]==(0,0) and alias[3]==b'xpkg'
+    assert (staging/'usr/bin/rpk').readlink()==Path('xpkg')
+    required=['usr/bin/xpkg','etc/rpk/root.pub','etc/rpk/authorization','etc/rpk/authorization.sig','etc/rpk/abi','etc/rpk/repository.conf','usr/share/rpk/trial/rpk-demo-1.0.pkg.tar.zst','usr/share/rpk/trial/rpk-demo-1.0.pkg.tar.zst.sig','etc/profile','etc/s6/sv/rc-bootstrap/run']
     for name in required:
         mode,uid,gid,body=entries[name]
         assert uid==gid==0 and not mode&0o6022,name
         assert body==(staging/name).read_bytes(),('stale RPK image artifact',name)
-    body=entries['usr/bin/rpk'][3]
+    body=entries['usr/bin/xpkg'][3]
     assert len(body)<4*1024*1024 and body[:6]==b'\x7fELF\x01\x02'
     assert struct.unpack_from('>H',body,18)[0]==8
     phoff=struct.unpack_from('>I',body,28)[0]; count=struct.unpack_from('>H',body,44)[0]
@@ -51,10 +54,10 @@ with tempfile.TemporaryDirectory(prefix='rpk-image-') as temp:
     assert b'hard-float-fpxx' in entries['etc/rpk/abi'][3]
     assert entries['usr/local'][3]==b'/run/rpk/current/tree'
     assert b'/run/rpk/bin:' in entries['etc/profile'][3]
-    assert b'rpk --prepare-ram' in entries['init-stage2'][3]
-    assert b'rpk boot-services' in entries['etc/s6/sv/rc-bootstrap/run'][3]
+    assert b'/usr/bin/xpkg --prepare-ram' in entries['init-stage2'][3]
+    assert b'/usr/bin/xpkg boot-services' in entries['etc/s6/sv/rc-bootstrap/run'][3]
     for name,(_,_,_,content) in entries.items():
         if name.startswith(('etc/rpk/','usr/share/rpk/')):
             assert not name.endswith(('.pem','.key')) and b'PRIVATE KEY' not in content,('private signing key embedded',name)
-    print('PASS actual RPK image: current binary/public trust/demo, MIPS FPXX ABI, RAM boot hooks, command projection, no private signing keys')
-    print('RPK bytes',len(body),'SHA256',hashlib.sha256(body).hexdigest())
+    print('PASS actual XPKG image and rpk compatibility link: current binary/public trust/demo, MIPS FPXX ABI, RAM boot hooks, command projection, no private signing keys')
+    print('XPKG bytes',len(body),'SHA256',hashlib.sha256(body).hexdigest())

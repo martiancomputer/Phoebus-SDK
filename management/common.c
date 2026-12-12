@@ -831,7 +831,7 @@ int drop_identity(enum role r) {
                                              _LINUX_CAPABILITY_VERSION_3};
     struct __user_cap_data_struct c[2] = {{0}, {0}};
     const unsigned keep[] = {CAP_CHOWN, CAP_KILL, CAP_SETUID, CAP_SETGID,
-                             CAP_NET_RAW, CAP_NET_ADMIN};
+                             CAP_NET_RAW, CAP_NET_ADMIN, CAP_NET_BIND_SERVICE};
     for (unsigned i = 0; i < sizeof(keep) / sizeof(keep[0]); i++) {
       c[keep[i] / 32].permitted |= 1u << (keep[i] % 32);
       c[keep[i] / 32].effective |= 1u << (keep[i] % 32);
@@ -966,6 +966,25 @@ int persist_confirmed_settings(void)
   return rc;
 }
 
+unsigned confirmation_seconds(void) {
+  char data[8], extra;
+  unsigned seconds=0;
+  int fd=fixed_open(CONFIRM_POLICY,O_RDONLY|O_NONBLOCK,0);
+  if(fd<0)return MGMT_CONFIRM_SECONDS;
+  struct stat st;
+  bool valid=!fstat(fd,&st)&&S_ISREG(st.st_mode)&&st.st_size>0&&st.st_size<=4 &&
+             read(fd,data,sizeof(data))==st.st_size;
+  close_fd(&fd);
+  if(!valid)return MGMT_CONFIRM_SECONDS;
+  size_t length=(size_t)st.st_size;
+  if(data[length-1]=='\n')length--;
+  data[length]=0;
+  if(!length||length>3||strspn(data,"0123456789")!=length||
+     (length>1&&data[0]=='0')||sscanf(data,"%u%c",&seconds,&extra)!=1)
+    return MGMT_CONFIRM_SECONDS;
+  return !seconds || (seconds>=MGMT_CONFIRM_MIN && seconds<=MGMT_CONFIRM_MAX)
+             ? seconds : MGMT_CONFIRM_SECONDS;
+}
 int commit_confirmed_settings(const char *marker, const char *id) {
   if (!persistent_configuration()) return 0;
   if (strcmp(marker,"settings-commit-id") && strcmp(marker,"wifi-commit-id")) return -1;

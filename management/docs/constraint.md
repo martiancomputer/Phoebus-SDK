@@ -1,6 +1,6 @@
 # System constraints and performance gates
 
-Version 1.1. Target: RTL9607C, 256 MiB, BSP-7. This is the numeric authority
+Version 1.2. Target: RTL9607C, 256 MiB, BSP-7. This is the numeric authority
 for `API.md`, `architecture.md` and `../mgmt-limits.h`. Numeric changes require
 explicit revision of all affected documents and tests. Measured results must
 never be inferred from these planning targets.
@@ -13,14 +13,14 @@ never be inferred from these planning targets.
 | Active password workers | 1 |
 | Waiting password requests | 1 |
 | Third outstanding password request | Reject with 429 auth_busy |
-| Absolute session lifetime | 900 seconds; no sliding renewal |
-| Configuration confirmation window | 90 seconds |
+| Absolute session lifetime | 900 (default), 1800 or 3600 seconds, without sliding renewal |
+| Configuration confirmation window | 90 seconds by default, 15–600 seconds or 0 for immediate commit |
 | Concurrent configuration transactions | 1 |
 | IPC message maximum | 16 KiB |
 | IPC transport / identity | Connected SOCK_SEQPACKET / SO_PEERCRED |
 | Mandatory per-message SCM_CREDENTIALS | No |
 
-Count PSS of mgmtd, webd including TLS, authd, statsd, configd, worker ordinary
+Count PSS of mgmtd, webd including TLS, authd, statsd, configd, access-guard, worker ordinary
 overhead, management-specific recovery/measurement helpers and any future
 management process. Optional termd is disabled. Count simultaneous supported
 work, not just each service independently. Lifecycle activation does not waive
@@ -90,7 +90,7 @@ must not be passed to unrelated processes without an explicit trust review.
 Before disruption: validate candidate, save last-known-good state and recovery
 metadata, write the pending journal, sync files and parent directory, and verify
 recovery is independent of configd. No durable acknowledgment means no apply.
-mgmtd owns the apply watchdog and the 90-second confirmation deadline, which
+mgmtd owns the apply watchdog and the configured confirmation deadline, which
 starts only on successful application entering pending_confirmation.
 
 Timeout, explicit rollback, apply failure/watchdog, configd crash, mgmtd restart
@@ -145,3 +145,15 @@ Raw data and scripts belong with private build artifacts, not public commits.
 Hard gates cannot be waived by performance tuning. Proposed performance targets
 may change only after target measurement and explicit specification revision.
 When the three specifications disagree, stop and reconcile before implementation.
+
+
+## Configuration confirmation policy
+
+The authenticated `recovery/router` adapter stores `seconds` in the persistent
+configuration tree. The default is 90 seconds. Integers from 15 through 600
+set the timeout. An explicit zero commits successful applies immediately
+using the same durable commit function as manual confirmation. A policy
+change itself always requires confirmation within 90 seconds. Invalid files
+fall back to 90 seconds. Apply failures, watchdog timeouts and interrupted
+transactions still use the independent rollback path. With immediate commit,
+a valid but unreachable configuration can require local console recovery.

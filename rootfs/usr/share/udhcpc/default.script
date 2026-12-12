@@ -5,16 +5,25 @@ case "$1" in
 	deconfig)
 		/usr/sbin/gpioctl event internet lost || :
 		ip route del default dev "$interface" 2>/dev/null
-		ip addr flush dev "$interface" 2>/dev/null
+		/usr/sbin/ip-full -4 addr flush dev "$interface" 2>/dev/null
 		ip link set "$interface" up
 		;;
 	renew|bound)
-		ip addr flush dev "$interface" 2>/dev/null
-		ip addr add "$ip/${mask:-24}" dev "$interface" || exit 1
-		ip link set "$interface" up
+		# Dropping the existing address on a routine renewal also removes
+		# connected routes and can invalidate masqueraded connections.
+		ip link set "$interface" up || exit 1
+		address="$ip/${mask:-24}"
+		if ! /usr/sbin/ip-full -4 -o addr show dev "$interface" |
+			awk -v addr="$address" '$4==addr {found=1} END {exit !found}'; then
+			/usr/sbin/ip-full -4 addr flush dev "$interface" scope global || exit 1
+			/usr/sbin/ip-full -4 addr add "$address" dev "$interface" || exit 1
+		fi
 		if [ -n "$router" ]; then
-			ip route del default 2>/dev/null
-			for r in $router; do ip route add default via "$r" dev "$interface"; done
+			# DHCP gateways are ordered by preference. Keep the current
+			# route until the replacement is valid, and retain other metrics.
+			for r in $router; do
+				/usr/sbin/ip-full -4 route replace default via "$r" dev "$interface" && break
+			done
 		fi
 		: > /etc/resolv.wan
 		for d in $dns; do echo "nameserver $d" >> /etc/resolv.wan; done
@@ -29,6 +38,7 @@ case "$1" in
         read -r uptime _ < /proc/uptime
         printf '[boot %ss] wan: %s DHCP %s, lease %s seconds\n' "$uptime" "$1" "$interface" "${lease:-unknown}"
 		echo "wan: $interface $ip/${mask:-24} gw ${router:-none}"
+		/usr/sbin/config-store --sqm-reconcile || logger -t sqm "SQM reconnect failed"
 		/usr/sbin/gpioctl event internet bound || :
 		;;
 esac

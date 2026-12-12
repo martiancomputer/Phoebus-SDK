@@ -60,6 +60,7 @@ enum endpoint {
   TERMINAL_RESIZE,
   TERMINAL_CLOSE,
   DIAGNOSTIC,
+  SESSION_CONTROL,
   NOT_FOUND
 };
 enum backend_stage {
@@ -87,7 +88,8 @@ struct http_client {
   char *input;
   size_t input_capacity;
   size_t received, body_offset, body_length;
-  bool cross_site;
+  bool cross_site, remote, admitted;
+  char authority[96];
   const char *parse_error;
   char method[12], path[192], host[96], origin[96], sid[65], csrf[65],
       ifmatch[96], idem[96], source[INET6_ADDRSTRLEN], type[80], id[33];
@@ -109,6 +111,9 @@ struct web {
   uint32_t generation;
   struct http_client clients[MGMT_HTTP_CLIENTS];
 };
+#include "access.h"
+#include "admission.h"
+#include "web-budget.h"
 static int web_watch(struct web *w, int fd, unsigned tag, uint32_t generation,
                      uint32_t events, bool add) {
   struct epoll_event e = {.events = events,
@@ -190,6 +195,7 @@ static void response(struct web *w, unsigned i, unsigned status,
                      const char *type, const char *body, size_t len,
                      const char *extra) {
   struct http_client *c = &w->clients[i];
+  if(status>=400 && !budget_charge(c->source,c->remote,ERROR_PAGE,len+512)){http_close(w,i);return;}
   char packet[MGMT_IPC_MAX + 1024];
   struct buffer b;
   buffer_init(&b, packet, sizeof(packet));
@@ -247,6 +253,7 @@ static enum endpoint route(const char *path) {
   if (!strcmp(path,"/api/v1/terminal/write")) return TERMINAL_WRITE;
   if (!strcmp(path,"/api/v1/terminal/resize")) return TERMINAL_RESIZE;
   if (!strcmp(path,"/api/v1/terminal/close")) return TERMINAL_CLOSE;
+  if (!strcmp(path,"/api/v1/auth/sessions")) return SESSION_CONTROL;
   if (!strcmp(path,"/api/v1/diagnostic")) return DIAGNOSTIC;
   if (!strcmp(path,"/api/v1/settings/read")) return SETTINGS_READ;
   if (!strcmp(path,"/api/v1/settings/apply")) return SETTINGS_APPLY;
@@ -623,7 +630,7 @@ static void static_response(struct web *w, unsigned i) {
     "HTTP/1.1 200 OK\r\nContent-Type: %s; charset=utf-8\r\nContent-Length: %zu\r\n"
     "Connection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n"
     "Referrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'self'; "
-    "script-src 'self'; style-src 'self' 'unsafe-inline'; object-src 'none'; "
+    "script-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; object-src 'none'; "
     "base-uri 'none'; frame-ancestors 'none'\r\n\r\n",type,(size_t)st.st_size);
   if (n < 0 || (size_t)n >= sizeof(header) || !enqueue(c,header,(size_t)n)) {
     http_close(w,i); return;
@@ -641,7 +648,7 @@ static void handle_http(struct web *w, unsigned i) {
   c->deadline = c->started + (c->endpoint == LOGIN ? 26000 :
       c->endpoint == PASSWORD ? (MGMT_QUEUE_SECONDS + 2 * MGMT_KDF_SECONDS + 2) * 1000u :
       c->endpoint >= WIFI_APPLY && c->endpoint <= DIAGNOSTIC ? 5000 : 3000);
-  if (strcmp(c->host, w->host)) {
+  if (strcmp(c->host, c->remote?c->authority:w->host)) {
     error_response(w, i, 400, "invalid_host", NULL);
     return;
   }
@@ -649,7 +656,7 @@ static void handle_http(struct web *w, unsigned i) {
     error_response(w, i, 404, "not_found", NULL);
     return;
   }
-  const char *method = c->endpoint == LOGIN || c->endpoint == LOGOUT ||
+  const char *method = c->endpoint == SESSION_CONTROL || c->endpoint == LOGIN || c->endpoint == LOGOUT ||
                                c->endpoint == WIFI_APPLY || c->endpoint == WIFI_CONFIRM || c->endpoint == WIFI_REVERT ||
                                c->endpoint == TS_LOGIN || c->endpoint == TS_LOGOUT || c->endpoint == TS_STOP ||
                                (c->endpoint>=TERMINAL_OPEN&&c->endpoint<=DIAGNOSTIC) || c->endpoint == SETTINGS_READ || c->endpoint == SETTINGS_APPLY || c->endpoint == SETTINGS_CONFIRM || c->endpoint == SETTINGS_REVERT ||
@@ -665,7 +672,7 @@ static void handle_http(struct web *w, unsigned i) {
     return;
   }
   bool mutation = strcmp(method, "GET") != 0;
-  if (mutation && strcmp(c->origin, w->origin)) {
+  if (mutation && (c->remote ? (strncmp(c->origin,"https://",8)||strcmp(c->origin+8,c->authority)) : strcmp(c->origin, w->origin))) {
     error_response(w, i, 403, "origin_failed", NULL);
     return;
   }
@@ -719,6 +726,22 @@ static void handle_http(struct web *w, unsigned i) {
   char payload[2048];
   struct buffer b;
   buffer_init(&b, payload, sizeof(payload));
+  if(c->endpoint==SESSION_CONTROL) {
+    const char *const keys[]={"action","id"};
+    char action[16],id[20];
+    if(!c->body_length||json_keys(&j,0,keys,2)||
+       json_string(&j,json_get(&j,0,"action"),action,sizeof(action))<=0||
+       json_string(&j,json_get(&j,0,"id"),id,sizeof(id))<0){
+      error_response(w,i,400,"invalid_request",NULL);return;
+    }
+    buffer_printf(&b,"{\"token\":");buffer_string(&b,c->sid);
+    buffer_printf(&b,",\"csrf\":");buffer_string(&b,c->csrf);
+    buffer_printf(&b,",\"action\":");buffer_string(&b,action);
+    buffer_printf(&b,",\"id\":");buffer_string(&b,id);buffer_printf(&b,"}");
+    if(b.failed||!begin_backend(w,i,AUTH,"auth.sessions",payload,CONFIG_READ))
+      error_response(w,i,503,"authentication_unavailable",NULL);
+    return;
+  }
   if (c->endpoint == LOGIN) {
     const char *const keys[] = {"password"};
     char password[MGMT_PASSWORD_MAX + 1];
@@ -734,7 +757,9 @@ static void handle_http(struct web *w, unsigned i) {
     buffer_printf(&b, "{\"password\":");
     buffer_string(&b, password);
     buffer_printf(&b, ",\"source\":");
-    buffer_string(&b, c->source);
+    char observed[64];
+    snprintf(observed,sizeof(observed),"%s%s",c->remote?"ts/":"",c->source);
+    buffer_string(&b, observed);
     buffer_printf(&b, "}");
     explicit_bzero(password, sizeof(password));
     if (b.failed ||
@@ -902,6 +927,7 @@ static void backend_response(struct web *w, unsigned i, bool check) {
     return;
   }
   if (check) {
+    if(guard_blocked(c->source)||(c->remote&&!web_policy_read().tailnet)){http_close(w,i);return;}
     close_fd(&c->check);
     if (boottime_ms() >= c->expires ||
         !sse_sample(c, c->pending_sample, c->pending_length))
@@ -950,10 +976,13 @@ static void backend_response(struct web *w, unsigned i, bool check) {
         error_response(w, i, 503, "authentication_unavailable", NULL);
         return;
       }
+      uint64_t lifetime=0;
+      if(json_uint(&j,json_get(&j,json_get(&j,result,"session"),"expires_in_seconds"),&lifetime)||
+         !lifetime||lifetime>MGMT_SESSION_MAX_SECONDS){http_close(w,i);return;}
       snprintf(extra, sizeof(extra),
                "Set-Cookie: mgmt_sid=%s; HttpOnly; Secure; SameSite=Strict; "
                "Path=/api/v1; Max-Age=%u\r\n",
-               token, MGMT_SESSION_SECONDS);
+               token, (unsigned)lifetime);
       uint64_t queue = 0, execution = 0;
       if (!json_uint(&j, json_get(&j, result, "queue_wait_ms"), &queue) &&
           !json_uint(&j, json_get(&j, result, "kdf_execution_ms"),
@@ -993,7 +1022,7 @@ static void backend_response(struct web *w, unsigned i, bool check) {
     uint64_t expires;
     if (json_uint(&j, json_get(&j, result, "expires_boottime_ms"), &expires) ||
         expires <= boottime_ms() ||
-        expires - boottime_ms() > MGMT_SESSION_SECONDS * 1000u) {
+        expires - boottime_ms() > MGMT_SESSION_MAX_SECONDS * 1000u) {
       error_response(w, i, 401, "invalid_session", NULL);
       return;
     }
@@ -1079,7 +1108,7 @@ static void backend_response(struct web *w, unsigned i, bool check) {
       error_response(w, i, 503, "backend_unavailable", NULL);
     return;
   }
-  char body[8192];
+  char body[MGMT_IPC_MAX-512];
   json_object_copy(&j, result, body, sizeof(body));
   if (!*body) {
     error_response(w, i, 503, "backend_unavailable", NULL);
@@ -1216,6 +1245,14 @@ static void transport(struct web *w, unsigned i, uint32_t flags) {
             http_close(w, i);
           break;
         }
+        if(!c->admitted){
+          c->admitted=true;
+          if(!budget_charge(c->source,c->remote,REQUEST,0)){http_close(w,i);return;}
+          if(c->remote&&!web_policy_read().tailnet){
+            response(w,i,403,"text/html; charset=utf-8",denied_page,sizeof(denied_page)-1,NULL);
+            return;
+          }
+        }
         if (memchr(c->input + c->received, 0, got)) {
           error_response(w, i, 400, "invalid_request", NULL);
           break;
@@ -1278,6 +1315,11 @@ int webd_main(int listener, const char *origin) {
     return 1;
   snprintf(w.origin, sizeof(w.origin), "%s", origin);
   snprintf(w.host, sizeof(w.host), "%s", origin + 8);
+  bool tunnel[2]={false,false};
+  for(int j=0;j<2;j++){
+    int listening=0;socklen_t n=sizeof(listening);
+    tunnel[j]=!mgmt_test && !getsockopt(6+j,SOL_SOCKET,SO_ACCEPTCONN,&listening,&n) && listening;
+  }
   w.tls = SSL_CTX_new(TLS_server_method());
   if (!w.tls || !SSL_CTX_set_min_proto_version(w.tls, TLS1_2_VERSION))
     return 1;
@@ -1307,6 +1349,7 @@ int webd_main(int listener, const char *origin) {
   if (w.ep < 0 || w.signal < 0 || w.timer < 0)
     return 1;
   web_watch(&w, listener, 1, 0, EPOLLIN, true);
+  for(int j=0;j<2;j++)if(tunnel[j])web_watch(&w,6+j,4+j,0,EPOLLIN,true);
   web_watch(&w, w.signal, 2, 0, EPOLLIN, true);
   web_watch(&w, w.timer, 3, 0, EPOLLIN, true);
   for (unsigned i = 0; i < MGMT_HTTP_CLIENTS; i++)
@@ -1318,7 +1361,7 @@ int webd_main(int listener, const char *origin) {
       struct http_client *c = &w.clients[i];
       if (c->fd < 0)
         continue;
-      if (now >= c->deadline || (c->stream && now >= c->expires) ||
+      if (local_ban(c->source,c->remote,now) || now >= c->deadline || (c->stream && now >= c->expires) ||
           (c->check >= 0 && now >= c->backend_deadline)) {
         http_close(&w, i);
         continue;
@@ -1344,14 +1387,22 @@ int webd_main(int listener, const char *origin) {
     for (int e = 0; e < count; e++) {
       unsigned tag = (unsigned)(events[e].data.u64 >> 32);
       uint32_t generation = (uint32_t)events[e].data.u64;
-      if (tag == 1) {
+      if (tag == 1 || tag==4 || tag==5) {
         for (unsigned k = 0; k < 8; k++) {
-          struct sockaddr_in peer;
+          struct sockaddr_storage peer;
           socklen_t len = sizeof(peer);
-          int fd = accept4(listener, (void *)&peer, &len,
+          int fd = accept4(tag==1?listener:(int)tag+2, (void *)&peer, &len,
                            SOCK_CLOEXEC | SOCK_NONBLOCK);
           if (fd < 0)
             break;
+          char source[INET6_ADDRSTRLEN];
+          bool remote=tag!=1;
+          int af=peer.ss_family;
+          if((af!=AF_INET && af!=AF_INET6) ||
+             !inet_ntop(af,af==AF_INET?(void*)&((struct sockaddr_in*)&peer)->sin_addr:(void*)&((struct sockaddr_in6*)&peer)->sin6_addr,source,sizeof(source)) ||
+             !budget_charge(source,remote,CONNECTION,0)||!capacity_available(&w,source,remote)||guard_blocked(source)){
+            close(fd);continue;
+          }
           unsigned i;
           for (i = 0; i < MGMT_HTTP_CLIENTS && w.clients[i].fd >= 0; i++)
             ;
@@ -1369,7 +1420,17 @@ int webd_main(int listener, const char *origin) {
           c->generation = ++w.generation;
           c->deadline = boottime_ms() + 5000;
           c->started = boottime_ms();
-          inet_ntop(AF_INET, &peer.sin_addr, c->source, sizeof(c->source));
+          strcpy(c->source,source);c->remote=remote;
+          if(remote){
+            struct sockaddr_storage local;
+            socklen_t sz=sizeof(local);
+            char ip[INET6_ADDRSTRLEN];
+            if(getsockname(fd,(void*)&local,&sz)||
+               !inet_ntop(af,af==AF_INET?(void*)&((struct sockaddr_in*)&local)->sin_addr:(void*)&((struct sockaddr_in6*)&local)->sin6_addr,ip,sizeof(ip))){
+              http_close(&w,i);continue;
+            }
+            snprintf(c->authority,sizeof(c->authority),af==AF_INET?"%s":"[%s]",ip);
+          }
           unsigned char random[8];
           if (random_bytes(random, sizeof(random))) {
             http_close(&w, i);

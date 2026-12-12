@@ -28,7 +28,13 @@ rules()
 	printf '*filter\n:%s - [0:0]\n' "$chain"
 	# --noflush rebuilds only our declared chain, atomically at COMMIT.
 	printf '%s\n' "-A $chain -i $WAN -j DROP"
-	for prefix in $prefixes; do
+	# Only accept the actual tunnel interface and its source range. The daemon
+ # independently enforces each account's policy. Proxy/SNAT paths stay denied.
+ if [ -r /etc/ssh-policy.conf ] && awk 'NF==7 && ($6==1 || $7==1) {ok=1} END {exit !ok}' /etc/ssh-policy.conf; then
+  case "$chain" in *4) tsrange=100.64.0.0/10;; *) tsrange=fd7a:115c:a1e0::/48;; esac
+  printf '%s\n' "-A $chain -i tailscale0 -s $tsrange -j ACCEPT"
+ fi
+ for prefix in $prefixes; do
 		printf '%s\n' "-A $chain -i $LAN -s $prefix -j ACCEPT"
 	done
 	printf '%s\n' "-A $chain -j DROP"
@@ -47,3 +53,8 @@ payload6=$(rules PHOEBUS_SSH6 "$LAN6" "$existing6")
 printf '%s\n' "$payload4" | iptables-restore -w 10 --noflush
 printf '%s\n' "$payload6" | ip6tables-restore -w 10 --noflush
 echo 'ssh-policy: SSH allowed only from connected LAN prefixes on the LAN interface; WAN denied (IPv4/IPv6)'
+# Rebuild the management-only mangle chain on a listener port change, including
+# when the optional userspace detector is down. Keep LAN recovery available.
+if [ -x /usr/libexec/guard-firewall ]; then
+ /usr/libexec/guard-firewall || echo 'ssh-policy: kernel management protection degraded' >&2
+fi

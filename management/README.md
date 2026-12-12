@@ -28,7 +28,7 @@ The supervisor owns one transaction, a 30-second apply watchdog and a
 The bounded worker uses fixed executables and typed arguments. Configuration
 service failure triggers recovery. Supervisor restart recovers pending RAM
 state. A freshly authenticated administrator can confirm after a LAN address
-change. The existing Argon2id login and 900-second absolute sessions apply.
+change. The existing Argon2id login and absolute sessions of 15, 30 or 60 minutes apply.
 
 Every confirmed configuration disappears on reboot. The image's configuration
 returns after power loss. Persistent storage and production reboot-durability
@@ -126,7 +126,7 @@ Enter the new management password twice at the prompt (12–256 UTF-8 bytes).
 Do not pass it through argv, environment variables, shell history or a file.
 There is no built-in/default web password and SSH credentials are not reused.
 
-Open `https://<router-LAN-IPv4>:8443`. Verify the per-boot certificate's SHA-256
+Open `https://<router-LAN-IPv4>/`. Verify the per-boot certificate's SHA-256
 fingerprint against the trusted console/SSH result before entering a password.
 The certificate is self-signed; it is not production trust enrollment. Its
 test validity range accommodates an unsynchronized router clock; session and

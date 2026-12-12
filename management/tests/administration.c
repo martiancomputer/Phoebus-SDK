@@ -193,6 +193,18 @@ int main(void) {
   assert(strstr(response,"\"status\":\"running\""));
   test_file("/etc/hostname", "original-router\n");
   test_file("/etc/phoebus/gpio.conf", "[general]\nbrightness = 255\n");
+  struct json recovery=parsed("{\"seconds\":600}");
+  assert(!recovery_prepare(&recovery,0,"router","/transaction"));
+  assert(!recovery_apply("router","/transaction",false)&&confirmation_seconds()==600);
+  assert(!recovery_apply("router","/transaction",true)&&confirmation_seconds()==90);
+  recovery=parsed("{\"seconds\":1}");
+  assert(recovery_prepare(&recovery,0,"router","/transaction"));
+  recovery=parsed("{\"seconds\":601}");
+  assert(recovery_prepare(&recovery,0,"router","/transaction"));
+  recovery=parsed("{\"seconds\":0}");
+  assert(!recovery_prepare(&recovery,0,"router","/transaction"));
+  assert(!recovery_apply("router","/transaction",false)&&confirmation_seconds()==0);
+  assert(!recovery_apply("router","/transaction",true)&&confirmation_seconds()==90);
   system_test("/transaction");
   led_test("/transaction");
   key_test();

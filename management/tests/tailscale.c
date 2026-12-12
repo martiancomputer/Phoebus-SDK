@@ -52,7 +52,22 @@ int main(int argc,char **argv) {
   assert(!tailscale_exit_matches("192.0.2.99"));
   char transaction[768];path_name(transaction,sizeof(transaction),"/transaction");
   assert(!mkdir(transaction,0700));
-  const char *params="{\"enabled\":true,\"advertiseHome\":true,\"acceptRoutes\":true,"
+  const char *params="{\"enabled\":true,\"advertiseHome\":false,\"advertiseExit\":false,"
+      "\"acceptRoutes\":false,\"exitNode\":\"\",\"allowLanAccess\":false,\"shieldsUp\":false}";
+  assert(!json_parse(&json,params,strlen(params)));
+  assert(!adapter->prepare(&json,0,"router","/transaction"));
+  assert(!adapter->apply("router","/transaction",false));
+  assert(adapter->read("router",output,sizeof(output))>0);
+  assert(strstr(output,"\"shieldsUp\":false") && strstr(output,"\"advertiseExit\":false"));
+  assert(!adapter->apply("router","/transaction",true));
+  params="{\"enabled\":true,\"advertiseHome\":true,\"advertiseExit\":false,"
+      "\"acceptRoutes\":false,\"exitNode\":\"\",\"allowLanAccess\":false,\"shieldsUp\":true}";
+  assert(!json_parse(&json,params,strlen(params)));
+  assert(!adapter->prepare(&json,0,"router","/transaction"));
+  assert(!adapter->apply("router","/transaction",false));
+  assert(adapter->read("router",output,sizeof(output))>0 && strstr(output,"\"shieldsUp\":true"));
+  assert(!adapter->apply("router","/transaction",true));
+  params="{\"enabled\":true,\"advertiseHome\":true,\"acceptRoutes\":true,"
       "\"exitNode\":\"192.0.2.8\",\"allowLanAccess\":true}";
   assert(!json_parse(&json,params,strlen(params)));
   assert(!adapter->prepare(&json,0,"router","/transaction"));

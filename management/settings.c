@@ -400,7 +400,24 @@ static int offload_mode(void) {
              ? value[0] - '0'
              : -2;
 }
+/* Read the stable adapter state without depending on the network adapter's
+ * command implementation; policy-only callers also use this enforcement. */
+static int sqm_active(void) {
+  char state[1024]; struct json json; bool enabled;
+  int n=settings_read_file(RUNTIME "/mgmtd/network-sqm.json",state,sizeof(state));
+  if (n<0) return errno==ENOENT ? 0 : -1;
+  if (json_parse(&json,state,(size_t)n) || settings_boolean(&json,0,"enabled",&enabled)) return -1;
+  return enabled;
+}
+static int sqm_restore_mode(int fallback) {
+  char mode[8]; int n=settings_read_file(RUNTIME "/mgmtd/network-sqm-offload",mode,sizeof(mode));
+  if (n<0 && errno==ENOENT) return fallback;
+  return n==2 && mode[0]>='0' && mode[0]<='5' && mode[1]=='\n' ? mode[0]-'0' : -2;
+}
 static int offload_set(int mode) {
+  int sqm = sqm_active();
+  if (sqm < 0) return -1;
+  if (sqm && mode >= 0) mode = 4;
   if (mode < 0)
     return mode == -1 ? 0 : -1;
   int fd = fixed_open("/proc/fc/ctrl/hwnat", O_WRONLY, 0);
@@ -427,6 +444,7 @@ static int accelerator_prepare(const struct json *json, int params,
   char previous[32], candidate[32];
   if (strcmp(target, "router") || json_keys(json, params, keys, 1) ||
       settings_integer(json, params, "mode", 0, 4, &mode) ||
+      (sqm_active() != 0 && mode != 4) ||
       accelerator_read(target, previous, sizeof previous) < 0)
     return -1;
   int size = snprintf(candidate, sizeof candidate, "{\"mode\":%u}", mode);
@@ -661,7 +679,21 @@ static int launch_worker(bool rollback) {
  */
 static int resume_confirmed_offload(void) {
   if (!strcmp(transaction.component, "accelerator")) return 0;
-  return offload_set(transaction.previous_offload);
+  int mode = transaction.previous_offload;
+  if (!strcmp(transaction.component, "sqm") && sqm_active() == 0) {
+    /* Only a transition out of active shaping owns the pre-SQM mode.
+     * A later edit while disabled must keep the current administrator mode. */
+    char prior[1024];
+    struct json json;
+    bool was_enabled;
+    int n = settings_get(SETTINGS_DIRECTORY, "network-old-sqm", prior, sizeof(prior));
+    if (n < 0 || json_parse(&json, prior, (size_t)n) ||
+        settings_boolean(&json, 0, "enabled", &was_enabled))
+      return -1;
+    if (was_enabled)
+      mode = sqm_restore_mode(mode);
+  }
+  return offload_set(mode);
 }
 static void begin_rollback(void) {
   transaction.phase = SETTINGS_REVERTING;
@@ -672,6 +704,40 @@ static void begin_rollback(void) {
     healthy = false;
     (void)save_journal();
   }
+}
+/* Manual and automatic confirmation share the exact same durable commit. */
+static const char *commit_applied_settings(void) {
+  if (resume_confirmed_offload()) {
+    begin_rollback();
+    return "offload_restore_failed";
+  }
+  char replay_path[256];
+  snprintf(replay_path, sizeof(replay_path), RUNTIME "/mgmtd/restore-%s-%s.json",
+           transaction.component, transaction.target);
+  char replay_params[SETTINGS_FILE_MAX];
+  int replay_length = settings_get(SETTINGS_DIRECTORY, "restore-params",
+                                   replay_params, sizeof(replay_params));
+  int replay_error = replay_length < 0 || platform_write(replay_path,
+          replay_params, (size_t)replay_length, 0600);
+  explicit_bzero(replay_params, sizeof(replay_params));
+  transaction.phase = SETTINGS_CONFIRMING;
+  transaction.deadline = 0;
+  int commit_result = replay_error || save_journal() ? -1 :
+      commit_confirmed_settings("settings-commit-id", transaction.transaction_id);
+  if (commit_result == -2) {
+    healthy = false;
+    return "durability_uncertain";
+  } else if (commit_result) {
+    begin_rollback();
+    return "confirmation_failed";
+  } else {
+    transaction.phase = SETTINGS_COMMITTED;
+    (void)save_journal();
+  }
+  return NULL;
+}
+static unsigned settings_window(const char *component) {
+  return !strcmp(component,"recovery") ? MGMT_CONFIRM_SECONDS : confirmation_seconds();
 }
 bool settings_reaped(pid_t pid, int status) {
   if (!worker_pid || pid != worker_pid)
@@ -703,8 +769,14 @@ bool settings_reaped(pid_t pid, int status) {
     if (!success)
       begin_rollback();
     else {
+      /* A change to the safety policy must itself be explicitly confirmed. */
+      unsigned seconds = settings_window(transaction.component);
       transaction.phase = SETTINGS_PENDING;
-      transaction.deadline = boottime_ms() + MGMT_CONFIRM_SECONDS * 1000u;
+      if (!seconds) {
+        (void)commit_applied_settings();
+        return true;
+      }
+      transaction.deadline = boottime_ms() + seconds * 1000u;
       if (save_journal())
         begin_rollback();
     }
@@ -860,13 +932,6 @@ void settings_request(int fd, enum role role, const struct request *request) {
   const char *error = NULL;
   char validation_error[48];
   int data = json_get(&request->json, request->payload, "data");
-  if (apply &&
-      expiry <
-          boottime_ms() + (MGMT_APPLY_SECONDS + MGMT_CONFIRM_SECONDS) * 1000u) {
-    code = 409;
-    error = "session_near_expiry_login_again";
-    goto finish;
-  }
   if (status) {
     if (json_keys(&request->json, data, NULL, 0)) {
       code = 400;
@@ -895,6 +960,12 @@ void settings_request(int fd, enum role role, const struct request *request) {
       error = "unsupported_component";
       goto finish;
     }
+    unsigned window = settings_window(component);
+    if (apply && expiry < boottime_ms() + (MGMT_APPLY_SECONDS + window) * 1000u) {
+      code = 409;
+      error = "session_near_expiry_login_again";
+      goto finish;
+    }
     if (revision(adapter, target, current_revision, config, sizeof(config)) <
         0) {
       code = 503;
@@ -916,7 +987,7 @@ void settings_request(int fd, enum role role, const struct request *request) {
       buffer_string(&buffer, target);
       buffer_printf(&buffer, ",\"revision\":");
       buffer_string(&buffer, current_revision);
-      buffer_printf(&buffer, ",\"config\":%s,\"transaction\":%s}", config,
+      buffer_printf(&buffer, ",\"confirm_seconds\":%u,\"config\":%s,\"transaction\":%s}", window, config,
                     state);
       if (buffer.failed) {
         code = 500;
@@ -1094,37 +1165,8 @@ void settings_request(int fd, enum role role, const struct request *request) {
         error = "confirmation_not_ready_or_expired";
         goto finish;
       }
-      if (resume_confirmed_offload()) {
-        begin_rollback();
-        code = 503;
-        error = "offload_restore_failed";
-        goto finish;
-      }
-      char replay_path[256];
-      snprintf(replay_path, sizeof(replay_path), RUNTIME "/mgmtd/restore-%s-%s.json",
-               transaction.component, transaction.target);
-      char replay_params[SETTINGS_FILE_MAX];
-      int replay_length = settings_get(SETTINGS_DIRECTORY, "restore-params",
-                                       replay_params, sizeof(replay_params));
-      int replay_error = replay_length < 0 || platform_write(replay_path,
-              replay_params, (size_t)replay_length, 0600);
-      explicit_bzero(replay_params, sizeof(replay_params));
-      transaction.phase = SETTINGS_CONFIRMING;
-      transaction.deadline = 0;
-      int commit_result = replay_error || save_journal() ? -1 :
-          commit_confirmed_settings("settings-commit-id", transaction.transaction_id);
-      if (commit_result == -2) {
-        healthy = false;
-        code = 503;
-        error = "durability_uncertain";
-      } else if (commit_result) {
-        begin_rollback();
-        code = 503;
-        error = "confirmation_failed";
-      } else {
-        transaction.phase = SETTINGS_COMMITTED;
-        (void)save_journal();
-      }
+      error = commit_applied_settings();
+      if (error) code = 503;
     } else {
       if (transaction.phase == SETTINGS_REVERTED)
         goto finish;
@@ -1280,6 +1322,28 @@ int settings_boot_restore(void) {
   else if (mode_length >= 0 || errno != ENOENT) return -1;
   explicit_bzero(parameters, sizeof(parameters));
   if (saved_mode >= 0 && offload_set(saved_mode)) return -1;
+  /* A saved tuning preference must never prevent WAN or SSH recovery.
+   * Turbo is always a one-boot opt-in. Replay only the ordinary policy. */
+  length=settings_read_file(RUNTIME "/mgmtd/restore-performance-router.json",
+                            parameters,sizeof(parameters));
+  if(length>0){
+    struct json json;
+    bool boost;
+    const char *dir=RUNTIME "/mgmtd/boot-performance";
+    char full[768];path_name(full,sizeof(full),dir);
+    const struct settings_adapter *cpu=find_adapter("performance");
+    if(json_parse(&json,parameters,(size_t)length)||
+       settings_boolean(&json,0,"boost",&boost)||!cpu)
+      safe_log("boot","performance-invalid",422,0);
+    else if(!boost){
+      if((mkdir(full,0700)&&errno!=EEXIST)||cpu->prepare(&json,0,"router",dir))
+        safe_log("boot","performance-unavailable",503,0);
+      else if(cpu->apply("router",dir,false)){
+        int failed=cpu->apply("router",dir,true);
+        safe_log("boot","performance-restore",failed?500:409,0);
+      }
+    }
+  }
   mgmt_boot_restore = false;
   return 0;
 }

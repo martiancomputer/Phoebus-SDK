@@ -20,13 +20,20 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "access.h"
+#include "admission.h"
 struct session {
+  char source[INET6_ADDRSTRLEN], id[17];
+  uint64_t seen;
+  bool tailnet;
   bool used;
   unsigned char digest[32];
   uint64_t created, expires;
   time_t wall;
 };
 struct login_job {
+  char source[INET6_ADDRSTRLEN];
+  bool tailnet;
   bool used, generate, cancelled, timed_out, has_result, password_change;
   unsigned char next_password[MGMT_PASSWORD_MAX];
   uint32_t next_length;
@@ -187,7 +194,7 @@ static int session_find(struct authentication *a, const char *token) {
   int found = -1;
   for (unsigned i = 0; i < MGMT_SESSIONS; i++)
     if (a->sessions[i].used) {
-      if (now >= a->sessions[i].expires) {
+      if (now >= a->sessions[i].expires || guard_blocked(a->sessions[i].source) || (a->sessions[i].tailnet&&!web_policy_read().tailnet)) {
         explicit_bzero(&a->sessions[i], sizeof(a->sessions[i]));
         continue;
       }
@@ -218,7 +225,7 @@ static int session_result(struct authentication *a, int index,
   char csrf[65], issued[40], expires[40];
   csrf_token(a, s, csrf);
   timestamp(s->wall, issued, sizeof(issued));
-  timestamp(s->wall + MGMT_SESSION_SECONDS, expires, sizeof(expires));
+  timestamp(s->wall + (time_t)((s->expires-s->created)/1000), expires, sizeof(expires));
   uint64_t now = boottime_ms(),
            left = now < s->expires ? (s->expires - now + 999) / 1000 : 0;
   struct buffer b;
@@ -229,6 +236,8 @@ static int session_result(struct authentication *a, int index,
                 "boottime_ms\":%llu,\"csrf_token\":\"%s\"",
                 issued, expires, (unsigned long long)left,
                 (unsigned long long)s->expires, csrf);
+  buffer_printf(&b,",\"source\":");
+  buffer_string(&b,s->source);
   if (token)
     buffer_printf(&b, ",\"token\":\"%s\"", token);
   buffer_printf(&b, "}");
@@ -267,6 +276,8 @@ static void finish_job(struct authentication *a, struct login_job *j) {
     return;
   }
   if (!j->output.ok) {
+    guard_event("failure",j->source);
+    if (!mgmt_test) syslog(LOG_AUTH|LOG_WARNING,"router-event web-failure %s admin argon2id - %s",j->source,j->tailnet?"Tailscale":"LAN");
     safe_log_request("authd", j->id, "invalid_credentials", 401,
                      boottime_ms() - j->started);
     reply_send(fd, j->id, 401, "invalid_credentials", NULL);
@@ -284,12 +295,18 @@ static void finish_job(struct authentication *a, struct login_job *j) {
     return;
   }
   int slot = -1;
+  struct web_policy policy=web_policy_read();
   uint64_t now = boottime_ms();
+  if ((j->tailnet && !policy.tailnet) || guard_blocked(j->source)) {
+    reply_send(fd,j->id,403,"network_denied",NULL);
+    return;
+  }
   for (unsigned i = 0; i < MGMT_SESSIONS; i++)
     if (!a->sessions[i].used || now >= a->sessions[i].expires) {
       slot = (int)i;
       break;
     }
+  if(policy.sessions==1) slot=0;
   if (slot < 0) {
     reply_send(fd, j->id, 429, "session_limit", NULL);
     return;
@@ -301,17 +318,25 @@ static void finish_job(struct authentication *a, struct login_job *j) {
     return;
   }
   hex_encode(raw, sizeof(raw), token);
+  if(policy.sessions==1) {
+    for(unsigned i=0;i<MGMT_SESSIONS;i++) {
+      if(a->sessions[i].used && !mgmt_test) syslog(LOG_AUTH|LOG_NOTICE,"router-event web-replaced %s admin argon2id - %s",a->sessions[i].source,a->sessions[i].tailnet?"Tailscale":"LAN");
+      explicit_bzero(&a->sessions[i],sizeof(a->sessions[i]));
+    }
+  }
   struct session *s = &a->sessions[slot];
   *s = (struct session){.used = true,
                         .created = now,
-                        .expires = now + MGMT_SESSION_SECONDS * 1000u,
+                        .expires = now + policy.seconds * 1000u,.seen=now,.tailnet=j->tailnet,
                         .wall = time(NULL)};
   SHA256(raw, sizeof(raw), s->digest);
+  hex_encode(s->digest,8,s->id);
+  strcpy(s->source,j->source);
   explicit_bzero(raw, sizeof(raw));
   if (session_result(a, slot, token, result, sizeof(result)))
     reply_send(fd, j->id, 500, "internal_error", NULL);
   else {
-    if (!mgmt_test) syslog(LOG_AUTH | LOG_INFO, "router-event login");
+    if (!mgmt_test) syslog(LOG_AUTH | LOG_INFO, "router-event login %s admin argon2id - %s",s->source,s->tailnet?"Tailscale":"LAN");
     size_t len = strlen(result);
     snprintf(result + len - 1, sizeof(result) - len + 1,
              ",\"queue_wait_ms\":%llu,\"kdf_execution_ms\":%llu}",
@@ -442,7 +467,7 @@ static void admit(struct authentication *a, unsigned client, struct request *r,
                   bool generate) {
   const char *const login_keys[] = {"password", "source"};
   const char *const bootstrap_keys[] = {"password"};
-  char password[MGMT_PASSWORD_MAX + 1], source[INET6_ADDRSTRLEN];
+  char password[MGMT_PASSWORD_MAX + 1], source[64];
   uint64_t now = boottime_ms();
   int fd = a->clients[client].fd;
   if (json_keys(&r->json, r->payload, generate ? bootstrap_keys : login_keys,
@@ -460,7 +485,7 @@ static void admit(struct authentication *a, unsigned client, struct request *r,
   if (!generate &&
       (json_string(&r->json, json_get(&r->json, r->payload, "source"), source,
                    sizeof(source)) <= 0 ||
-       !allow_source(a, source, now))) {
+       guard_blocked(source+(!strncmp(source,"ts/",3)?3:0)) || !allow_source(a, source+(!strncmp(source,"ts/",3)?3:0), now))) {
     explicit_bzero(password, sizeof(password));
     reply_send(fd, r->id, 429, "rate_limited", NULL);
     return;
@@ -482,6 +507,10 @@ static void admit(struct authentication *a, unsigned client, struct request *r,
                           .admitted = now,
                           .deadline = now + MGMT_QUEUE_SECONDS * 1000u,
                           .generation = a->clients[client].generation};
+  if(!generate) {
+    j->tailnet=!strncmp(source,"ts/",3);
+    snprintf(j->source,sizeof(j->source),"%.45s",source+(j->tailnet?3:0));
+  }
   snprintf(j->id, sizeof(j->id), "%s", r->id);
   j->input.magic = 0x4b444631;
   j->input.version = 1;
@@ -578,13 +607,34 @@ password_done:
       admit(a, i, &r, false);
     return;
   }
+  if (role == SUPERVISOR && !strcmp(r.op,"session.quarantine")) {
+    char ip[INET6_ADDRSTRLEN];
+    unsigned char raw[16];
+    const char *const keys[]={"source"};
+    if(json_keys(&r.json,r.payload,keys,1) ||
+       json_string(&r.json,json_get(&r.json,r.payload,"source"),ip,sizeof(ip))<=0 ||
+       inet_pton(strchr(ip,':')?AF_INET6:AF_INET,ip,raw)!=1) {
+      reply_send(fd,r.id,400,"invalid_source",NULL);
+      return;
+    }
+    for(unsigned k=0;k<MGMT_SESSIONS;k++){
+      struct session *s=&a->sessions[k];
+      if(!s->used || strcmp(s->source,ip))continue;
+      if(!mgmt_test)syslog(LOG_AUTH|LOG_NOTICE,"router-event web-revoked %s admin quarantine - %s",ip,s->tailnet?"Tailscale":"LAN");
+      explicit_bzero(s,sizeof(*s));
+    }
+    reply_send(fd,r.id,200,NULL,"{}");
+    state_report(a);
+    return;
+  }
   if (role != WEB && role != CONFIG && role != ADMIN &&
       !(role == SUPERVISOR && (!strcmp(r.op,"session.authorize") ||
                               !strcmp(r.op,"session.validate")))) {
     reply_send(fd, r.id, 403, "forbidden", NULL);
     return;
   }
-  bool mutating =
+  bool manage=role==WEB && !strcmp(r.op,"auth.sessions");
+  bool mutating = manage ||
       !strcmp(r.op, "session.authorize") || !strcmp(r.op, "auth.logout");
   if (strcmp(r.op, "session.validate") && strcmp(r.op, "auth.session") &&
       !mutating) {
@@ -592,10 +642,10 @@ password_done:
     return;
   }
   const char *const read_keys[] = {"token"};
-  const char *const mutate_keys[] = {"token", "csrf"};
+  const char *const mutate_keys[] = {"token", "csrf","action","id"};
   char token[65], csrf[65], expected[65], result[768];
   if (json_keys(&r.json, r.payload, mutating ? mutate_keys : read_keys,
-                mutating ? 2 : 1) ||
+                manage ? 4 : mutating ? 2 : 1) ||
       json_string(&r.json, json_get(&r.json, r.payload, "token"), token,
                   sizeof(token)) != 64) {
     reply_send(fd, r.id, 401, "invalid_session", NULL);
@@ -620,7 +670,36 @@ password_done:
     explicit_bzero(expected, sizeof(expected));
     explicit_bzero(csrf, sizeof(csrf));
   }
+  a->sessions[slot].seen=boottime_ms();
+  if (manage) {
+    char action[16],id[20],body[2048];
+    if (json_string(&r.json,json_get(&r.json,r.payload,"action"),action,sizeof(action))<=0 ||
+        json_string(&r.json,json_get(&r.json,r.payload,"id"),id,sizeof(id))<0 ||
+        (strcmp(action,"list")&&strcmp(action,"others")&&strcmp(action,"all")&&strcmp(action,"end"))) {
+      reply_send(fd,r.id,400,"invalid_request",NULL);return;
+    }
+    struct buffer b;buffer_init(&b,body,sizeof(body));
+    buffer_printf(&b,"{\"sessions\":[");
+    unsigned count=0;
+    for(int k=0;k<MGMT_SESSIONS;k++){
+      struct session *s=&a->sessions[k];
+      if(!s->used)continue;
+      if(!strcmp(action,"all") || (!strcmp(action,"others")&&k!=slot) ||
+         (!strcmp(action,"end")&&!strcmp(id,s->id))) {
+        if(!mgmt_test)syslog(LOG_AUTH|LOG_NOTICE,"router-event web-revoked %s admin argon2id - %s",s->source,s->tailnet?"Tailscale":"LAN");
+        explicit_bzero(s,sizeof(*s));continue;
+      }
+      buffer_printf(&b,"%s{\"id\":\"%s\",\"current\":%s,\"source\":",count++?",":"",s->id,k==slot?"true":"false");
+      buffer_string(&b,s->source);
+      buffer_printf(&b,",\"network\":\"%s\",\"started\":%lld,\"activity\":%lld,\"expires\":%lld}",
+        s->tailnet?"Tailscale":"LAN",(long long)s->wall,(long long)s->wall+(s->seen-s->created)/1000LL,
+        (long long)s->wall+(s->expires-s->created)/1000LL);
+    }
+    buffer_printf(&b,"]}");
+    reply_send(fd,r.id,200,NULL,body); state_report(a);return;
+  }
   if (!strcmp(r.op, "auth.logout")) {
+    if(!mgmt_test)syslog(LOG_AUTH|LOG_NOTICE,"router-event web-logout %s admin argon2id - %s",a->sessions[slot].source,a->sessions[slot].tailnet?"Tailscale":"LAN");
     explicit_bzero(&a->sessions[slot], sizeof(a->sessions[slot]));
     reply_send(fd, r.id, 204, NULL, "{}");
     state_report(a);
@@ -784,6 +863,7 @@ int authd_main(void) {
     bool expired = false;
     for (unsigned i = 0; i < MGMT_SESSIONS; i++)
       if (a.sessions[i].used && now >= a.sessions[i].expires) {
+        if(!mgmt_test)syslog(LOG_AUTH|LOG_NOTICE,"router-event web-expired %s admin argon2id - %s",a.sessions[i].source,a.sessions[i].tailnet?"Tailscale":"LAN");
         explicit_bzero(&a.sessions[i], sizeof(a.sessions[i]));
         expired = true;
       }

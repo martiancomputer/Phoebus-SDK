@@ -13,7 +13,7 @@
 int rpk_run_service(const char *, char *, unsigned);
 static void usage(void) {
   puts("XPKG package manager\n  xpkg -S[e] [--preview] PACKAGE...\n  "
-       "rpk -Syu | -Sy | -Ss [SEARCH]\n  xpkg -U [--ephemeral] [--preview] "
+       "xpkg -Syu | -Sy | -Ss [SEARCH]\n  xpkg catalog [OFFSET]\n  xpkg -U [--ephemeral] [--preview] "
        "FILE...\n  xpkg -Q | -Qi NAME | -Qo PATH | -Qk NAME\n  xpkg -Rns "
        "[--preview] NAME...\n  xpkg rollback\n  xpkg repo HTTP_URL\n  xpkg trust update AUTHORIZATION SIGNATURE\n  xpkg "
        "firmware status | firmware download BASEURL | firmware install STAGEDDIR [--reboot]\nInstalled packages and trust state persist when "
@@ -60,6 +60,10 @@ int main(int argc, char **argv) {
           rc = -1;
       }
     }
+  } else if (!strcmp(argv[1],"catalog") && (argc==2 || argc==3)) {
+    const char *start = argc==2 ? "0" : argv[2];
+    if (*start && strlen(start)<=3 && strspn(start,"0123456789")==strlen(start))
+      rc = rpk_catalog((unsigned)strtoul(start,NULL,10), error, sizeof error);
   } else if (!strncmp(argv[1], "-Q", 2))
     rc = rpk_query(argc - 1, argv + 1, error, sizeof error);
   else if (!strcmp(argv[1], "rollback") && argc == 2)

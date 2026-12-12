@@ -183,6 +183,8 @@ int platform_write(const char *path, const void *data, size_t length,
   return result;
 }
 
+static char access_ip[64];
+const char *access_source(void) { return access_ip; }
 unsigned platform_authorize_until(const struct request *r, bool mutation,
                                   char session[65], uint64_t *expiry) {
   if (expiry)
@@ -218,9 +220,12 @@ unsigned platform_authorize_until(const struct request *r, bool mutation,
     uint64_t end = 0;
     if (json_uint(&j, json_get(&j, result, "expires_boottime_ms"), &end) ||
         end <= boottime_ms() ||
-        end - boottime_ms() > MGMT_SESSION_SECONDS * 1000u)
+        end - boottime_ms() > MGMT_SESSION_MAX_SECONDS * 1000u)
       code = 401;
     else {
+      access_ip[0]=0;
+      if (json_string(&j,json_get(&j,result,"source"),access_ip,sizeof(access_ip))<0)
+        access_ip[0]=0;
       strcpy(session, token);
       if (expiry)
         *expiry = end;
@@ -278,7 +283,7 @@ void platform_request(int fd, enum role role, const struct request *r) {
     return;
   }
   int params = json_get(&r->json, r->payload, "data");
-  char output[8192];
+  char output[MGMT_IPC_MAX-512];
   int result = -1;
   if (!strncmp(r->op, "terminal.", 9)) {
     if (expires > boottime_ms())

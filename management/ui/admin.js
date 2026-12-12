@@ -20,9 +20,9 @@ let nextId=600,pending=null,confirming=null,globalModal=false;
 let diagnosticOutput='Select a tool and target. Output appears here after the bounded diagnostic completes.';
 const tabs=[['dashboard','d','Dashboard','System monitor'],['wifi','w','Wi-Fi','Wi-Fi zones'],['devices','c','Devices','Clients and rules'],['network','n','Network','Advanced network'],['administration','a','Administration','SSH, WebShell, services'],['diagnostics','x','Diagnostics','Tools and logs']];
 const subtabs={
- network:[['zones','Zones / VLANs'],['wan','WAN / LAN'],['dns','DHCP / DNS'],['firewall','Firewall / NAT'],['policies','Device Rules'],['wireless','Radio Advanced'],['routing','Routes / IPv6'],['wireguard','WireGuard'],['tailscale','Tailscale'],['sqm','Traffic / SQM'],['hardware','Switch / rtk_fc']],
+ network:[['zones','Zones / VLANs'],['wan','WAN / LAN'],['dns','DHCP / DNS'],['adguard','AdGuard Home'],['firewall','Firewall / NAT'],['policies','Device Rules'],['wireless','Radio Advanced'],['routing','Routes / IPv6'],['wireguard','WireGuard'],['tailscale','Tailscale'],['sqm','Traffic / SQM'],['performance','Performance'],['hardware','Switch / rtk_fc']],
  administration:[['access','Access / SSH'],['shell','WebShell'],['services','Services'],['leds','GPIO / LEDs'],['system','System / Backup']],
- diagnostics:[['tools','Tools'],['ports','Ports / PHY'],['pon','PON / Optics'],['logs','Logs']]
+ diagnostics:[['tools','Tools'],['ports','Ports / PHY'],['logs','Logs']]
 };
 const frame=(name,meta,cls,content)=>`<section class="panel ${cls||''}"><div class="panel-tab">${esc(name)}<span class="square"> ┐</span></div>${meta?`<div class="meta-top">${meta}</div>`:''}${content}</section>`;
 const kv=(key,value)=>`<div class="tui-kv"><span class="key">${esc(key)}</span><span class="value">${value}</span></div>`;
@@ -79,7 +79,7 @@ function devicesPage(){if(!model.clients.length)return `<div class="admin-grid">
 ${frame('selected / '+c.name,zoneBadge(c.zone),'span-6 tall',`${kv('IPv4',esc(c.ip))}${kv('MAC',esc(c.mac))}${kv('Medium',esc(c.medium))}${kv('Signal',esc(c.signal||'n/a'))}${kv('RX / TX',esc(c.rx)+' / '+esc(c.tx))}${kv('Reservation',configurations.has(configKey('reserve',c.mac))?(c.reserved?'Reserved':'Dynamic address'):'Reading configuration')}${kv('Traffic state',c.current===true?'Connected':c.current===false?'Cached identity':'No active link observation')}<div class="form-actions">${btn(c.blocked?'Unblock':'Block device','client-block',c.id,c.blocked?'':'negative')}${btn(c.reserved?'Remove reservation':'Reserve IP','client-reserve',c.id)}</div>`)}
 ${frame('device policy',`${rules.length} device-specific rules`,'span-6 tall',`${kv('Device block',configurations.has(configKey('deviceblock',c.mac))?(c.blocked?'Blocked':'No device block'):'Reading configuration')}${kv('Zone Internet',esc(zonePolicy(c.zone)))}${kv('Cross-zone access','Explicit client links only')}${kv('Custom rules',String(rules.length))}${kv('Domain matching','DNS-backed IP sets')}${kv('VPN egress',esc(routeName(c.id)))}<div class="form-actions">${btn('Edit inbound / outbound','device-policy',c.id)} ${btn('VPN routing','device-vpn',c.id)} ${btn('Rules engine','goto-rules',c.id)}</div>`)}</div>`;}
 function sectionPanel(content){return `<div class="page-stack">${content}</div>`;}
-function networkPage(){const top=submenu('network');const body={zones:zonesPage,wan:wanPage,dns:dnsPage,firewall:firewallPage,policies:policiesPage,wireless:radioPage,routing:routingPage,wireguard:wireguardPage,tailscale:tailscalePage,sqm:sqmPage,hardware:hardwarePage}[sub.network]();return top+body;}
+function networkPage(){const top=submenu('network');const body={zones:zonesPage,wan:wanPage,dns:dnsPage,adguard:adguardPage,firewall:firewallPage,policies:policiesPage,wireless:radioPage,routing:routingPage,wireguard:wireguardPage,tailscale:tailscalePage,sqm:sqmPage,performance:performancePage,hardware:hardwarePage}[sub.network]();return top+body;}
 function zonesPage(){return `<div class="admin-grid"> ${frame('LAN / physical ports','live netdev observations','span-6 tall',`${kv('Bridge',esc(window.management.snapshot?.interfaces?.find(x=>x.id==='lan')?.name||'unavailable'))}${kv('Home VLAN',esc(model.zones.home.vlan))}${kv('IoT VLAN',esc(model.zones.iot.vlan))}${kv('Guest VLAN',esc(model.zones.guest.vlan))}${portTable()}`)}${frame('segmentation / 802.1Q','native bridge and policy configuration','span-12 medium',`<div class="mini-zone-grid">${ZONE_ORDER.map(z=>{const x=model.zones[z];return `<div class="mini-zone zone-${z}"><div class="zone-heading"><strong>${esc(x.name)}</strong>${zoneBadge(z)}</div>${kv('VLAN',String(x.vlan))}${kv('Subnet',esc(x.subnet))}${kv('Gateway',esc(x.gateway))}${kv('Wi-Fi BSS',[x.enabled&&x.band2?'2.4 GHz':'',x.enabled&&x.band5?'5 GHz':''].filter(Boolean).join(' + ')||'disabled')}${btn('Edit network zone','edit-zone',z)}</div>`}).join('')}</div>`)}
 ${frame('Cross-zone policy','Reviewed exceptions','span-8 medium',policyOverview())}
 ${frame('security invariants','always-on policy','span-4 medium',`${kv('Home LAN server','protected by zone policy')}${kv('Restricted DNS','forced for IoT')}${kv('IoT default outbound',pill('warn','DENY'))}${kv('Guest default inbound',pill('off','DENY'))}${kv('Flow offload','restricted until verified')}${btn('Edit device policies','goto-rules','camera')}`)}</div>`;}
@@ -122,7 +122,7 @@ function wanPage(){
  const bridge=interfaces.find(item=>item.id==='lan')?.name||'unavailable';
  return `<div class="admin-grid">${frame('WAN / '+wan,'kernel netdev observation','span-6 tall',form('wan',sel('wanMode','WAN addressing',[['dhcp','DHCP client'],['static','Static IPv4'],['pppoe','PPPoE (if supported)']],n.wanMode)+inp('wanVlan','WAN 802.1Q VLAN (optional)',n.wanVlan,'number','min="1" max="4094" placeholder="untagged"')+inp('wanMtu','MTU',n.wanMtu,'number','min="576" max="9000" required')+inp('wanAddress','Static IPv4 / CIDR',n.wanAddress)+inp('wanGateway','Default gateway',n.wanGateway)+inp('pppoeUsername','PPPoE username',n.pppoeUsername||'','text','maxlength=128 autocomplete=off')+inp('pppoePassword','PPPoE password (blank keeps existing)','','password','maxlength=128 autocomplete=new-password')))}
 
- ${frame('networking capabilities','Linux + vendor adapter','span-12 compact',`<div class="two-metrics">${stat('WAN interface',esc(wan),'observed interface')}${stat('Bridge',esc(bridge),'observed LAN bridge')}${stat('NAT','rtk_fc','offload must honor policy')}${stat('Rollback','90 seconds','for disruptive changes')}</div>`)}</div>`;
+ ${frame('networking capabilities','Linux + vendor adapter','span-12 compact',`<div class="two-metrics">${stat('WAN interface',esc(wan),'observed interface')}${stat('Bridge',esc(bridge),'observed LAN bridge')}${stat('NAT','rtk_fc','offload must honor policy')}${stat('Rollback','System','confirmation settings')}</div>`)}</div>`;
 }
 function dnsPage(){const n=model.network;return `<div class="admin-grid">${frame('local resolver / upstreams','DNS resolution service','span-6 tall',form('dns',inp('dns1','Primary upstream',n.dns1,'text','placeholder=Automatic')+inp('dns2','Secondary upstream',n.dns2,'text','placeholder=Automatic')+chk('forceIoTDns','Force IoT DNS through router',n.forceIoTDns)+chk('forceGuestDns','Force Guest DNS through router',n.forceGuestDns))+'')}
 ${frame('per-zone DHCP',pill('on','three separate scopes'),'span-6 tall',ZONE_ORDER.map(z=>{const x=model.zones[z];return `<div class="strip"><div><strong>${esc(x.name)}</strong><small class="dim"> · VLAN ${x.vlan}</small><div class="mono-small">${esc(x.dhcpStart)} - ${esc(x.dhcpEnd)}</div></div>${btn('Edit scope','edit-zone',z)}</div>`}).join(''))}
@@ -141,7 +141,7 @@ function radioStatus(id){
  const r=model.radios[id];
  const enabled=r.running===true?'Enabled':r.running===false?'Stopped':'No hostapd response';
  const standards=[[r.ht,'802.11n'],[r.vht,'802.11ac'],[r.he,'802.11ax']].filter(([flag])=>flag===1).map(([,name])=>name).join(' + ');
- return kv('AP state',esc(enabled))+kv('Operating channel',observed(r.operatingChannel||null))+
+ return kv('AP state',esc(enabled))+kv('Spatial capability',r.txChains&&r.rxChains?esc(r.txChains+' TX / '+r.rxChains+' RX chains'):'Unavailable from running driver')+kv('Operating channel',observed(r.operatingChannel||null))+
  kv('Frequency',Number.isFinite(r.frequencyMHz)?r.frequencyMHz+' MHz':'Unavailable')+
  kv('BSSID',observed(r.bssid))+kv('Country',observed(r.country))+
  kv('Associated stations',observed(r.stations))+kv('Enabled PHY modes',standards||'Unavailable')+
@@ -151,14 +151,23 @@ function radioStatus(id){
 }
 function radioPage(){
  const bsses=hardware().bsses||[];
- return '<div class="admin-grid">'+['r24','r5'].map((id,i)=>frame('Radio / '+(i?'5 GHz':'2.4 GHz'),'Requested settings and operating state','span-6',radioForm(id)+radioStatus(id))).join('')+
+ return '<div class="admin-grid">'+['r24','r5'].map((id,i)=>frame('Radio / '+(i?'5 GHz':'2.4 GHz'),'Requested settings and operating state','span-6',configurationErrors.has(configKey('radio',id))?'<p role="status">Radio settings could not be read. Retry configuration to refresh this band.</p>':radioForm(id)+radioStatus(id))).join('')+
  frame('BSS interfaces',bsses.length+' kernel interfaces','span-12','<div class="table-wrap"><table class="data-table"><thead><tr><th>Zone</th><th>Band</th><th>SSID configuration</th><th>Interface</th><th>BSSID</th><th>Carrier</th></tr></thead><tbody>'+
  (bsses.map(b=>'<tr><td>'+esc(b.zone)+'</td><td>'+esc(b.band)+'</td><td>'+esc(model.zones[b.zone]?.[b.band==='5 GHz'?'ssid5':'ssid2']||'Unavailable')+'</td><td>'+esc(b.interface)+'</td><td>'+observed(b.bssid)+'</td><td>'+(b.carrier===true?'Up':b.carrier===false?'Down':'Unavailable')+'</td></tr>').join('')||'<tr><td colspan="6">No BSS interfaces returned.</td></tr>')+'</tbody></table></div>')+'</div>';
 }
 
 function radioWidths(r,channel){const options=Array.isArray(r.channelOptions)?r.channelOptions:[];return [...new Set(options.filter(o=>channel==='auto'||String(o.channel)===String(channel)).flatMap(o=>Array.isArray(o.widths)?o.widths:[]))].filter(w=>[20,40,80].includes(w)).sort((a,b)=>a-b);}
 function radioChannelOptions(r){const options=(Array.isArray(r.channelOptions)?r.channelOptions:[]).map(o=>[String(o.channel),String(o.channel)+' / '+o.widths.join('/')+' MHz']);if(r.autoAvailable)options.unshift(['auto','Auto / guarded ACS']);if(!options.some(o=>o[0]===String(r.channel)))options.unshift([String(r.channel),String(r.channel)+' / current, unavailable',true]);return options;}
-function radioForm(id){const r=model.radios[id];return form('radio:'+id,chk('enabled','Radio enabled',r.enabled,id+'-enabled')+sel('channel','Channel',radioChannelOptions(r),r.channel,id+'-channel')+sel('width','Requested channel width',radioWidths(r,r.channel).map(w=>[String(w),w+' MHz']),r.width,id+'-width')+kv('Operating width',Number.isFinite(r.operatingWidth)?r.operatingWidth+' MHz':'unavailable')+sel('power','TX power scale',[['unchanged',r.txpowerPercent?'Current '+r.txpowerPercent+'% / keep':'Current power unavailable / keep setting'],['low','Low / 35%'],['medium','Medium / 70%'],['high','High / 100%'],['custom','Custom percentage']],'unchanged',id+'-power')+inp('txpowerPercent','TX power scale (%)',r.txpowerPercent||'','number','min="1" max="100" step="1"',id+'-txpowerPercent')+`<p class="cmd-note">Channels: ${esc(r.channelSource||'unavailable')}. DFS channels are not exposed by the current channel adapter. Operating channel: ${esc(r.operatingChannel||'unavailable')}.<br>BSSID: ${esc(r.bssid)}</p>`);}
+function radioFeatureControls(id){
+ const r=model.radios[id];
+ const options=[['suBeamforming','SU beamforming'],['muMimo','MU-MIMO / MU beamforming'],['ofdma','OFDMA · combined uplink / downlink'],['twt','TWT AP responder'],['airtimeFairness','Airtime fairness']];
+ return options.map(([key,label])=>{
+   if(typeof r[key]==='boolean')return chk(key,label,r[key],id+'-'+key);
+   if(key==='twt'&&r.twtResponderCapability)return kv(label,'Driver capability · read only');
+   return '';
+ }).join('');
+}
+function radioForm(id){const r=model.radios[id];return form('radio:'+id,chk('enabled','Radio enabled',r.enabled,id+'-enabled')+sel('channel','Channel',radioChannelOptions(r),r.channel,id+'-channel')+sel('width','Requested channel width',radioWidths(r,r.channel).map(w=>[String(w),w+' MHz']),r.width,id+'-width')+kv('Operating width',Number.isFinite(r.operatingWidth)?r.operatingWidth+' MHz':'unavailable')+sel('power','TX power scale',[['unchanged',r.txpowerPercent?'Current '+r.txpowerPercent+'% / keep':'Current power unavailable / keep setting'],['low','Low / 35%'],['medium','Medium / 70%'],['high','High / 100%'],['custom','Custom percentage']],'unchanged',id+'-power')+inp('txpowerPercent','TX power scale (%)',r.txpowerPercent||'','number','min="1" max="100" step="1"',id+'-txpowerPercent')+radioFeatureControls(id)+`<p class="cmd-note">Channels: ${esc(r.channelSource||'unavailable')}. DFS channels are not exposed by the current channel adapter. Operating channel: ${esc(r.operatingChannel||'unavailable')}.<br>BSSID: ${esc(r.bssid)}</p>`);}
 function routeLinks(){
   const wan=window.management.snapshot?.interfaces?.find(x=>x.id==='wan')?.name;
   return [['br0','Home bridge'],['br-iot','IoT bridge'],['br-guest','Guest bridge'],
@@ -264,15 +273,51 @@ function tailscalePage(){
       '<div class="ts-table-scroll"><table class="ts-table"><thead><tr><th>Machine</th><th>Addresses</th><th>Status</th><th>Role</th></tr></thead><tbody>'+rows+'</tbody></table><p id="tsNoMatches" hidden>No matching machines.</p></div>')+
     frame(p.id?p.name||p.ipv4:'Machine details',p.id?'Selected machine':'No peer selected','span-4',inspector)+
     frame('Router settings','Local Tailscale preferences','span-8',form('tailscale',
-      chk('enabled','Enable Tailscale',t.enabled)+chk('advertiseHome','Advertise Home subnet',t.advertiseHome)+chk('advertiseExit','Offer this router as an exit node',t.advertiseExit)+chk('acceptRoutes','Accept subnet routes',t.acceptRoutes)+sel('exitNode','Router egress',choices,t.exitNode)+chk('allowLanAccess','Retain local LAN access',t.allowLanAccess)))+
+      chk('enabled','Enable Tailscale',t.enabled)+(typeof t.shieldsUp==='boolean'?chk('shieldsUp','Block incoming tailnet connections (Shields Up)',t.shieldsUp):'')+chk('advertiseHome','Advertise Home subnet',t.advertiseHome)+chk('advertiseExit','Offer this router as an exit node',t.advertiseExit)+chk('acceptRoutes','Accept subnet routes',t.acceptRoutes)+sel('exitNode','Router egress',choices,t.exitNode)+chk('allowLanAccess','Retain local LAN access',t.allowLanAccess)))+
     frame('Routing','Tailnet approval required for advertised routes','span-4',kv('Selected exit',esc(t.exitNode||'Direct WAN'))+kv('Home subnet',t.advertiseHome?'Advertised':'Off')+kv('Exit advertisement',t.advertiseExit?'Advertised':'Off')+
-    '<p class="cmd-note">Approve advertised routes and manage machine permissions in the Tailscale admin console.</p>'+btn('Open admin console','ts-admin'))+'</div></div>';
+    (t.shieldsUp?'<p class="cmd-note">Shields Up blocks incoming pings, SSH and web access from other tailnet devices.</p>':'')+
+    '<button type="button" data-signal-page="Settings">Web and SSH access</button><p class="cmd-note">Approve advertised routes and manage machine permissions in the Tailscale admin console.</p>'+btn('Open admin console','ts-admin'))+'</div></div>';
 }
 
 function parseWireGuard(){throw Error('Import a WireGuard profile using the configuration review form.');}
-function sqmPage(){const s=model.sqm;return `<div class="admin-grid">${frame('CAKE / SQM','software traffic shaping','span-6 tall',form('sqm',chk('enabled','Enable SQM',s.enabled)+sel('algorithm','Queue discipline',[['cake','CAKE']],s.algorithm)+sel('interface','Shape interface',[[s.interface,s.interface+' / WAN']],s.interface)+inp('down','Download limit (Mbps)',s.down,'number','min="1" max="1000" required')+inp('up','Upload limit (Mbps)',s.up,'number','min="1" max="1000" required')+chk('natAware','NAT-aware flow fairness',s.natAware)))}
-${frame('offload / SQM interaction','Offload','span-6 tall',`${kv('Configured qdisc',esc(s.algorithm.toUpperCase()))}${kv('Hardware NAT','rtk_fc')}${kv('Hardware acceleration',observed(window.management.state?.offload?.mode))}${kv('Queue drops','not exposed')}${kv('Latency under load','not measured')}${kv('Forwarding goal','software / hardware tested separately')}`)}
-${frame('traffic visibility','read-only instrumentation','span-12 compact',`${kv('WAN',observed(window.management.snapshot?.interfaces?.find(x=>x.id==='wan')?.name))}${kv('Packet errors / drops','Unavailable from this provider')}${kv('Per-client accounting','disabled unless offload-aware')}${kv('Graphs','Observe → Traffic')}<div class="form-actions">${btn('Open dashboard','goto-dashboard')}</div>`)}</div>`;}
+let sqmRuntime=null, sqmRuntimeError='';
+async function refreshSqm(){try{sqmRuntime=await diagnostic('sqm');sqmRuntimeError='';}catch(error){sqmRuntime=null;sqmRuntimeError=error.message;}}
+function sqmPage(){const s=model.sqm,r=sqmRuntime;return `<div class="admin-grid">${frame('CAKE / SQM','software traffic shaping','span-6 tall',form('sqm',chk('enabled','Enable SQM',s.enabled)+sel('algorithm','Queue discipline',[['cake','CAKE']],s.algorithm)+sel('interface','Shape interface',[[s.interface,s.interface+' / WAN']],s.interface)+inp('down','Download limit (Mbps)',s.down,'number','min="1" max="1000" required')+inp('up','Upload limit (Mbps)',s.up,'number','min="1" max="1000" required')+inp('overhead','Link overhead (bytes)',s.overhead??38,'number','min="0" max="256" required')+inp('mpu','Minimum packet size (bytes)',s.mpu??84,'number','min="0" max="256" required')+sel('diffserv','DiffServ preset',[['besteffort','Best effort · one tin'],['diffserv3','DiffServ 3'],['diffserv4','DiffServ 4'],['diffserv8','DiffServ 8']],s.diffserv||'diffserv4')+sel('fairness','Flow / host isolation',[['hosts','Per host · source upload / destination download'],['flows','Per flow'],['triple-isolate','Triple isolation']],s.fairness||'hosts')+chk('natAware','NAT-aware flow fairness',s.natAware))+`<p class="section-desc">Start below measured link throughput. Ethernet uses overhead 38 / minimum 84; PPPoE commonly adds 8 bytes. Confirm values for your access link. WAN device changes require disabling SQM first.</p>`)}
+${frame('effective SQM / offload','Live observation','span-6 tall',`${kv('Shaping active',r?pill(r.active&&r.bypassPrevented?'ok':'warn',r.active&&r.bypassPrevented?'ACTIVE':'INACTIVE / CHECK'):esc(sqmRuntimeError||'Waiting for status'))}${kv('WAN',r?esc(r.interface):'Unavailable')}${kv('Download device','ifb-mgmt')}${kv('Acceleration mode',r?esc(r.offloadMode===-1?'Not installed':r.offloadMode):'Unavailable')}${kv('Bypass prevention',r?(r.bypassPrevented?'CPU path / acceleration absent':'WARNING · acceleration can bypass SQM'):'Unavailable')}${kv('Configuration','Confirmed settings replay after boot')}${kv('Reconnection','DHCP / PPP callbacks restore owned qdiscs')}${btn('Refresh live status','sqm-refresh')}<p class="section-desc">SQM holds flow acceleration in CPU mode. Disabling SQM restores its previous mode. Hardware latency, throughput, fairness and CPU acceptance measurements remain pending.</p>`)}
+${frame('active qdiscs / counters','tc -s · read only','span-12 tall',`<p class="section-desc">Observed rates, backlog, drops and ECN marks appear below when exported by the installed kernel and tc. Missing counters are unavailable.</p><h3>Upload / WAN</h3><pre class="diagnostic-console">${esc(r?.upload||'Unavailable')}</pre><h3>Download / IFB</h3><pre class="diagnostic-console">${esc(r?.download||'Unavailable')}</pre>`)}</div>`;}
+function performanceTelemetry(){
+ const s=window.management.snapshot;
+ if(!s)return;
+ const put=(id,text)=>{const el=$(id);if(el&&el.textContent!==text)el.textContent=text;};
+ put('perfClock',Number.isFinite(s.cpu_frequency_khz)?s.cpu_frequency_khz/1000+' MHz':'—');
+ put('perfTemp',Number.isFinite(s.soc_temperature_millicelsius)?(s.soc_temperature_millicelsius/1000).toFixed(1)+' °C':'—');
+ put('perfLoad',Number.isFinite(s.cpu_usage_percent)?s.cpu_usage_percent.toFixed(1)+'%':'—');
+}
+function performancePage(){
+ const p=configurations.get('performance/router')?.config;
+ const live=frame('CPU / live','Kernel telemetry','span-6 medium',
+  kv('Current clock','<strong id="perfClock">—</strong>')+
+  kv('SoC temperature','<strong id="perfTemp">—</strong>')+
+  kv('CPU utilization','<strong id="perfLoad">—</strong>')+
+  (p?.available?kv('Shared policy','VPE '+esc(p.cpus))+kv('Driver',esc(p.driver))+kv('Clocksource',esc(p.clock))+
+   kv('Effective limits',esc(p.minKhz/1000+' – '+p.maxKhz/1000+' MHz'))+kv('Active governor',esc(p.governor))+kv('Boost',p.boost?'On':'Off'):''));
+ let controls=p?'No compatible shared CPU policy detected.':'Reading CPU policy…';
+ if(p?.available&&!p.lxReady)controls='Frequency selection requires the independent LX clocksource.';
+ if(p?.available&&p.lxReady){
+  const speeds=p.frequencies.map(n=>[n,n/1000+' MHz'+(n===900000?' · factory':''),n>p.maxKhz||n<p.minKhz]);
+  if(p.turboAvailable)speeds.push([1400000,'1400 MHz · experimental',p.maxKhz<1200000]);
+  controls=form('performance',
+   sel('governor','Scaling governor',p.governors.map(g=>[g,g==='userspace'?'userspace · manual':g]),p.governor)+
+   chk('timingValidated','Manual transitions and LX timing verified on this build',false)+
+   sel('frequencyKhz','Manual frequency',speeds,p.frequencyKhz||900000)+
+   (p.turboAvailable?chk('boost','Allow experimental 1400 MHz for this boot',false):'')+
+   '<p class="cmd-note">One clock serves all four VPEs. Automatic governors choose the rate within the kernel limits. Only use automatic scaling after validating manual transitions on this firmware.</p>'+
+   '<p class="cmd-note">1400 MHz may cause resets. Thermal limits remain active. Boost is never restored at boot.</p>');
+ }
+ queueMicrotask(performanceTelemetry);
+ return '<div class="admin-grid">'+live+frame('Frequency scaling','Linux CPUFreq · policy0','span-6 medium',controls)+'</div>';
+}
+
 function hardwarePage(){const v=window.management.state||{},ct=v.conntrack||{};return `<div class="admin-grid">${frame('Realtek rtk_fc','Runtime mode','span-6 tall',`${kv('Module mode',esc(v.offload?.mode??'unavailable'))}${form('accelerator',sel('mode','Acceleration mode',[[0,'0 · Disable acceleration / trap to stack'],[1,'1 · Hardware + software acceleration'],[2,'2 · Software acceleration only'],[3,'3 · Hardware acceleration only'],[4,'4 · Redirect all packets to CPU']],configurations.get(configKey('accelerator','router'))?.config?.mode??v.offload?.mode??4))}${kv('Apply handling','CPU forwarding during policy updates')}${kv('Policy-sensitive changes','quiesce to CPU before apply')}${kv('Hardware flows',observed(v.flow_counters?.hardware_flows))}${kv('Cache entries',observed(v.flow_counters?.cache_entries))}`)}${frame('conntrack / netfilter','kernel counters','span-6 tall',`<div class="two-metrics">${stat('Count',esc(ct.count??'n/a'),'live')}${stat('Maximum',esc(ct.maximum??'n/a'),'configured limit')}${stat('Pressure',ct.maximum?((ct.count||0)/ct.maximum*100).toFixed(1)+'%':'n/a','current occupancy')}</div>`)}${frame('switch and physical mapping','netdev observations','span-12 medium',portTable())}</div>`;}
 function portTable(){
  const items=(window.management.snapshot?.interfaces||[]).filter(x=>/^lan[1-4]$/.test(x.id)||x.id==='wan');
@@ -283,19 +328,260 @@ function portTable(){
  }).join('')+'</tbody></table></div>';
 }
 function administrationPage(){return submenu('administration')+({access:accessPage,shell:shellPage,services:servicesPage,leds:ledsPage,system:systemPage}[sub.administration]());}
-function accessPage(){return `<div class="admin-grid">${frame('authentication / authd','15-minute absolute browser session','span-6 tall',`${kv('Password KDF','Argon2id v1.3')}${kv('Reference profile','19 MiB / t2 / p1')}${kv('Hash admission','1 active + 1 queued')}${kv('Web session',sessionValid?pill('on',fmtTime(remainingSession())+' remaining'):pill('off','expired'))}${kv('Session renewal','none / absolute expiry')}${kv('SSH leases',String(model.sshLeases.length)+' active')}<div class="form-actions">${btn('Reset session','session-renewal')} ${btn('Log out','demo-logout','','negative')}</div>`)}
-${frame('SSH / time-limited access','LAN only · IPv6/WAN closed','span-6 tall',form('ssh-lease',inp('publicKey','New public key (optional)','','text','maxlength=1024 autocomplete=off')+sel('leaseDuration','SSH lease lifetime',[['5','5 minutes'],['15','15 minutes'],['30','30 minutes'],['60','60 minutes']],'15')+inp('keyFingerprint','SSH public-key fingerprint','','text','required maxlength="160"')+sel('leaseUser','SSH identity',[['admin','admin (non-root)']],'admin'))+`<p class="cmd-note">Key-only leases are managed separately from the existing console and SSH access.</p>`)}
+let sshInventory={keys:[],sessions:[]},sshInventoryError='';
+async function loadSSH(){
+ try{const [keys,sessions]=await Promise.all([diagnostic('sshkeys','all'),diagnostic('sshsessions')]);sshInventory={keys:keys.keys||[],sessions:sessions.sessions||[]};sshInventoryError='';}
+ catch(e){sshInventoryError=e.message||'SSH observations unavailable';}
+ if(page==='administration'&&sub.administration==='access'&&!inlineDirty)render();
+}
+function sshPanel(){
+ const state=configurations.get(configKey('sshpolicy','router'))?.config;
+ const durations=[['15','15 minutes'],['30','30 minutes'],['60','60 minutes'],['120','120 minutes']];
+ const idle=[['0','Disabled'],['5','5 minutes'],...durations];
+ const policy=state?form('ssh-policy',sel('adminLifetime','Admin absolute lifetime',durations,state.adminLifetime)+sel('adminIdle','Admin idle timeout',idle,state.adminIdle)+sel('rootLifetime','Root absolute lifetime',durations,state.rootLifetime)+sel('rootIdle','Root idle timeout',idle,state.rootIdle)+chk('rootEnabled','Allow root SSH (explicit root key required)',state.rootEnabled)+chk('adminTailscale','Allow admin SSH over Tailscale',state.adminTailscale)+chk('rootTailscale','Allow root SSH over Tailscale',state.rootTailscale)):'<p class="cmd-note">Reading SSH policy…</p>';
+ const keys=sshInventory.keys.map(k=>`<tr><td>${esc(k.enrollmentLabel||k.label)}<small>${esc(k.deviceIdentity||'Device identity unavailable')} · MAC ${esc(k.mac||'unavailable')}</small></td><td>${esc(k.account)}</td><td>${esc(k.algorithm)}</td><td><code>${esc(k.compactFingerprint)}</code> ${btn('Copy full','ssh-copy',k.id)} ${btn('Revoke '+k.account,k.id.startsWith('ssh-lease')?'lease-revoke':'ssh-key-revoke',k.id,'negative')}</td><td>${esc(k.authorization)}${k.grantExpires?`<small>${esc(new Date(k.grantExpires).toLocaleString())}</small>`:''}</td><td>${esc(k.enrolledBy||'Unavailable (legacy key)')}<small>${esc(k.enrolledAt?new Date(k.enrolledAt*1000).toLocaleString():'Enrollment time unavailable')}</small></td></tr>`).join('');
+ const uptime=window.management.snapshot?.uptime_seconds;
+ const relative=t=>Number.isFinite(uptime)?fmtTime(Math.max(0,Math.ceil(uptime-t)))+' ago':'Boot + '+t+' seconds';
+ const sessions=sshInventory.sessions.map(s=>`<tr><td>${esc(s.device||model.clients.find(c=>c.ip===s.source||c.ipv4===s.source)?.name||'Hostname unavailable')}<small>${esc(s.source)}</small></td><td>${esc(s.account)}<small>${esc(s.network)}</small></td><td>${esc(s.method)}<small>${esc(s.fingerprint==='unavailable'?'Fingerprint unavailable':s.fingerprint)}</small></td><td>${esc(relative(s.started))}</td><td>${esc(relative(s.lastActivity))}</td><td>${Number.isFinite(uptime)?fmtTime(Math.max(0,Math.ceil(s.expires-uptime)))+' remaining':esc('Boot + '+s.expires+' seconds')}</td><td>${btn('Terminate','ssh-terminate',s.id,'negative')}</td></tr>`).join('');
+ return frame('enroll SSH key','Explicit account grant · persistent key authorization','span-12 medium',form('ssh-key',inp('label','Device / key label','','text','required maxlength=127')+inp('deviceIdentity','Recorded device identity (metadata)','','text','maxlength=127')+inp('publicKey','SSH public key','','text','required maxlength=3071 autocomplete=off')+sel('account','Grant account access',[['admin','admin'],['root','root (requires global root policy)']],'admin'),'Review key enrollment')+'<p class="cmd-note">Ed25519, ECDSA, FIDO2 or ML-DSA-44 + Ed25519. RSA is disabled.</p>')+frame('SSH permissions / session policy','Independent admin and root access','span-12 tall',policy+'<p class="cmd-note">Absolute lifetime starts at successful authentication. Idle time measures received channel data and channel requests; transport keepalives do not renew it. Expiry disconnects the session and preserves its key. New limits apply at the next SSH authentication. Existing sessions can be terminated below. Root keys come only from root’s own authorized-key file. Cloudflare Mesh is reserved and unavailable.</p>')+
+ frame('enrolled SSH keys','Effective account key sources · server-computed SHA-256','span-12 medium',`<p class="cmd-note">${esc(sshInventoryError||'The five-character digest is a compact display label. Copy the full fingerprint to verify a key. Missing historical enrollment identity is shown as unavailable.')}</p><div class="table-wrap"><table class="data-table"><thead><tr><th>DEVICE / KEY</th><th>ACCOUNT ACCESS</th><th>ALGORITHM</th><th>FINGERPRINT</th><th>AUTHORIZATION</th><th>ENROLLED BY</th></tr></thead><tbody>${keys||'<tr><td colspan="6" class="dim">No readable authorized keys</td></tr>'}</tbody></table></div><div class="form-actions">${btn('Refresh SSH observations','ssh-refresh')}</div>`)+
+ frame('active SSH sessions','Observed daemon sessions','span-12 medium',`<div class="table-wrap"><table class="data-table"><thead><tr><th>DEVICE / SOURCE</th><th>ACCOUNT / NETWORK</th><th>AUTHENTICATION</th><th>STARTED</th><th>LAST ACTIVITY</th><th>EXPIRY</th><th>CONTROL</th></tr></thead><tbody>${sessions||'<tr><td colspan="7" class="dim">No active managed SSH sessions</td></tr>'}</tbody></table></div>`);
+}
+function handleSSHAction(action,id){
+ if(action==='ssh-key-revoke'){const key=sshInventory.keys.find(k=>k.id===id);if(key)reviewConfig('sshkey',key.account,{action:'revoke',fingerprint:key.fingerprint});return true;}
+ if(action==='ssh-refresh'){loadSSH();return true;}
+ if(action==='ssh-copy'){const key=sshInventory.keys.find(k=>k.id===id);if(key)navigator.clipboard.writeText(key.fingerprint).then(()=>toast('Full fingerprint copied.')).catch(()=>toast('Clipboard unavailable. Fingerprint: '+key.fingerprint));return true;}
+ if(action==='ssh-terminate'){diagnostic('sshterminate',id).then(()=>loadSSH()).catch(e=>toast(e.message));return true;}
+ return false;
+}
+
+
+let adguardResource='status',adguardData=null,adguardError='',adguardLoading=false;
+const adguardResources=[['status','Engine status'],['dns','Upstreams / encrypted DNS'],['protection','Protection'],['filters','Filter subscriptions'],['filter-add','Add subscription'],['filter-set','Edit subscription'],['filter-remove','Remove subscription'],['rules','Custom rules / exceptions'],['rewrites','DNS rewrites'],['rewrite-add','Add DNS rewrite'],['rewrite-delete','Delete DNS rewrite'],['clients','Client policies'],['client-add','Add client policy'],['client-update','Edit client policy'],['client-delete','Delete client policy'],['querylog','Query log (10 entries)'],['querylog-config','Query-log resources'],['stats','Statistics'],['stats-config','Statistics resources'],['schedule','Blocked services / schedule'],['access','DNS access policies'],['safesearch','Safe Search'],['dhcp','DHCP status (udhcpd owns DHCP)']];
+function adguardEditor(){
+ const examples={protection:chk('enabled','Protection enabled',adguardData?.protection_enabled),
+ 'filter-add':inp('name','Subscription name','','text','required maxlength="128"')+inp('url','Subscription HTTPS URL','','url','required')+chk('whitelist','Allowlist subscription',false),
+ 'filter-remove':inp('url','Subscription URL','','url','required')+chk('whitelist','Allowlist subscription',false),
+ rules:'<label for="aghRules">One filtering or exception rule per line</label><textarea id="aghRules" name="rules" class="tui-input" rows="10" maxlength="5000">'+esc((adguardData?.user_rules||[]).some(rule=>String(rule).includes('[redacted]'))?'':(adguardData?.user_rules||[]).join('\n'))+'</textarea>'+chk('replaceAllRules','Replace the complete custom rule / exception list (including hidden entries)',false).replace('type="checkbox"','type="checkbox" required'),
+ 'rewrite-add':inp('domain','Domain / wildcard','','text','required maxlength="253"')+inp('answer','Answer (IP or canonical name)','','text','required maxlength="253"'),
+ 'rewrite-delete':inp('domain','Exact domain','','text','required maxlength="253"')+inp('answer','Exact answer','','text','required maxlength="253"'),
+ dns:'<label for="aghUpstreams">Replace upstream DNS servers (write-only; existing provider URLs are hidden)</label><textarea id="aghUpstreams" name="upstream_dns" class="tui-input" rows="6" maxlength="4000">'+''+'</textarea>'};
+ if(examples[adguardResource]!==undefined)return form('adguard-feature',examples[adguardResource],'Review feature change');
+ return '<p class="section-desc">Advanced engine JSON request. The engine validates its schema; changes use the normal review and rollback transaction.</p><textarea id="adguardBody" class="tui-input" rows="10" maxlength="6400" aria-label="AdGuard API JSON request" spellcheck="false">{}</textarea><div class="form-actions">'+btn('Review feature change','adguard-write')+'</div>';
+}
+const adguardWritable=new Set(['dns','protection','filters','filter-add','filter-set','filter-remove','rules','rewrite-add','rewrite-delete','client-add','client-update','client-delete','querylog-config','stats-config','schedule','access','safesearch']);
+function adguardPage(){
+ const state=configurations.get(configKey('adguard','router'))?.config||{};
+ const body=adguardData===null?'':JSON.stringify(adguardData,null,2);
+ return `<div class="admin-grid">${frame('AdGuard Home','v1.0.2 engine / native Phoebus controls','span-6 tall',`${kv('Installed',state.installed?'Yes':'No — install the signed adguard-home package')}${kv('Requested lifecycle',state.enabled?'Enabled':'Disabled')}${kv('DNS ownership','dnsmasq :53 → loopback AdGuard :5353')}${kv('DHCP ownership','udhcpd / native zone scopes')}${kv('Private configuration size',(state.configBytes||0)+' bytes / '+(state.nativeEditLimitBytes||1048576)+' byte native snapshot limit')}<p class="section-desc">Existing engine configuration is retained. The first upstream is used only when provisioning a new configuration. The Go memory limit is a soft target; filter lists and configured history are preserved.</p>${state.installed?form('adguard-lifecycle',chk('enabled','Enable filtering engine',state.enabled)+inp('upstream','Initial upstream (IP or hostname)','','text','maxlength="253" autocomplete="off"')+inp('memoryMiB','Go memory target (MiB)',state.memoryMiB||32,'number','min="16" max="128" required'),'Review lifecycle'):''}`)}
+ ${frame('DNS protection / feature settings','Upstream API readback','span-6 tall',`<div class="form-row"><label for="adguardResource">Feature</label><select id="adguardResource" class="tui-select">${options(adguardResources,adguardResource)}</select></div><div class="form-actions">${state.installed&&state.enabled?btn(adguardLoading?'Reading…':'Read engine state','adguard-read'):''}</div>${adguardError?`<p class="review-warning" role="alert">${esc(adguardError)}</p>`:''}<pre class="broker-preview">${esc(body||'Read engine state to inspect actual values. The engine must be enabled.')}</pre>${state.enabled&&state.installed&&adguardWritable.has(adguardResource)?adguardEditor():''}`)}
+ ${frame('Parity / operating limits','Explicit integration coverage','span-12 medium','<p class="section-desc">Subscriptions, rules and exceptions, client policies, rewrites, encrypted upstream DNS, logs, statistics, Safe Search, access policies and blocked-service schedules use native engine APIs. Query-log output is bounded to 10 entries and 8 KiB per response; oversized responses return a bounded explanation. Existing upstream addresses and subscription URLs are hidden to protect embedded provider credentials. DHCP remains with udhcpd. Inbound encrypted DNS certificates, engine users, setup, update, mobile profiles, safe-browsing and parental toggles still require integration. This page is an initial native API workspace; full upstream form parity and hardware RAM/DNS-latency measurements remain pending.</p>')}</div>`;
+}
+async function loadAdguard(){
+ if(adguardLoading||!isAuthed())return;
+ adguardLoading=true;adguardError='';
+ const revision=navigationRevision;
+ try{
+   const current=configurations.get('adguard/router')?.config;
+   if(!current?.enabled||!current.installed){adguardData=null;return;}
+   const data=await diagnostic('adguard-get',adguardResource);
+   if(revision===navigationRevision&&isAuthed())adguardData=data;
+ }
+ catch(error){adguardError=error.message;adguardData=null;}
+ finally{adguardLoading=false;if(page==='network'&&sub.network==='adguard')refreshAdmin();}
+}
+function handleAdguardAction(action){
+ if(action==='adguard-read'){if(adguardLoading)return true;inlineDirty=false;adguardData=null;adguardResource=$('adguardResource')?.value||'status';loadAdguard();return true;}
+ if(action==='adguard-write'){
+  try{const body=$('adguardBody').value;JSON.parse(body);if(body.length>6400)throw Error('Request exceeds 6400 characters');reviewConfig('adguard','router',{action:adguardResource,body});}catch(error){toast(error.message);}return true;
+ }
+ return false;
+}
+document.addEventListener('submit',event=>{
+ const element=event.target;
+ if(element.dataset.form==='adguard-feature'){
+ event.preventDefault();event.stopImmediatePropagation();
+ const body=Object.fromEntries(new FormData(element));
+ if(adguardResource==='protection'){body.enabled=element.elements.enabled.checked;body.duration=0;}
+ if(['filter-add','filter-remove'].includes(adguardResource))body.whitelist=element.elements.whitelist.checked;
+ if(adguardResource==='rules'){if(!element.elements.replaceAllRules.checked)return;delete body.replaceAllRules;body.rules=body.rules.split(/\r?\n/).filter(Boolean);}
+ if(adguardResource==='dns'){body.upstream_dns=body.upstream_dns.split(/\r?\n/).map(x=>x.trim()).filter(Boolean);if(!body.upstream_dns.length){toast('Supply at least one replacement upstream. Existing credentials are never read into this form.');return;}}
+ reviewConfig('adguard','router',{action:adguardResource,body:JSON.stringify(body)});return;
+ }
+ if(element.dataset.form!=='adguard-lifecycle')return;
+ event.preventDefault();event.stopImmediatePropagation();
+ const values=Object.fromEntries(new FormData(element));
+ reviewConfig('adguard','router',{action:'lifecycle',enabled:element.elements.enabled.checked,memoryMiB:Number(values.memoryMiB),upstream:values.upstream});
+},true);
+
+let sessions=[],guardState=null,guardOffset=0,accessError='';
+let historyFilters={account:'',type:'',source:'',when:''};
+const sessionCall=(action,id='')=>window.management.api('/auth/sessions','POST',{action,id});
+const onAccess=()=>isAuthed()&&page==='administration'&&sub.administration==='access';
+async function loadAccess(){
+  const rev=navigationRevision;
+  if(!onAccess())return;
+  readJournal('events');
+  const [a,g]=await Promise.allSettled([sessionCall('list'),diagnostic('guard-list',String(guardOffset))]);
+  if(!onAccess()||rev!==navigationRevision)return;
+  sessions=a.value?.sessions||[];
+  guardState=g.value||null;
+  accessError=a.reason?.message||g.reason?.message||'';
+  await loadSSH();
+  if(onAccess())refreshAdmin();
+}
+function sessionControls(){
+  const policy=configurations.get('webaccess/router')?.config;
+  const fields=policy?form('webaccess',sel('minutes','Absolute lifetime',[15,30,60].map(n=>[n,n+' minutes']),policy.minutes)+
+    chk('two','Allow two simultaneous sessions',policy.two)+chk('tailscale','Web administration over Tailscale',policy.tailscale)+
+    inp('burst','Tailnet connections per source / second',policy.burst,'number','min=4 max=20 required')+
+    inp('requests','Tailnet requests per source / second',policy.requests,'number','min=4 max=20 required')+
+    inp('handshakes','Concurrent tailnet TLS handshakes',policy.handshakes,'number','min=1 max=3 required')+
+    '<p class="cmd-note">New sessions use this deadline. In single-session mode, the next successful login replaces earlier sessions.</p>'):'<p>Reading policy…</p>';
+  return frame('Web access','Session policy','span-6',fields+'<details><summary>Login method</summary>'+
+    kv('Password verification','Argon2id v1.3')+kv('Memory / passes / lanes','19 MiB / 2 / 1')+kv('Queue','One active · one waiting')+kv('Sliding renewal','Off')+'</details>')+
+    frame('Active web sessions',esc(accessError||'Absolute expiry · server clock'),'span-6',sessions.map(s=>{
+      const device=model.clients.find(c=>c.ip===s.source);
+      const stamp=n=>new Date(n*1000).toLocaleString();
+      return '<div class="strip"><strong>'+esc(s.source)+' · '+esc(device?.name||'Hostname unavailable')+'</strong>'+
+        (s.current?pill('on','This session'):btn('End session','session-end',s.id))+'</div>'+
+        kv('Administrator',esc(s.network)+' · Password')+kv('Started',esc(stamp(s.started)))+
+        kv('Last authenticated request',esc(stamp(s.activity)))+kv('Expires',esc(stamp(s.expires)));
+    }).join('')+'<div class="form-actions">'+btn('Refresh','access-refresh')+btn('Log out others','session-others')+btn('Log out all','session-all','','negative')+'</div>');
+}
+function guardPanel(){
+  const g=configurations.get('guard/router')?.config,r=guardState;
+  const fields=g?form('guard',
+    inp('Failures','Failed credentials',g.Failures,'number','required min=2 max=50')+
+    inp('Window','Counting window · seconds',g.Window,'number','required min=10 max=3600')+
+    inp('Duration','Authentication ban · seconds',g.Duration,'number','required min=10 max=3600')+
+    inp('Flood','Connection block · seconds',g.Flood,'number','required min=10 max=600')+
+    chk('Escalate','Double repeat bans up to one hour',g.Escalate)+
+    inp('Trusted','Authentication exceptions · IPs separated by spaces',g.Trusted,'text','maxlength=400')):'';
+  return frame('Access protection','Authentication and connection limits','span-6',fields+
+    '<p class="cmd-note">Trusted sources still share the listener limits. SSH command exits and timeouts do not count as bad credentials.</p>')+
+    frame('Blocked sources',r?esc(r.total+' blocked · '+r.failures+' credential failures · '+r.overloads+' overloads'):'Guard unavailable','span-6',
+    kv('Kernel block list',r?.kernel?'Installed':'Unavailable')+
+    (r?.blocked||[]).map(b=>'<div class="strip"><span>'+esc(b.source)+' · '+esc(b.reason)+(b.reason==='quarantine'?'':' · '+esc(b.remaining)+' s')+'</span>'+
+    btn(b.reason==='quarantine'?'Release':'Unblock',b.reason==='quarantine'?'guard-release':'guard-unblock',b.source)+'</div>').join('')+
+    (guardOffset?btn('Previous','guard-prev'):'')+(r?.total>guardOffset+32?btn('Next','guard-next'):'')+
+    '<div class="form-actions">'+btn('Refresh','access-refresh')+btn('Quarantine source','guard-add','','negative')+btn('Tailscale admin','ts-admin')+'</div><p class="cmd-note">Quarantine persists until release. Remove a compromised machine from the trusted Tailscale admin console as well.</p>');
+}
+function historyTable(){
+  const labels={login:'Web login','web-failure':'Web failure','web-expired':'Web expiry','web-revoked':'Web revocation','web-replaced':'Web replacement','web-logout':'Web logout','ssh-success':'SSH login','ssh-failure':'SSH failure','ssh-revoked':'SSH revocation','ssh-expiry':'SSH expiry','ssh-enrolled':'Key enrollment','ssh-blocked':'SSH blocked'};
+  const rows=[];
+  for(const line of (journal.events.text||'').split('\n').reverse()){
+    const m=line.match(/router-event ([a-z-]+)\s*(.*)$/);
+    if(!m||!Object.hasOwn(labels,m[1]))continue;
+    const [source,account,method,fp,network]=m[2].trim().split(/\s+/);
+    const time=line.slice(0,15);
+    if(historyFilters.type&&historyFilters.type!==m[1]||historyFilters.account&&historyFilters.account!==account||
+        !String(source||'').toLowerCase().includes(historyFilters.source.toLowerCase())||!time.toLowerCase().includes(historyFilters.when.toLowerCase()))continue;
+    rows.push('<tr>'+[time,source,account,method==="pwd"?"Password":method==="argon2id"?"Password · Argon2id":method,fp,network,labels[m[1]]].map(v=>'<td>'+esc(!v||v==='-'?'Unavailable':v)+'</td>').join('')+'</tr>');
+  }
+  return rows.join('')||'<tr><td colspan="7">No matching login events in the retained journal.</td></tr>';
+}
+function historyPanel(){
+ return frame('Login history','Events · current boot','span-12',
+ '<div class="log-controls" id="accessFilters">'+
+ '<select class="tui-select" name="account" aria-label="Account">'+options([['','All accounts'],['admin','Admin'],['root','Root']],historyFilters.account)+'</select>'+
+ '<select class="tui-select" name="type" aria-label="Event type">'+options([['','All events'],...['login','web-failure','web-expired','web-revoked','web-replaced','web-logout','ssh-success','ssh-failure','ssh-revoked','ssh-expiry','ssh-enrolled','ssh-blocked'].map(x=>[x,x.replaceAll('-',' ')])],historyFilters.type)+'</select>'+
+ ['source','when'].map((x,i)=>'<input type="search" class="tui-input" name="'+x+'" placeholder="'+(i?'Date or time':'Source address')+'" value="'+esc(historyFilters[x])+'">').join('')+'</div>'+
+ '<div class="table-wrap service-scroll"><table class="data-table"><thead><tr><th>Time</th><th>Source</th><th>Account</th><th>Method</th><th>Fingerprint</th><th>Network</th><th>Event</th></tr></thead><tbody id="loginRecords">'+historyTable()+'</tbody></table></div>');
+}
+$('adminPage').addEventListener('input',ev=>{
+ if(ev.target.closest('#accessFilters')){historyFilters[ev.target.name]=ev.target.value;$('loginRecords').innerHTML=historyTable();labelDataCells();}
+});
+async function accessAction(action,id){
+ if(action==='access-refresh')return loadAccess();
+ if(action.startsWith('session-')){
+   const result=await sessionCall(action.slice(8),id);
+   if(!result.sessions.some(x=>x.current))return window.management.expired('All sessions have been revoked.');
+   return loadAccess();
+ }
+ const op=action.slice(6);
+ if(op==='next'||op==='prev'){guardOffset=Math.max(0,guardOffset+(op==='next'?32:-32));return loadAccess();}
+ if(op==='add')return openModal('Quarantine management source',form('quarantine',inp('source','Source IP address','','text','required maxlength=45')+'<p class="review-warning">This stops management access from that address until you explicitly release it. Include every known address of a compromised machine.</p>','Quarantine'));
+ await diagnostic(op,id);closeModal();return loadAccess();
+}
+
+function accessPage(){return `<div class="admin-grid">${sessionControls()}${sshPanel()}${guardPanel()}${historyPanel()}
+${frame('SSH / time-limited access','LAN only · IPv6/WAN closed','span-6 tall',form('ssh-lease',inp('publicKey','New public key (optional)','','text','maxlength=3071 autocomplete=off')+sel('leaseDuration','SSH lease lifetime',[['5','5 minutes'],['15','15 minutes'],['30','30 minutes'],['60','60 minutes']],'15')+inp('keyFingerprint','SSH public-key fingerprint','','text','required maxlength="160"')+sel('leaseUser','SSH identity',[['admin','admin (non-root)']],'admin'))+`<p class="cmd-note">Key-only leases are managed separately from the existing console and SSH access.</p>`)}
 ${frame('active SSH leases','revocable / fail closed','span-12 medium',`<div class="table-wrap"><table class="data-table"><thead><tr><th>USER</th><th>KEY FINGERPRINT</th><th>LEASE EXPIRY</th><th>STATE</th><th>CONTROL</th></tr></thead><tbody>${model.sshLeases.length?model.sshLeases.map(l=>`<tr><td>${esc(l.user)} / ${esc(l.port)}</td><td>${esc(l.fingerprint)}</td><td class="yellow" data-lease-expiry="${l.id}">${fmtTime(Math.max(0,Math.ceil((l.until-Date.now())/1000)))}</td><td>${pill('on','allowed')}</td><td>${btn('Revoke','lease-revoke',l.id,'negative')}</td></tr>`).join(''):'<tr><td colspan="5" class="dim">No SSH leases active</td></tr>'}</tbody></table></div>`)}
-${frame('management exposure','LAN only','span-12 compact',`${kv('Web administration','LAN HTTPS only')}${kv('SSH leases','key-only LAN ports 2230–2233')}${kv('SSH policy','Configured in /ssh/server.conf')}${kv('SSH listener','See the persistent SSH configuration')}${kv('WebShell',model.administration.webshellEnabled?'Enabled':'Disabled')}`)}</div>`;}
-function shellPage(){return `<div class="admin-grid">${frame('WebShell / unprivileged PTY',shellOpen?pill('on','attached'):pill('off','offline'),'span-8 tall',`<div class="terminal-frame"><div class="term-status"><span>UID 2104 / no sudo / bounded PTY</span><span>${shellOpen?'ATTACHED':'DISCONNECTED'}</span></div><div class="term-output" id="termOutput" aria-live="polite">${shellHistory.map(s=>`<div>${esc(s)}</div>`).join('')}</div><form id="terminalForm" class="terminal-entry"><span class="t-user">termd@router:~$</span><input id="shellInput" autocomplete="off" spellcheck="false" ${!shellOpen?'disabled placeholder="WebShell unavailable"':''}></form></div>`)}
+</div>`;}
+function shellPage(){return `<div class="admin-grid shell-layout">${frame('WebShell / unprivileged PTY',shellOpen?pill('on','attached'):pill('off','offline'),'span-8 tall',`<div class="terminal-frame"><div class="term-status"><span>UID 2104 / no sudo / bounded PTY</span><span>${shellOpen?'ATTACHED':'DISCONNECTED'}</span></div><div class="term-output" role="log" tabindex="0" aria-label="Terminal output" id="termOutput" aria-live="polite">${shellHistory.map(s=>`<div>${esc(s)}</div>`).join('')}</div><form id="terminalForm" class="terminal-entry"><span class="t-user">termd@router:~$</span><input id="shellInput" autocomplete="off" spellcheck="false" ${!shellOpen?'disabled placeholder="Open a shell to enter commands"':''}></form></div>`)}
 ${frame('WebShell / controls','Disabled by default','span-4 tall',`${kv('Enabled',model.administration.webshellEnabled?pill('on','yes'):pill('off','no'))}${kv('Role','unprivileged UID 2104')}${kv('Time bound','web session expiry')}${kv('Root escalation',pill('off','not exposed'))}${kv('Backend','supervised isolated PTY')}<div class="form-actions">${btn(model.administration.webshellEnabled?'Disable WebShell':'Enable WebShell','shell-toggle','',model.administration.webshellEnabled?'negative':'')}${btn(shellOpen?'Disconnect':'Open shell','shell-connect')}${btn('Clear','shell-clear')}</div>`)}
 </div>`;}
-function servicesPage(){const services=serviceRows();return `<div class="admin-grid">${frame('Supervised services',services.length+' services · '+esc(serviceNote||'Management and s6')+' '+btn('Refresh','service-refresh'),'span-12 tall',`<div class="table-wrap service-scroll" tabindex="0" aria-label="Supervised services"><table class="data-table"><thead><tr><th>DAEMON</th><th>PURPOSE</th><th>STATE</th><th>PSS</th><th>CONTROL</th></tr></thead><tbody>${services.map(s=>`<tr><td>${esc(s.name)}</td><td>${esc(s.purpose)}</td><td>${pill(s.status==='running'?'on':s.status==='on-demand'?'warn':'off',s.status)}</td><td>${s.pss==='n/a'?'—':esc(s.pss)+' MiB'}</td><td>${s.protected?'<span class="dim">protected</span>':`${btn(s.enabled?'Stop':'Start','service-toggle',s.name)}`}</td></tr>`).join('')}</tbody></table></div><p class="cmd-note">PSS unavailable is shown as n/a; no estimates are invented.</p>`)}
-${frame('resource budget','hard 20 MiB / goal 15 MiB','span-6 medium',`${kv('Hard PSS limit','20 MiB')}${kv('Optimization target','15 MiB')}${kv('KDF working allocation','tracked separately')}${kv('Service activation','mgmtd listener')}${kv('Authentication worker','1 active / 1 pending')}`)}
-${frame('service lifecycle','safe supervision','span-6 medium',`${kv('Listener','always resident')}${kv('Idle workers','on demand as needed')}${kv('Active transactions','protected from shutdown')}${kv('Rollback timer','mgmtd / 90 seconds')}${kv('Boot recovery','last-known-good if unconfirmed')}`)}</div>`;}
+function servicesPage(){const services=serviceRows();return `<div class="admin-grid">${frame('Supervised services',services.length+' services · '+esc(serviceNote||'Management and s6')+' '+btn('Refresh','service-refresh'),'span-12 tall',`<div class="table-wrap service-scroll" tabindex="0" aria-label="Supervised services"><table class="data-table"><thead><tr><th>DAEMON</th><th>PURPOSE</th><th>STATE</th><th>PSS</th><th>CONTROL</th></tr></thead><tbody>${services.map(s=>`<tr><td>${esc(s.name)}</td><td>${esc(s.purpose)}</td><td>${pill(s.status==='running'?'on':s.status==='on-demand'?'warn':'off',s.status)}</td><td>${s.pss==='n/a'?'—':esc(s.pss)+' MiB'}</td><td>${s.protected?'<span class="dim">protected</span>':`${btn(s.enabled?'Stop':'Start','service-toggle',s.name)}`}</td></tr>`).join('')}</tbody></table></div>`)}</div>`;}
 function ledsPage(){const a=model.administration;return `<div class="admin-grid">${frame('GPIO daemon / status patterns','kernel triggers · Config','span-6 tall',form('leds',sel('ledMode','LED behavior',[['normal','Normal status'],['dark','All noncritical LEDs dark'],['identify','Identify this device'],['breathing','Breathing (only if supported)']],a.ledMode)+sel('buttonMode','Former WPS button action',[['disabled','Disabled'],['leds','Toggle LEDs'],['wifi','Toggle Wi-Fi radios']],a.buttonMode))+`<p class="cmd-note">/etc/phoebus/gpio.conf</p>`)}
 ${frame('LED outputs','Kernel LED class','span-6 tall',(hardware().leds||[]).map(x=>kv(x.name,observed(x.brightness))).join('')||'<p class="cmd-note">No LED class outputs returned.</p>')}
-${frame('daemon safety','small fixed runtime','span-12 compact',`${kv('Pattern configuration','root-owned / strict parser')}${kv('Hardware outputs','allowlisted pins')}${kv('Request boundary','length-checked, authorized typed commands')}${kv('Default service mode','kernel event triggers')}${kv('Boot power indicator','must remain consistent with state')}`)}</div>`;}
+</div>`;}
+const backupSections={
+ system:'hostname ntpHost ntp timezone',leds:'ledMode buttonMode',webaccess:'minutes two tailscale burst requests handshakes',
+ sshpolicy:'adminLifetime adminIdle rootLifetime rootIdle rootEnabled adminTailscale rootTailscale',
+ guard:'Failures Window Duration Flood Escalate Trusted',recovery:'seconds',accelerator:'mode',
+ dns:'dns1 dns2 forceIoTDns forceGuestDns',ipv6:'ipv6 ipv6Mode ra wanAddress6 wanGateway6',
+ sqm:'enabled algorithm interface down up natAware overhead mpu diffserv fairness',
+ wifi:'enabled band2 band5 ssid2 ssid5 security clientIsolation',zone:'vlan subnet gateway dhcpStart dhcpEnd',
+ radio:'enabled channel width power txpowerPercent suBeamforming muMimo ofdma twt airtimeFairness',services:'enabled',
+ routes:'rows',forward:'forwards'
+};
+const backupTargets=Object.keys(backupSections).flatMap(k=>(['zone','wifi'].includes(k)?ZONE_ORDER:k==='radio'?['r24','r5']:k==='services'?['ntpd','kmsg-relay','gpio-daemon']:['router']).map(t=>k+'/'+t));
+function restoreParams(key,c){
+ if(!backupTargets.includes(key)||!c||Array.isArray(c)||typeof c!=='object')return null;
+ const component=key.split('/')[0],params={};
+ for(const field of backupSections[component].split(' ')){
+   if(c[field]==null){if(component==='radio'||component==='sqm')continue;return null;}
+   params[field]=c[field];
+ }
+ if(component==='radio'){
+   if(!params.channel||!params.width||typeof params.enabled!=='boolean')return null;
+   // Readback groups percentages into presets. Restore the exact value,
+   // including exports from older firmware, without guessing missing power.
+   if(c.powerAvailable!==false&&Number.isInteger(c.txpowerPercent)&&c.txpowerPercent>=1&&c.txpowerPercent<=100)
+     params.power='custom';
+   else {
+     if(c.powerAvailable===false||!params.power||params.power==='custom')params.power='unchanged';
+     delete params.txpowerPercent;
+   }
+ }
+ if(component==='wifi'&&(!params.ssid2||!params.ssid5)||component==='zone'&&!params.gateway)return null;
+ return params;
+}
+let restoreFile=null;
+async function exportSettings(){
+ const config={},skipped=[];
+ for(const key of backupTargets){
+  if(!isAuthed())return;
+  try{
+   const [component,target]=key.split('/');
+   const {config:data}=await window.management.api('/settings/read','POST',{component,target});
+   const values=restoreParams(key,data);
+   if(values)config[key]=values;else skipped.push(key);
+  }catch{skipped.push(key);}
+ }
+ if(!Object.keys(config).length)throw Error('No configuration sections readable.');
+ download('phoebus-settings.json',JSON.stringify({format:'phoebus-settings-v2',config,skipped},null,2),'application/json');
+ toast(Object.keys(config).length+' sections exported.'+(skipped.length?' Skipped '+skipped.join(', '):''));
+}
+async function loadBackup(file){
+ restoreFile=null;
+ if(!file||file.size>262144)throw Error('Choose a JSON export up to 256 KiB.');
+ const value=JSON.parse(await file.text());
+ if(!isAuthed())return;
+ if(!['router-redacted-observation-v1','phoebus-settings-v2'].includes(value?.format)||!value.config)throw Error('Unsupported backup format.');
+ const pairs=Object.entries(value.config).map(([key,c])=>[key,restoreParams(key,c)]).filter(x=>x[1]);
+ if(!pairs.length)throw Error('No restorable settings.');
+ restoreFile=new Map(pairs);
+ openModal('RESTORE / SETTINGS',sel('restoreSection','Section',pairs.map(([k])=>[k,k]),pairs[0][0])+
+ '<p>Review and apply one section at a time. Existing credentials are retained. '+(Object.keys(value.config).length-pairs.length)+' unsupported sections skipped.</p><div class="form-actions">'+btn('Cancel','cancel')+btn('Review section','restore-review','','primary')+'</div>');
+}
+function recoveryPanel(){
+ const p=configurations.get('recovery/router')?.config;
+ return frame('Rollback','Configuration changes','span-6 medium',!p?'Reading policy…':form('recovery',
+ chk('timed','Require confirmation after apply',p.seconds!==0)+inp('seconds','Confirmation window · seconds',p.seconds||90,'number','min="15" max="600" required')+
+ '<p class="cmd-note">15–600 seconds. With confirmation off, successful changes are saved immediately and may disconnect you. Failed applies still revert. Changes to this policy require confirmation within 90 seconds.</p>'));
+}
 function systemPage(){const a=model.administration;return `<div class="admin-grid">${frame('system / identity',observed(hardware().board||window.management.summary?.device?.platform),'span-6 tall',form('system',inp('hostname','Hostname',a.hostname,'text','required maxlength="63"')+inp('ntpHost','NTP upstream',a.ntpHost,'text','required')+chk('ntp','Enable time synchronization',a.ntp)+sel('timezone','Timezone',[['UTC','UTC'],['Asia/Kolkata','Asia/Kolkata'],['Europe/London','Europe/London']],a.timezone)))}
 ${frame('Running system','Kernel and storage providers','span-6 tall',
  kv('Board',observed(hardware().board))+kv('SoC compatible',observed(hardware().compatible))+
@@ -305,14 +591,14 @@ ${frame('Running system','Kernel and storage providers','span-6 tall',
  kv('Configuration storage',persistentMode()?'Persistent UBIFS':'RAM session')+
  kv('Firmware updates','Signed XPKG kernel-volume updates')+
  '<p class="cmd-note">Use xpkg firmware status to inspect the installed firmware transaction. Linux usable RAM excludes kernel and reserved memory.</p>')}
-${frame('configuration backup / recovery','Export and recovery','span-6 medium',`<p class="section-desc">Export the public settings read in this session. Restore and reboot controls are unavailable on this page.</p><div class="form-actions">${btn('Export config','backup')}${btn('Restore preview','restore-open')}${btn('Reboot preview','reboot-demo','','negative')}</div>`)}
-${frame('recovery invariants','Rollback','span-6 medium',`${kv('Last-known-good',persistentMode()?'Durable configuration snapshot':'RAM snapshot')}${kv('Confirmation','90-second deadline')}${kv('Power loss',persistentMode()?'Confirmed settings retained; pending changes recover':'RAM configuration resets')}${kv('configd crash','mgmtd recovery')}${kv('Management interface','never exposes raw root shell')}`)}</div>`;}
-function diagnosticsPage(){return submenu('diagnostics')+({tools:toolsPage,ports:portsPage,pon:ponPage,logs:logsPage}[sub.diagnostics]());}
+${frame('Backup & restart','Local administration','span-6 medium',`<p>Export supported public settings or restore a section from a JSON backup. Passwords, VPN profiles and private keys stay on the router.</p><div class="form-actions">${btn('Export settings','backup')}${btn('Restore settings','restore-open')}<input type="file" accept=".json,application/json" id="settingsFile" hidden></div><div class="form-actions">${btn('Reboot router','reboot-open','','negative')}</div>`)}
+${recoveryPanel()}</div>`;}
+function diagnosticsPage(){return submenu('diagnostics')+({tools:toolsPage,ports:portsPage,logs:logsPage}[sub.diagnostics]());}
 function toolsPage(){return `<div class="admin-grid">${frame('bounded diagnostics','Bounded','span-6 tall',form('diagnostic',sel('tool','Utility',[['ping','Ping'],['traceroute','Traceroute'],['dns','DNS lookup'],['route','Route lookup']], 'ping')+inp('target','Hostname / IP','1.1.1.1','text','required maxlength="253" pattern="[A-Za-z0-9._:-]+"'),'Run')+`<div class="diagnostic-console" id="diagOutput">${esc(diagnosticOutput)}</div>`)}
 ${frame('diagnostic constraints','Limits','span-6 tall',`${kv('Ping','2 packets')}${kv('Traceroute','5 hops')}${kv('Time bound','1.8 seconds')}${kv('Output cap','4 KiB')}${kv('Expensive jobs','one concurrent')}${kv('Shell interpolation','forbidden')}`)}
 ${frame('policy verification','Isolation tests','span-12 compact',`<p class="section-desc">Verify VLAN, IPv4/IPv6, DNS and offload isolation.</p>${btn('Inspect network rules','goto-rules','camera')} ${btn('Inspect switch ports','goto-ports')}`)}</div>`;}
 function portsPage(){return `<div class="admin-grid">${frame('Ethernet / PHY inspector','Live NIC mapping','span-12 tall',portTable())}${frame('link diagnostics','Read only','span-6 medium',`${kv('Carrier','netdev carrier observation')}${kv('Speed / duplex','standard provider where available')}${kv('Cable diagnostics','Not supported by this adapter')}`)}</div>`;}
-function ponPage(){return `<div class="admin-grid">${frame('PON / optical diagnostics','Read only','span-6 medium',`${kv('PON registration','not available from current evidence')}${kv('RX optical power','n/a')}${kv('TX optical power','n/a')}${kv('Laser temperature','n/a')}${kv('Optical LOS','n/a')}${kv('Counters','n/a')}`)}${frame('platform support','Unsupported','span-6 medium',``)}</div>`;}
+
 const diagnostic = (tool,target='') => window.management.api('/diagnostic','POST',{tool,target});
 let supervision=[], serviceNote='', logQuery='', logLevel='all';
 const journal = {journal:{},events:{}};
@@ -340,7 +626,7 @@ function readJournal(kind) {
       if(stream.text.length>810000){stream.text='';stream.cursor='';stream.rotated=true;continue;}
       if(!result.more)return;
       if(page%12===0)displayJournal(kind);
-      if(document.hidden || current!==(kind==='events'?'Events':'Logs'))return;
+      if(document.hidden || !onAccess()&&current!==(kind==='events'?'Events':'Logs'))return;
     }
     throw Error('Journal changed during transfer. Refresh to continue.');
   }
@@ -350,6 +636,7 @@ function readJournal(kind) {
   });
 }
 function displayJournal(kind) {
+  if(kind==='events'&&onAccess()&&$('loginRecords')){$('loginRecords').innerHTML=historyTable();labelDataCells();}
   if(kind==='events' && current==='Events' && $('eventRows')) renderEvents();
   if(kind==='journal' && current==='Logs') refreshLogs();
 }
@@ -377,11 +664,14 @@ function deviceEvents(text,clients){
   const fallback=new Map(clients.map(c=>[c.mac.toLowerCase(),{ip:c.ip,name:c.name===c.ip?'':c.name}]));
   const rows=[],seen=new Set();
   for(const line of text.split('\n')){
-    const match=line.match(/router-event (login|wan-(?:up|down|bound|renew)|authorized|deauthorized|lease)\b\s*(.*)$/);
+    const match=line.match(/router-event (login|web-[a-z]+|ssh-[a-z]+|wan-(?:up|down|bound|renew)|authorized|deauthorized|lease)\b\s*(.*)$/);
     if(!match)continue;
     const [,type,detail]=match, [id='',ip='',name='']=detail.trim().split(/\s+/);
     const row={time:line.slice(0,15),type,source:'Router'};
-    if(type==='login')row.label='Administrator signed in';
+    if(type==='login'||type.startsWith('web-')||type.startsWith('ssh-')){
+      row.label=type==='login'?'Administrator signed in':type.replace('-',' ');
+      row.text=id||'Source unavailable';
+    }
     else if(type.startsWith('wan-')){
       row.label={'wan-up':'WAN connected','wan-down':'WAN disconnected','wan-bound':'WAN DHCP lease acquired','wan-renew':'WAN DHCP lease renewed'}[type];
       row.text=[id,ip].join(' ');
@@ -518,15 +808,15 @@ function pageConfigs() {
   if (page === 'network') {
     const sections = {
       zones:ZONE_ORDER.flatMap(zone => [['zone',zone],['wifi',zone]]), wan:[['wan','router'],...ZONE_ORDER.map(zone=>['zone',zone])],
-      dns:[['dns','router'],...ZONE_ORDER.map(zone => ['zone',zone])],
+      adguard:[['adguard','router']],dns:[['dns','router'],...ZONE_ORDER.map(zone => ['zone',zone])],
       firewall:[['forward','router']], policies:model.clients.map(client => ['rules',client.mac]),
       wireless:[['radio','r24'],['radio','r5'],...ZONE_ORDER.flatMap(zone=>[['wifi',zone],['zone',zone]])], routing:[['routes','router'],['ipv6','router'],['wireguard','all']],
       wireguard:[...['server','wg-ui0','wg-ui1','wg-ui2','wg-ui3'].map(target=>['wireguard',target]),...model.clients.map(client => ['device-route',client.mac])],
-      tailscale:[['tailscale','router'],], sqm:[['sqm','router']], hardware:[['accelerator','router']]
+      tailscale:[['tailscale','router'],], sqm:[['sqm','router']], performance:[['performance','router']], hardware:[['accelerator','router']]
     };
     return sections[sub.network] || [];
   }
-  if (page === 'administration') return ({access:[['sshlease','all'],['terminal','router']],shell:[['terminal','router']],services:[['services','ntpd'],['services','kmsg-relay'],['services','gpio-daemon']],leds:[['leds','router']],system:[['system','router']]})[sub.administration] || [];
+  if (page === 'administration') return ({access:[['webaccess','router'],['guard','router'],['sshpolicy','router'],['sshlease','all'],['terminal','router']],shell:[['terminal','router']],services:[['services','ntpd'],['services','kmsg-relay'],['services','gpio-daemon']],leds:[['leds','router']],system:[['system','router'],['recovery','router']]})[sub.administration] || [];
   return [];
 }
 function refreshAdmin() {
@@ -563,6 +853,9 @@ async function loadConfigs() {
       const client=model.clients.find(c=>c.current&&c.id===policyDevice)||model.clients.find(c=>c.current);
       if(client&&model.tailscale.exitNode)await readConfig('device-route',client.mac).catch(()=>{});
     }
+    if(revision===navigationRevision&&onAccess())await loadAccess();
+    if(revision===navigationRevision&&page==='network'&&sub.network==='adguard')await loadAdguard();
+    if(revision===navigationRevision && page==='network'&&sub.network==='sqm')await refreshSqm();
     if(revision===navigationRevision && page==='administration'&&sub.administration==='services')await loadServices();
   } finally {
     configLoading = false;
@@ -571,9 +864,17 @@ async function loadConfigs() {
   }
 }
 function formAdapter(type, values) {
+  if(type==='performance'){
+    const manual=values.governor==='userspace',khz=manual?Number(values.frequencyKhz):0;
+    return [type,'router',{governor:values.governor,frequencyKhz:khz,boost:manual&&khz===1400000&&!!values.boost,timingValidated:!manual&&!!values.timingValidated}];
+  }
+  if(type==='recovery')return ['recovery','router',{seconds:values.timed?+values.seconds:0}];
+  if(type==='webaccess')return [type,'router',{...values,minutes:Number(values.minutes),burst:+values.burst,requests:+values.requests,handshakes:+values.handshakes}];
+  if(type==='guard')return [type,'router',{...values,Failures:+values.Failures,Window:+values.Window,Duration:+values.Duration,Flood:+values.Flood}];
+  if(type==='ssh-policy')return ['sshpolicy','router',{...values,adminLifetime:+values.adminLifetime,adminIdle:+values.adminIdle,rootLifetime:+values.rootLifetime,rootIdle:+values.rootIdle}];
   if (type.startsWith('wifi:')) return ['wifi',type.split(':')[1],{...values,clientIsolation:type==='wifi:home'?(values.clientIsolation??false):true}];
   if (type.startsWith('zone:')) return ['zone',type.split(':')[1],values];
-  if (type.startsWith('radio:')) {const target=type.split(':')[1],params={...values,power:model.radios[target].powerAvailable===false?'unchanged':values.power};if(params.power!=='custom')delete params.txpowerPercent;return ['radio',target,params];}
+  if (type.startsWith('radio:')) {const target=type.split(':')[1],params={...values,power:model.radios[target].powerAvailable===false?'unchanged':values.power};if(params.power!=='custom')delete params.txpowerPercent;for(const key of ['suBeamforming','muMimo','ofdma','twt','airtimeFairness'])if(typeof model.radios[target][key]!=='boolean')delete params[key];return ['radio',target,params];}
   if (type === 'wg') return ['wireguard','server',{action:'configure',...values,port:Number(values.port)}];
   if (type === 'wg-peer-add') return ['wireguard','server',{action:'peer-add',...values}];
   if (type === 'ssh-lease') {
@@ -589,7 +890,7 @@ function formAdapter(type, values) {
   if (type === 'wan') return ['wan','router',{...values,wanMtu:Number(values.wanMtu),wanAddress:values.wanMode==='static'?values.wanAddress:'',wanGateway:values.wanMode==='static'?values.wanGateway:''}];
   if (type === 'ipv6') return ['ipv6','router',{...values,wanAddress6:values.ipv6Mode==='static'?values.wanAddress6:'',wanGateway6:values.ipv6Mode==='static'?values.wanGateway6:''}];
   if (type === 'accelerator') return ['accelerator','router',{mode:Number(values.mode)}];
-  if (type === 'sqm') return ['sqm','router',{...values,down:Number(values.down),up:Number(values.up)}];
+  if (type === 'sqm') return ['sqm','router',{...values,down:Number(values.down),up:Number(values.up),overhead:Number(values.overhead),mpu:Number(values.mpu)}];
   if (['dns','ipv6','leds','system','tailscale'].includes(type)) return [type,'router',values];
   return null;
 }
@@ -604,11 +905,13 @@ async function reviewConfig(component, target, params, displayedRevision) {
       toast('Settings changed. Review the current values before applying your edit.');
       return;
     }
+    // Older firmware has a fixed 90-second window and no recovery adapter.
+    const seconds=current.confirm_seconds??90;
     pending = {component,target,revision:current.revision,idempotency_key:crypto.randomUUID(),params};
-    const publicValues = Object.fromEntries(Object.entries(params).map(([key,value]) => [key,/password|private|config|publicKey/i.test(key) ? (value ? '[supplied]' : '[unchanged]') : value]));
+    const publicValues = Object.fromEntries(Object.entries(params).map(([key,value]) => [key,/password|private|config|publicKey/i.test(key)||component==='adguard'&&key==='body' ? (value ? '[supplied]' : '[unchanged]') : value]));
     const subject=model.clients.find(c=>c.mac===target);
     const identity=subject?'<p class="section-desc">'+esc([subject.name,subject.ip,subject.mac].join(' · '))+'</p>':'';
-    openModal('REVIEW / ' + component.toUpperCase(), `${identity}<pre class="broker-preview">${esc(JSON.stringify(publicValues,null,2))}</pre><div class="review-warning">${persistentMode()?'Confirmed changes survive reboot.':'Changes are temporary until reboot.'} The router validates and applies this change. Confirm within 90 seconds after a successful apply, or the supervisor restores the previous configuration. Forwarding changes temporarily pause acceleration during apply.</div><div class="form-actions">${btn('Cancel','cancel')}${btn('Apply change','config-apply','','primary')}</div>`);
+    openModal('REVIEW / ' + component.toUpperCase(), `${identity}<pre class="broker-preview">${esc(JSON.stringify(publicValues,null,2))}</pre><div class="review-warning">${component==='performance'&&params.boost?'Experimental boost ends on reboot.':persistentMode()?'Confirmed changes survive reboot.':'Changes are temporary until reboot.'} The router validates and applies this change. ${seconds?'Confirm within '+seconds+' seconds after apply or the previous settings will be restored.':'Confirmation is disabled. Successful changes are saved immediately.'} Forwarding changes temporarily pause acceleration during apply.</div><div class="form-actions">${btn('Cancel','cancel')}${btn('Apply change','config-apply','','primary')}</div>`);
   } catch (error) { toast('Configuration unavailable. ' + error.message); }
 }
 function showConfigTransaction() {
@@ -731,7 +1034,7 @@ async function terminalPoll() {
   terminalTimer = setTimeout(terminalPoll,500);
 }
 
-const unsupportedActions = new Set(['restore-open','restore-preview','reboot-demo','session-renewal']);
+const unsupportedActions = new Set();
 function gateControls() {
   for (const button of document.querySelectorAll('[data-act]')) {
     button.disabled = unsupportedActions.has(button.dataset.act);
@@ -739,7 +1042,7 @@ function gateControls() {
       const component = button.dataset.act === 'client-block' ? 'deviceblock' : 'reserve';
       button.disabled = !configurations.has(configKey(component, clientTarget(button.dataset.id)));
     }
-    if (button.disabled) button.title = button.dataset.act==='session-renewal'?'Sessions expire absolutely after 900 seconds':'This recovery operation is not available in the web console.';
+    if (button.disabled) button.title = 'This recovery operation is not available in the web console.';
   }
   for(const button of document.querySelectorAll('[data-act="ts-copy-ip"],[data-act="ts-ping"]')){
     const peer=model.tailscale.peers.find(item=>item.id===button.dataset.id);
@@ -748,6 +1051,21 @@ function gateControls() {
   for (const element of document.querySelectorAll('form[data-form]')) {
     if(element.dataset.form.startsWith('radio:')){const radio=model.radios[element.dataset.form.split(':')[1]],power=element.querySelector('[name=power]'),custom=element.querySelector('[name=txpowerPercent]');if(power&&radio.powerAvailable===false){power.disabled=true;power.title='The running driver does not expose the TX power percentage MIB. Channel and width remain configurable.';}if(custom)custom.disabled=radio.powerAvailable===false;}
     if(element.dataset.form==='ipv6')ipv6Fields();
+    if(element.dataset.form==='performance'){
+      const fields=element.elements,manual=fields.governor.value==='userspace';
+      fields.frequencyKhz.disabled=!manual;
+      fields.timingValidated.closest('.form-row').hidden=manual;
+      fields.timingValidated.disabled=manual;
+      fields.timingValidated.required=!manual;
+      if(manual)fields.timingValidated.checked=false;
+      if(fields.boost){
+        fields.boost.disabled=!manual||fields.frequencyKhz.value!=='1400000';
+        fields.boost.closest('.form-row').hidden=fields.boost.disabled;
+        if(fields.boost.disabled)fields.boost.checked=false;
+        fields.boost.required=!fields.boost.disabled;
+      }
+    }
+    if(element.dataset.form==='recovery')element.elements.seconds.disabled=!element.elements.timed.checked;
     if(element.dataset.form==='tailscale'){const exit=element.querySelector('[name=exitNode]');const lan=element.querySelector('[name=allowLanAccess]');if(lan)lan.disabled=false;if(exit?.value&&lan){lan.checked=true;lan.disabled=true;lan.title='Required to keep LAN administration reachable while using an exit node';}}
     if(element.dataset.form==='wifi:iot'){const isolation=element.querySelector('[name=clientIsolation]');if(isolation){isolation.checked=true;isolation.disabled=true;isolation.title='Mandatory isolation for this zone';}}
     const values = valForm(element);
@@ -767,6 +1085,8 @@ function openMenu(){openModal('PHOEBUS / MENU',`<div class="menu-grid">${tabs.ma
 function handleAction(action,id) {
   if(action.startsWith('map-'))return topology.command(action,id);
   const run = promise => Promise.resolve(promise).catch(error => toast(error.message));
+  if(handleSSHAction(action,id)||handleAdguardAction(action,id))return;
+  if(action==='access-refresh'||action.startsWith('session-')||action.startsWith('guard-'))return run(accessAction(action,id));
   switch (action) {
     case 'cancel': closeModal(); break;
     case 'config-reload': inlineDirty=false;run(loadConfigs());break;
@@ -845,6 +1165,7 @@ function handleAction(action,id) {
       break;
     case 'open-topology': navigate('Topology'); break;
     case 'open-policies': navigate('Device rules'); break;
+    case 'sqm-refresh': run(refreshSqm().then(refreshAdmin)); break;
     case 'ts-refresh': run(refreshTailscale().then(refreshAdmin)); break;
     case 'event-refresh': readJournal('events'); break;
     case 'journal-refresh': readJournal('journal'); break;
@@ -874,13 +1195,20 @@ function handleAction(action,id) {
       if (service && !service.protected) run(reviewConfig('services',id,{enabled:!service.enabled}));
       break;
     }
-    case 'backup': {
-      const config=Object.fromEntries([...configurations.entries()].map(([key,value]) => [key,value.config]));
-      const url=URL.createObjectURL(new Blob([JSON.stringify({format:'router-redacted-observation-v1',config},null,2)],{type:'application/json'}));
-      const link=document.createElement('a'); link.href=url; link.download='router-redacted-config.json'; link.click(); setTimeout(() => URL.revokeObjectURL(url),3000);
-      toast('Exported the configuration sections read during this session. Credentials are excluded.');
+    case 'backup': run(exportSettings());break;
+    case 'restore-open': {
+      const input=$('settingsFile');
+      input.value='';input.onchange=()=>run(loadBackup(input.files[0]));input.click();break;
+    }
+    case 'restore-review': {
+      const key=$('restoreSection').value,params=restoreFile?.get(key);
+      if(params){closeModal();run(reviewConfig(...key.split('/'),params));}
       break;
     }
+    case 'reboot-open':
+      openModal('REBOOT / ROUTER','<p>Disconnect all clients and restart the router? Saved settings and keys will be retained.</p><div class="form-actions">'+btn('Cancel','cancel')+btn('Reboot now','reboot-now','','negative')+'</div>');break;
+    case 'reboot-now':
+      closeModal();run(diagnostic('reboot','confirm').then(()=>window.management.expired('Restart requested. Reconnect after the router boots.')));break;
     case 'logs-export': download('router-boot.log',journal.journal.text||'','text/plain');break;
     case 'demo-logout': window.management.logout(); break;
     case 'wifi-confirm': finishWifi('confirm'); break;
@@ -901,6 +1229,11 @@ async function handleForm(element) {
   const type=element.dataset.form;
   const values=valForm(element);
   try {
+    if(type==='performance'&&values.governor!=='userspace'&&!values.timingValidated)return toast('Verify manual transitions and LX timing first.');
+    if(type==='performance'&&values.governor==='userspace'&&Number(values.frequencyKhz)===1400000&&!values.boost)
+      return toast('Confirm experimental boost before selecting 1400 MHz.');
+    if(type==='ssh-key')return reviewConfig('sshkey',values.account,{action:'enroll',publicKey:values.publicKey,label:values.label,deviceIdentity:values.deviceIdentity});
+    if(type==='quarantine')return await accessAction('guard-quarantine',values.source.trim());
     if(type==='map-acl')return await topology.submit(element,values);
     if (type==='diagnostic') return runDiagnostic(values);
     if (type==='rule-add') {
@@ -929,7 +1262,7 @@ async function handleShell(command) {
   } catch (error) { toast(error.message); }
 }
 
-function tick(){if(configTransaction?.state==='pending_confirmation'&&$('confirmClock'))$('confirmClock').textContent=fmtTime(Math.max(0,Math.ceil((configTransaction.remaining_ms-(performance.now()-configSeen))/1000)));if(wifiTransaction?.state==='pending_confirmation'&&$('confirmClock'))$('confirmClock').textContent=fmtTime(Math.max(0,Math.ceil((wifiTransaction.remaining_ms-(performance.now()-wifiSeen))/1000)));sessionValid=remainingSession()>0;const text=$('sessionCountdown');if(text){text.textContent=sessionValid?fmtTime(remainingSession()):'EXPIRED';text.className=sessionValid?'timer':'frozen';}}
+function tick(){if(page==='network'&&sub.network==='performance')performanceTelemetry();if(configTransaction?.state==='pending_confirmation'&&$('confirmClock'))$('confirmClock').textContent=fmtTime(Math.max(0,Math.ceil((configTransaction.remaining_ms-(performance.now()-configSeen))/1000)));if(wifiTransaction?.state==='pending_confirmation'&&$('confirmClock'))$('confirmClock').textContent=fmtTime(Math.max(0,Math.ceil((wifiTransaction.remaining_ms-(performance.now()-wifiSeen))/1000)));sessionValid=remainingSession()>0;const text=$('sessionCountdown');if(text){text.textContent=sessionValid?fmtTime(remainingSession()):'EXPIRED';text.className=sessionValid?'timer':'frozen';}}
 let wifiTransaction=null,wifiTimer=null,wifiSeen=0;
 async function submitWifi(){if(!pending)return;const request={...pending};closeModal();try{const result=await window.management.api('/wifi/ssid','POST',request);wifiTransaction=result;wifiSeen=performance.now();if(result.state==='idle'||result.state==='committed'||result.state==='reverted'){toast('SSIDs are already configured.');return;}openConfirm();}catch(e){if(e.status&&e.status<500){toast('SSID change rejected: '+e.message);if(e.status!==401)window.management.refresh();return;}toast('Apply response: '+e.message+'. Checking router transaction state.');}pollWifi();}
 async function pollWifi(){if(wifiTimer)clearTimeout(wifiTimer);wifiTimer=null;if(!window.management.remaining())return;try{const result=await window.management.api('/wifi/transaction');wifiTransaction=result;wifiSeen=performance.now();if(['applying','pending_confirmation','rolling_back'].includes(result.state)){openConfirm();wifiTimer=setTimeout(pollWifi,1500);}else{confirming=null;closeModal();await window.management.refresh();render();toast(result.state==='committed'?(result.persistent?'SSID change saved persistently.':'SSID change confirmed in RAM.'):result.state==='reverted'?'Previous SSIDs restored.':result.state==='recovery_failed'?'Radio recovery failed; use SSH/console to inspect.':'No pending SSID change.');}}catch(e){if(e.status===401)return;wifiTimer=setTimeout(pollWifi,2000);}}
@@ -971,6 +1304,7 @@ window.addEventListener('router:state',event=>{
  if(!configurations.has(configKey('wifi','home')))home.enabled=home.band2||home.band5;
  model.clients=(v.devices?.items||[]).map(c=>({...c,medium:c.medium||'link unknown',rx:'n/a',tx:'n/a',signal:null,blocked:model.clients.find(old=>old.mac===c.mac)?.blocked??false,reserved:model.clients.find(old=>old.mac===c.mac)?.reserved??false}));
  model.services=model.services.filter(service=>!service.protected).concat((v.services||[]).map(x=>({...x,purpose:{mgmtd:'Supervisor',authd:'Argon2id and sessions',webd:'HTTPS and API',statsd:'Read-only sampler',configd:'Configuration gate'}[x.name]||'Service',pss:x.pss_kib==null?'n/a':(x.pss_kib/1024).toFixed(2),protected:true})));
+ if(onAccess()&&!inlineDirty&&!globalModal&&!configLoading)loadAccess();
  if(current==='Topology')topology.sync();
  if(current==='Logs'||current==='Events')readJournal(current==='Logs'?'journal':'events');
  if(page==='administration'&&sub.administration==='services')loadServices();
@@ -984,7 +1318,7 @@ window.addEventListener('router:state',event=>{
  $('managementStatus').textContent=v.persistent_storage?'PERSISTENT / CONFIGURATION':'RAM / CONFIGURATION';refreshAdmin();
 });
 window.addEventListener('router:snapshot',event=>{const v=event.detail,lan=v.interfaces?.find(x=>x.id==='lan'),wan=v.interfaces?.find(x=>x.id==='wan');if(lan?.ipv4_address)model.zones.home.gateway=lan.ipv4_address;if(wan&&!configurations.has(configKey('wan'))){model.network.wanAddress=wan.ipv4_address||'';model.network.wanMtu=wan.mtu??1500;}if(page==='network'&&['hardware','wan'].includes(sub.network))refreshAdmin();});
-window.addEventListener('router:logout',()=>{topology.reset();clearTimeout(configTimer);clearTimeout(tailscaleTimer);clearTimeout(terminalTimer);configTransaction=null;configurations.clear();configurationErrors.clear();sessionValid=false;shellOpen=false;closeModal();journal.events={};journal.journal={};supervision=[];serviceNote='';logQuery='';logLevel='all';tsSelected=tsSearch='';tsFilter='all';model.tailscale={peers:[]};model.deviceRoutes={};model.wireguard.profiles=[];model.clients=[];model.services=[];model.tailscale.peers=[];model.wireguard.peers=[];model.sshLeases=[];setPage('dashboard');});
+window.addEventListener('router:logout',()=>{topology.reset();restoreFile=null;sessions=[];guardState=adguardData=null;sshInventory={keys:[],sessions:[]};historyFilters={account:'',type:'',source:'',when:''};clearTimeout(configTimer);clearTimeout(tailscaleTimer);clearTimeout(terminalTimer);configTransaction=null;configurations.clear();configurationErrors.clear();sessionValid=false;shellOpen=false;closeModal();journal.events={};journal.journal={};supervision=[];serviceNote='';logQuery='';logLevel='all';tsSelected=tsSearch='';tsFilter='all';model.tailscale={peers:[]};model.deviceRoutes={};model.wireguard.profiles=[];model.clients=[];model.services=[];model.tailscale.peers=[];model.wireguard.peers=[];model.sshLeases=[];setPage('dashboard');});
 // The diagram is a view of native routes and rules. Gestures change only a
 // draft. reviewConfig re-reads the revision before accepting any mutation.
 const topology=(()=>{

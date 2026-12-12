@@ -231,7 +231,8 @@ static bool management_auxiliary(pid_t pid) {
   if (n > 0) {
     data[n] = 0;
     const char *name = strrchr(data, '/');
-    if (name && !strcmp(name + 1, "ssh-lease-guard"))
+    if (name && (!strcmp(name + 1, "ssh-lease-guard") ||
+                 !strcmp(name + 1, "access-guard")))
       return true;
   }
   return false;

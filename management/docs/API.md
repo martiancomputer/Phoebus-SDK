@@ -1,6 +1,6 @@
 # API.md — Management API Specification
 
-**Version:** 1.1
+**Version:** 1.2
 **Target:** Custom RTL9607C Linux firmware, BSP-7
 **Status:** Implementation specification
 
@@ -19,7 +19,7 @@ these do not enable the general persistent configuration API below.
 
 Mutations require the existing origin and CSRF checks. Apply returns `202`
 while the supervisor's bounded child applies and checks only changed radios.
-The 90-second confirmation window starts after verified apply. Replays of a
+The configured confirmation window starts after verified apply. Replays of a
 matching idempotency key return the same transaction; conflicting keys/data,
 stale revisions and concurrent changes are rejected. Starting with insufficient
 remaining session time is rejected rather than renewing the session.
@@ -40,7 +40,7 @@ Read, apply, confirm and revert use POST. Transaction status uses GET.
 Read accepts `{component,target}`. Apply accepts
 `{component,target,revision,idempotency_key,params}`. Confirm/revert accept
 `{transaction_id}`. These authenticated operations use the existing CSRF and
-origin checks. The supervisor owns the 30-second apply watchdog and 90-second
+origin checks. The supervisor owns the 30-second apply watchdog and configurable
 confirmation window. One transaction is admitted across both controllers.
 A fresh administrator session can confirm after changing the LAN address.
 
@@ -147,7 +147,7 @@ The configurable limits above are proposed v1 defaults, not measurements of the 
 
 ### Security invariants
 
-1. Sessions expire **900 seconds after successful authentication**, regardless of activity.
+1. Sessions expire **900, 1800 or 3600 seconds after successful authentication** (default 900), regardless of activity.
 2. Activity never renews an existing session.
 3. A reboot or `authd` restart invalidates all sessions.
 4. Session tokens contain at least 256 bits of cryptographically secure randomness.
@@ -164,7 +164,7 @@ Use `CLOCK_BOOTTIME` or another verified monotonic clock for authoritative sessi
 A successful login sets:
 
 ```http
-Set-Cookie: mgmt_sid=<opaque-token>; HttpOnly; Secure; SameSite=Strict; Path=/api/v1; Max-Age=900
+Set-Cookie: mgmt_sid=<opaque-token>; HttpOnly; Secure; SameSite=Strict; Path=/api/v1; Max-Age=<issued-lifetime-seconds>
 Cache-Control: no-store
 ```
 
@@ -418,7 +418,7 @@ Telemetry must not persist samples to flash by default.
 
 ## 7. Configuration transactions
 
-All connectivity-affecting configuration changes use a transaction with a **90-second confirmation window**.
+All connectivity-affecting configuration changes use a transaction with a **configured confirmation window**.
 
 The browser must never directly invoke shell commands or write vendor configuration files.
 
@@ -537,7 +537,7 @@ Response: `202 Accepted`.
 }
 ```
 
-The client polls the transaction status. When application succeeds, the backend enters `pending_confirmation` and starts the 90-second timer.
+The client polls the transaction status. When application succeeds, the backend enters `pending_confirmation` and starts the configured timer.
 
 An apply operation that stalls beyond its own deadline must fail and trigger rollback; the confirmation timer is not a substitute for an apply watchdog.
 
@@ -683,8 +683,61 @@ The API is ready for release only when:
 3. Authentication queue behavior is verified for one active, one waiting, and one rejected request.
 4. CSRF and origin validation are enforced on all mutations.
 5. Stale revisions and overlapping configuration transactions are rejected.
-6. The 90-second rollback works when the browser disconnects.
+6. The default 90-second rollback works when the browser disconnects.
 7. The rollback works when `configd` crashes.
 8. An unconfirmed configuration is recovered after reboot.
 9. `rtk_fc` policy changes are tested with pre-existing offloaded flows.
 10. All API performance and memory gates in `constraint.md` pass on the actual RTL9607C hardware.
+
+### Session administration
+
+POST `/api/v1/auth/sessions` requires a valid session, matching origin and CSRF token. Send `action` (list, end, others or all) and `id` (the opaque identifier for end, empty otherwise). Each response lists remaining sessions without bearer tokens. Web policy uses the webaccess settings adapter. A lifetime change only affects new sessions. Single-session mode replaces earlier tokens on the next successful login. In two-session mode a third login is rejected.
+
+
+## Configuration confirmation policy
+
+The authenticated `recovery/router` adapter stores `seconds` in the persistent
+configuration tree. The default is 90 seconds. Integers from 15 through 600
+set the timeout. An explicit zero commits successful applies immediately
+using the same durable commit function as manual confirmation. A policy
+change itself always requires confirmation within 90 seconds. Invalid files
+fall back to 90 seconds. Apply failures, watchdog timeouts and interrupted
+transactions still use the independent rollback path. With immediate commit,
+a valid but unreachable configuration can require local console recovery.
+
+
+The authenticated diagnostic POST accepts `storage` for local UBI and UBIFS
+accounting and `catalog` with a decimal offset for local XPKG inventory.
+Neither triggers network synchronization. The `reboot` action requires
+the literal target `confirm`, a valid session and CSRF approval. It invokes
+the supervised clean reboot path and rejects pending configuration work.
+The browser export contains supported public settings only. Restore imports
+one reviewed section at a time using its current revision and normal apply
+checks. Private keys, passwords and VPN profile secrets are excluded.
+
+## Performance and Ethernet telemetry
+
+The settings adapter `performance/router` represents the single CPUFreq
+policy shared by the four VPEs. Reads report the active governor, allowed
+governors, ordinary frequency table in kHz, boost availability, requested
+manual rate and effective limits. Actual clock, temperature and utilization
+come from the existing telemetry stream so ordinary activity does not make
+a review stale. Reads with `available=false` expose no controls.
+
+A manual change uses `governor=userspace` and one listed `frequencyKhz`.
+Only an explicit `boost=true` with 1400000 kHz can select experimental
+turbo. Its activation ends at reboot. Automatic governors require a zero
+manual rate, boost off and `timingValidated=true` after the operator has
+checked timing on this build. This declaration does not run a hardware
+test. Ordinary confirmed policies replay on boot only if the adapter can
+validate them. A failed replay does not block network recovery.
+
+Settings reads include `confirm_seconds` for the particular adapter. The
+recovery policy always requires 90 seconds for confirmation. The status
+response reports the current remaining time after apply.
+
+Interface `ipv4_address` reports the interface's own address. Only the
+bridge entry reports a bridge address. Physical links use current client
+inventory with matching bridge port for peer IPv4. Multiple clients are
+shown as a count. Missing counters are omitted. The four optional counters
+are `rx_errors`, `tx_errors`, `rx_drops` and `tx_drops`.

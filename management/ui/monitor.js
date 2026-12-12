@@ -137,7 +137,7 @@ const Telemetry = (() => {
       '<section class="tl-compute" aria-label="Compute telemetry">'+panelHead('Compute / memory','cpu','System')+'<div class="tl-cpu-caption"><b id="tl-frequency">— MHz</b><small id="tl-policy">Policy unreported</small></div><div id="tl-vpes" class="tl-vpes"></div><div class="tl-inline-stats"><span>LOAD / 1 · 5 · 15m</span><span id="tl-load">— / — / —</span></div>'+
       '<div class="tl-memory"><div class="tl-memory-line"><span>MEMORY</span><strong id="tl-memory-summary">— / — MiB</strong></div><div class="tl-track" role="meter" aria-label="Memory used" aria-valuemin="0" aria-valuemax="100" id="tl-memory-meter"><i id="tl-memory-fill"></i></div><div class="tl-memory-foot"><span id="tl-memory-available">Available —</span><span id="tl-memory-cache">Cache —</span></div></div>'+
       '<div class="tl-compute-end"><span>UPTIME <b id="tl-uptime">—</b></span><span id="tl-throttle">Throttling —</span></div></section></div>'+
-      '<div class="tl-bottom"><section class="tl-region" aria-label="Physical port telemetry">'+panelHead('Physical links','port','Networks')+'<div class="tl-ports" id="tl-ports"></div><div class="tl-ports-caption">RX / TX Mb/s · direction at router interface<br><span id="tl-port-errors">Errors / drops unreported</span></div></section>'+
+      '<div class="tl-bottom"><section class="tl-region" aria-label="Physical port telemetry">'+panelHead('Physical links','port','Ethernet ports')+'<div class="tl-ports" id="tl-ports"></div><div class="tl-ports-caption"><span id="tl-port-errors">Errors / drops unreported</span></div></section>'+
       '<section class="tl-region" aria-label="Radio telemetry">'+panelHead('Radios','wifi','Wireless')+'<div id="tl-radios"></div></section>'+
       '<section class="tl-region" aria-label="Forwarding telemetry">'+panelHead('Forwarding','shield','Acceleration')+'<dl class="tl-pairs" id="tl-forwarding"></dl></section></div></div>'+
       '<div class="tl-support"><section class="tl-region" aria-label="Connected clients">'+panelHead('Clients / top activity','monitor','Clients')+'<div class="tl-clients-summary"><strong id="tl-client-count">—</strong><span id="tl-client-summary">Online clients unreported</span></div><div class="tl-client-list" id="tl-client-list"></div></section>'+
@@ -146,7 +146,7 @@ const Telemetry = (() => {
       '<section class="tl-events" aria-label="Recent observations"><div class="tl-panel-head"><h2 class="tl-title">'+I('clock')+' Recent observations</h2><button class="tl-link" data-signal-action="navigate(\'Events\')">Session activity</button></div><div class="tl-event-list" id="tl-event-list"></div></section>';
   }
   function update() {
-    if(!['Overview','Traffic'].includes(current)||!document.getElementById('tl-board'))return;
+    if(document.hidden||current!=='Traffic'||!document.getElementById('tl-board'))return;
     const s=state.sample||normalize({schema:'phoebus.telemetry.v1',timestamp:new Date().toISOString()}),status=freshness(),demo=state.mode==='demo';
     const board=document.getElementById('tl-board');board.classList.toggle('tl-frozen',state.paused);board.classList.toggle('tl-stale',status.stale);
     valText('tl-source-label',status.label);valText('tl-source-detail',status.detail);
@@ -179,21 +179,30 @@ const Telemetry = (() => {
     const footer=document.querySelector('#content>.footer');if(footer){const spans=footer.querySelectorAll(':scope>span');if(spans[0])spans[0].textContent='PHOEBUS / '+(s.router.model||'ROUTER');if(spans[1])spans[1].textContent='LOCAL CONFIG MODEL · '+status.label;}
     drawTraffic();
   }
+  const portMarkup=new WeakMap();
   function updatePorts(s) {
     const ports=s.interfaces?.filter(p=>p.role==='wan'||p.role==='lan')||[];
     const container=document.getElementById('tl-ports'),active=document.activeElement;
     const focusedKey=container?.contains(active)?active.getAttribute('data-tl-port-key'):null;
-    html('tl-ports',ports.length?ports.slice(0,5).map((p,index)=>{
+    const head='<div class="link-row link-head"><span>Port</span><span>Link</span><span>IPv4</span><span>RX Mb/s</span><span>TX Mb/s</span></div>';
+    const markup=ports.length?head+ports.slice(0,5).map((p,index)=>{
       const key=p.role+'|'+(p.id||p.label||String(index));
-      const speed=p.speedMbps===null?'—':p.speedMbps>=1000?fmt(p.speedMbps/1000,Number.isInteger(p.speedMbps/1000)?0:1)+' GbE':fmt(p.speedMbps)+' Mb/s';
-      const status=p.adminUp===false?'Disabled':p.carrier===false?'No link':p.carrier===true?(p.duplex||'—'):'Unreported';
-      const title=(p.label||p.id||'Port')+' · RX / TX errors '+fmt(p.rxErrors)+' / '+fmt(p.txErrors)+' · drops '+fmt(p.rxDrops)+' / '+fmt(p.txDrops);
-      return '<button class="tl-port '+(p.carrier?'up':'')+'" data-tl-port-key="'+e(key)+'" title="'+e(title)+'" data-signal-action="navigate(\''+(p.role==='wan'?'Internet':'Networks')+'\')"><span class="tl-port-label">'+e(p.label||p.id||'Port')+'<i class="tl-dot '+(p.carrier?'':'hollow')+'"></i></span><span class="tl-port-face" aria-hidden="true"></span><span class="tl-port-speed">'+speed+'</span><small>'+e(p.ipv4||status)+'</small><span class="tl-port-rates">'+fmt(p.rxMbps,1)+' / '+fmt(p.txMbps,1)+'</span></button>';
-    }).join(''):'<div class="tl-empty">'+(s.interfaces===null?'Port state unreported':'No WAN/LAN ports in this sample')+'</div>');
+      const up=p.carrier===true&&p.adminUp!==false;
+      const speed=!up?(p.adminUp===false?'Off':p.carrier===false?'Down':'—'):
+        !p.speedMbps?'Up':p.speedMbps>=1000?p.speedMbps/1000+' GbE':p.speedMbps+' Mb/s';
+      const rate=v=>!up||v==null?'—':v>0&&v<0.1?'&lt;0.1':fmt(v,v>=100?0:1);
+      const label=p.label||p.id||'Port';
+      const title=label+' · RX / TX errors '+fmt(p.rxErrors)+' / '+fmt(p.txErrors)+' · drops '+fmt(p.rxDrops)+' / '+fmt(p.txDrops);
+      return '<button class="link-row'+(up?' online':'')+'" data-tl-port-key="'+e(key)+'" title="'+e(title)+'" data-signal-action="navigate(\''+(p.role==='wan'?'Internet':'Ethernet ports')+'\')"><strong>'+I('port')+e(label)+'</strong><span>'+speed+'</span><span>'+e(up&&p.ipv4?p.ipv4:'—')+'</span><span>'+rate(p.rxMbps)+'</span><span>'+rate(p.txMbps)+'</span></button>';
+    }).join(''):'<div class="tl-empty">No physical interfaces reported</div>';
+    if(container&&(portMarkup.get(container)!==markup)){
+      container.innerHTML=markup;
+      portMarkup.set(container,markup);
+    }
     if(focusedKey!==null){const replacement=[...container.querySelectorAll('[data-tl-port-key]')].find(p=>p.getAttribute('data-tl-port-key')===focusedKey);if(replacement&&replacement!==document.activeElement)replacement.focus({preventScroll:true});}
     const errors=ports.length&&ports.every(p=>p.rxErrors!==null&&p.txErrors!==null)?ports.reduce((n,p)=>n+p.rxErrors+p.txErrors,0):null;
     const drops=ports.length&&ports.every(p=>p.rxDrops!==null&&p.txDrops!==null)?ports.reduce((n,p)=>n+p.rxDrops+p.txDrops,0):null;
-    valText('tl-port-errors','Errors '+fmt(errors)+' · drops '+fmt(drops)+' · cumulative');
+    valText('tl-port-errors',errors===null&&drops===null?'':'Errors '+fmt(errors)+' · drops '+fmt(drops)+' · cumulative');
   }
   function updateRadios(s) {
     html('tl-radios',s.radios?.length?s.radios.map(r=>'<div class="tl-radio"><div class="tl-radio-band">'+e(r.band||r.id||'Radio')+'<small>'+e(r.enabled===null?'UNKNOWN':r.enabled?'ON':'OFF')+'</small></div><div class="tl-radio-info">CH '+fmt(r.channel)+' / '+fmt(r.widthMHz)+' MHz<br>Airtime '+(r.utilizationPct===null?'unreported':fmt(r.utilizationPct)+'%')+'</div><div class="tl-radio-count">'+fmt(r.stations)+'<small>clients</small></div></div>').join(''):'<div class="tl-empty">Radio state unreported</div>');
@@ -272,11 +281,11 @@ const Telemetry = (() => {
 /* Shell navigation shares the existing validated configuration adapters. */
 const SignalPages=[
  ['Observe',[['Overview','dashboard'],['Topology','topology'],['Clients','devices'],['Traffic','dashboard'],['Acceleration','network','hardware'],['Events','events'],['Logs','diagnostics','logs']]],
- ['Configure',[['Internet','network','wan'],['Wireless','network','wireless'],['SSIDs','wifi'],['Networks','network','zones'],['Firewall','network','firewall'],['Device rules','network','policies'],['QoS','network','sqm'],['DNS & DHCP','network','dns'],['VPN','network','wireguard'],['Tailscale','network','tailscale'],['Routes','network','routing']]],
- ['Maintain',[['System','administration','system'],['Storage','storage'],['Packages','packages'],['Services','administration','services'],['Updates','updates'],['Recovery','recovery'],['Diagnostics','diagnostics','tools'],['Ethernet ports','diagnostics','ports'],['Optics','diagnostics','pon'],['Terminal','administration','shell'],['Settings','administration','access'],['GPIO / LEDs','administration','leds']]]
+ ['Configure',[['Internet','network','wan'],['Wireless','network','wireless'],['SSIDs','wifi'],['Networks','network','zones'],['Firewall','network','firewall'],['Device rules','network','policies'],['QoS','network','sqm'],['Performance','network','performance'],['DNS & DHCP','network','dns'],['AdGuard Home','network','adguard'],['VPN','network','wireguard'],['Tailscale','network','tailscale'],['Routes','network','routing']]],
+ ['Maintain',[['System','administration','system'],['Storage','storage'],['Packages','packages'],['Services','administration','services'],['Diagnostics','diagnostics','tools'],['Ethernet ports','diagnostics','ports'],['Terminal','administration','shell'],['Settings','administration','access'],['GPIO / LEDs','administration','leds']]]
 ];
 const pageLabels = {
-  Overview:'Resource monitor', SSIDs:'Wi-Fi networks', Networks:'LAN & VLANs',
+  Packages:'Packages & updates', Overview:'Resource monitor', SSIDs:'Wi-Fi networks', Networks:'LAN & VLANs',
   Wireless:'Radio settings', VPN:'WireGuard', Settings:'Access & SSH',
   Internet:'Internet / WAN', Routes:'Routes & IPv6', QoS:'Traffic shaping'
 };
@@ -457,10 +466,97 @@ function recordObservation(label,text) {
 }
 window.addEventListener('router:session',()=>recordObservation('Session','Signed in'));
 window.addEventListener('router:error',event=>recordObservation('Request failed',event.detail.code));
+let maintainGeneration=0, catalog=[],disk=null;
+const maintenanceRead=(tool,target='')=>window.management.api('/diagnostic','POST',{tool,target});
+const mib=n=>(n/1048576).toFixed(2)+' MiB';
+function storageParts(d){
+ const total=d.boot+d.env+d.system,used=d.used+d.kernel;
+ const boot=d.boot===1048576?[
+  ['Bismarck',262144,'#efb849'],['U-Boot · two copies',524288,'#dd7961'],['Boot reserve',262144,'#b690c4']
+ ]:[['Boot area',d.boot,'#efb849']];
+ const parts=[
+  ['Firmware image',d.kernel,'var(--hot)'],['Persistent files',d.used,'#41968e'],
+  ['Available for files',d.available,'#a5c9c8'],['Kernel volume headroom',d.kernelCapacity-d.kernel,'#667d94'],
+  ['Unallocated UBI',d.unallocated,'#9885bc'],
+  ['UBI / UBIFS overhead and reserves',d.system-d.kernelCapacity-d.used-d.available-d.unallocated,'#858783'],
+  ...boot,['Environment',d.env,'#b75d3f']];
+ if(!total||parts.some(([,n])=>!Number.isSafeInteger(n)||n<0))throw Error('Storage measurement incomplete');
+ return {total,used,parts};
+}
+function storageView(d){
+ const {total,used,parts}=storageParts(d);
+ let at=0;
+ const segments=parts.map(([name,n,color])=>{
+   const span=n/total*100,offset=at;at+=span;
+   return '<circle cx="100" cy="100" r="78" pathLength="100" stroke="'+color+'" stroke-dasharray="'+span+' '+(100-span)+'" stroke-dashoffset="'+(-offset)+'"><title>'+e(name+' · '+mib(n))+'</title></circle>';
+ }).join('');
+ const line=(label,v)=>'<div class="flash-line"><span>'+e(label)+'</span><b>'+e(v)+'</b></div>';
+ return `<div class="flash-layout"><section class="section"><div class="panel-tab">NAND allocation</div>
+ <div class="flash-plot"><div class="flash-ring"><svg viewBox="0 0 200 200" role="img" aria-label="Physical NAND allocation"><g fill="none" stroke-width="36" transform="rotate(-90 100 100)">${segments}</g></svg>
+ <div><strong>${total/1048576}</strong>MiB NAND</div></div>
+ <div>${parts.map(([label,n,color])=>line(label,mib(n)).replace('<span>','<span><i style="background:'+color+'"></i>')).join('')}</div></div></section>
+ <section class="section"><div class="panel-tab">Persistent storage</div><div class="flash-num">${mib(d.available)} <small>free</small></div>
+ <progress aria-label="Persistent space used" value="${d.used}" max="${d.rootCapacity}"></progress>
+ ${line('Files used',mib(d.used))}${line('Usable filesystem',mib(d.rootCapacity))}${line('Rootdata volume',mib(d.rootVolume))}
+ ${line('System UBI partition',mib(d.system))}${line('Firmware + files',mib(used))}
+ ${line('Bad blocks',d.bad<0?'—':d.bad)}${line('Uncorrectable ECC',d.ecc<0?'—':d.ecc)}
+ <p class="cmd-note">Boot and environment values are reserved capacities. Only filesystem free space is available for new files.</p></section></div>`;
+}
+function catalogRows(){
+ const list=document.getElementById('pkgRows');if(!list)return;
+ const q=document.getElementById('pkgSearch').value.trim().toLowerCase(),f=document.getElementById('pkgFilter').value;
+ const rows=catalog.filter(p=>(!f||p[f])&&[p.name,p.local,p.version].some(x=>x.toLowerCase().includes(q)));
+ document.getElementById('pkgCount').textContent=rows.length+' / '+catalog.length;
+ list.innerHTML=rows.map(p=>'<tr>'+[p.name,p.local||'—',p.version||'—',p.size?(p.size/1024).toFixed(1)+' KiB':'—',p.upgrade?'Update available':!p.local?'Available':!p.version?'Local only':p.local===p.version?'Current':'Installed'].map(x=>'<td>'+e(x)+'</td>').join('')+'</tr>').join('')||'<tr><td colspan="5">No matching packages</td></tr>';
+}
+async function fillMaintenance(name){
+ const el=document.getElementById('maintenanceBody'),request=++maintainGeneration;
+ const stale=()=>request!==maintainGeneration||current!==name||!el?.isConnected||!window.management.remaining();
+ if(!el||!window.management.remaining())return;
+ try{
+  if(name==='Storage'){
+   const data=await maintenanceRead('storage');
+   if(stale())return;
+   disk=data;el.innerHTML=storageView(data);return;
+  }
+  let info,rows=[];
+  do {
+   const pg=await maintenanceRead('catalog',String(rows.length));
+   if(stale())return;
+   if((info&&info.sequence!==pg.sequence)||pg.total>192||!Array.isArray(pg.rows)||(!pg.rows.length&&pg.total>rows.length))throw Error('Index changed. Refresh the list.');
+   info=pg;rows.push(...pg.rows);
+  }while(rows.length<info.total&&rows.length<192);
+  catalog=rows;
+  el.innerHTML=`<section class="section"><div class="pkg-head"><div class="panel-tab">Local package index</div><span id="pkgCount"></span></div>
+  <div class="meta-top">${info.sequence==='0'?'No valid local index. Run xpkg -Sy on the router.':'Snapshot '+e(info.sequence)+' · '+info.indexed+' indexed'} · ${info.installed} installed · ${rows.filter(r=>r.upgrade).length} updates</div>
+  <div class="pkg-head"><input type="search" class="tui-input" placeholder="Search packages or versions" aria-label="Search local package index" id="pkgSearch"><select class="tui-select" id="pkgFilter" aria-label="Package status"><option value="">All packages</option><option value="local">Installed</option><option value="upgrade">Updates</option></select></div>
+  <div class="table-wrap"><table class="data-table"><thead><tr><th>Package</th><th>Installed</th><th>Repository</th><th>Download</th><th>Status</th></tr></thead><tbody id="pkgRows"></tbody></table></div></section>
+  <section class="section"><div class="panel-tab">Updates</div><p>Refresh the signed index with <code>xpkg -Sy</code> or upgrade packages with <code>xpkg -Syu</code> in the terminal. Reload this list after synchronization.</p><p>Firmware · <span id="pkgRelease">—</span> · Signed kernel updates via XPKG</p><button class="tui-btn" data-signal-page="Terminal">Terminal →</button></section>`;
+  document.getElementById('pkgSearch').oninput=catalogRows;
+  document.getElementById('pkgFilter').onchange=catalogRows;catalogRows();
+  const d=await maintenanceRead('storage').catch(()=>null);
+  if(d&&!stale())document.getElementById('pkgRelease').textContent=d.release||'—';
+ }catch(err){if(!stale())el.textContent='Unable to read '+name.toLowerCase()+'. '+err.message;}
+}
 function signalCustom(name){
  if(name==='Events')return window.routerAdmin.eventPage();
- const packages=signalState?.packages||{},observed=Object.entries(packages).map(([k,v])=>'<tr><td>'+e(k.replaceAll('_',' '))+'</td><td>'+e(v?'Installed':'Not detected')+'</td></tr>').join('');const cards={Storage:['Persistent storage',signalState?.persistent_storage?'Persistent configuration storage is mounted. Saved settings, identities and keys are retained.':'Persistent storage status is not available.'],Updates:['Firmware updates','Firmware updates use the signed XPKG workflow. The current API does not expose a browser firmware-upload operation.'],Recovery:['Configuration recovery','Configuration changes use the server-owned confirmation deadline and automatic rollback. Use System for supported backup and restore actions.'],Packages:['Package capabilities','These capabilities are observed on the router. Package installation remains available through XPKG; this API does not expose package mutations.']};const card=cards[name];return '<div class="signal-page-head"><span class="caps">Maintain / '+e(name)+'</span><h1>'+e(card[0])+'</h1></div><section class="section"><div class="pad"><p>'+e(card[1])+'</p>'+(name==='Packages'?'<table><thead><tr><th>Capability</th><th>Observed state</th></tr></thead><tbody>'+observed+'</tbody></table>':'')+'<div class="actions"><button class="btn" data-signal-page="System">System configuration</button><button class="btn" data-signal-page="Diagnostics">Diagnostics</button></div></div></section>';}
-function navigate(name){const page=SignalPages.flatMap(g=>g[1]).find(p=>p[0]===name);if(!page)return;current=name;signalNavigating=true;closeDrawer();document.getElementById('searchbg').classList.remove('show');if(page[1]==='topology'||['storage','packages','updates','recovery','events'].includes(page[1])){window.routerAdmin?.nav('dashboard');document.getElementById('dashboardView').innerHTML=page[1]==='topology'?window.routerAdmin.topology.view():signalCustom(name);if(name==='Topology')window.routerAdmin.topology.mount();}else if(page[1]==='dashboard'){window.routerAdmin?.nav('dashboard');document.getElementById('dashboardView').innerHTML=dashboardMarkup();if(signalSnapshot)signalIngest(signalSnapshot);}else if(page[2])window.routerAdmin?.sub(page[1],page[2]);else window.routerAdmin?.nav(page[1]);signalNavigating=false;signalNav();if(name==='Events'||name==='Logs')window.routerAdmin?.readJournal(name==='Logs'?'journal':'events');try{history.replaceState(null,'','#'+encodeURIComponent(name));}catch{}window.scrollTo({top:0,behavior:'instant'});}
+ return '<div class="overview-tools"><span class="uptime">'+(name==='Storage'?'Flash / UBI':'XPKG / local')+'</span><button class="tui-btn" data-signal-page="'+name+'">Refresh</button></div><div id="maintenanceBody" aria-live="polite">Reading local data…</div>';
+}
+function navigate(name){if(name==='Updates')name='Packages';if(name==='Recovery')name='System';const page=SignalPages.flatMap(g=>g[1]).find(p=>p[0]===name);if(!page)return;current=name;signalNavigating=true;closeDrawer();document.getElementById('searchbg').classList.remove('show');if(page[1]==='topology'||['storage','packages','events'].includes(page[1])){window.routerAdmin?.nav('dashboard');document.getElementById('dashboardView').innerHTML=page[1]==='topology'?window.routerAdmin.topology.view():signalCustom(name);if(name==='Topology')window.routerAdmin.topology.mount();if(name==='Storage'||name==='Packages')fillMaintenance(name);}else if(page[1]==='dashboard'){window.routerAdmin?.nav('dashboard');document.getElementById('dashboardView').innerHTML=dashboardMarkup();if(signalSnapshot)signalIngest(signalSnapshot);}else if(page[2])window.routerAdmin?.sub(page[1],page[2]);else window.routerAdmin?.nav(page[1]);signalNavigating=false;signalNav();if(name==='Events'||name==='Logs')window.routerAdmin?.readJournal(name==='Logs'?'journal':'events');try{history.replaceState(null,'','#'+encodeURIComponent(name));}catch{}window.scrollTo({top:0,behavior:'instant'});}
+function linkAddress(p,lan,devices){
+ if(!p.carrier||p.admin_up===false)return null;
+ if(p.id==='wan')return p.ipv4_address||null;
+ const bridge=lan?.ipv4_address;
+ if(p.ipv4_source!=='lan_bridge'&&p.ipv4_address&&p.ipv4_address!==bridge)return p.ipv4_address;
+ if(!p.name)return null;
+ const peers=new Set();
+ for(const d of devices){
+  const ip=d.ipv4||d.ip;
+  if(d.current===true&&d.medium===p.name&&ip!==bridge&&typeof ip==='string'&&
+     ip.split('.').length===4&&ip.split('.').every(n=>/^\d{1,3}$/.test(n)&&Number(n)<=255))peers.add(ip);
+ }
+ return peers.size>1?peers.size+' clients':peers.values().next().value||null;
+}
 function signalIngest(s){
  const previousWAN=signalSnapshot?.interfaces?.find(x=>x.id==='wan');
  const nextWAN=s.interfaces?.find(x=>x.id==='wan');
@@ -474,7 +570,7 @@ function signalIngest(s){
    while(resourceSamples.length>480||resourceSamples[0].sample_boottime_ms<t-120000)resourceSamples.shift();
  }
  drawResources();const v=signalState||{},interfaces=s.interfaces||[],wan=interfaces.find(x=>x.id==='wan'),lan=interfaces.find(x=>x.id==='lan'),devices=v.devices?.items||[],active=devices.filter(d=>d.current===true),wireless=active.filter(d=>/wireless|wi-fi|wlan|ghz/i.test(d.medium||'')),wired=active.filter(d=>/wired|ethernet|^lan/i.test(d.medium||'')),classified=wireless.length+wired.length===active.length;const mbps=x=>typeof x==='number'&&Number.isFinite(x)?x*8/1e6:null;const mode=v.offload?.mode;
- const sample={schema:'phoebus.telemetry.v1',boottime:t,events:observations,timestamp:s.sample_time||new Date().toISOString(),router:{model:window.management.summary?.device?.platform,uptimeSeconds:s.uptime_seconds},wan:{state:wan?.carrier?'up':'down',carrier:wan?.carrier,speedMbps:wan?.speed_mbps,ipv4:wan?.ipv4_address,rxMbps:mbps(wan?.rx_bytes_per_second),txMbps:mbps(wan?.tx_bytes_per_second),rxBytes:wan?.rx_bytes,txBytes:wan?.tx_bytes},cpu:{utilizationPct:s.cpu_usage_percent,frequencyMHz:s.cpu_frequency_khz==null?null:s.cpu_frequency_khz/1000,vpes:s.cpus?.map(c=>c.usage_percent),load:s.load_averages},memory:{totalBytes:s.memory_total_bytes,availableBytes:s.memory_available_bytes,usedBytes:s.memory_total_bytes==null||s.memory_available_bytes==null?null:s.memory_total_bytes-s.memory_available_bytes,cacheBytes:s.memory_cached_bytes},thermal:{socC:s.soc_temperature_millicelsius==null?null:s.soc_temperature_millicelsius/1000},interfaces:interfaces.filter(x=>x.id==='wan'||/^lan[1-4]$/.test(x.id)).map(x=>({id:x.id,label:x.id==='wan'?'WAN':'LAN '+x.id.slice(3),role:x.id==='wan'?'wan':'lan',ipv4:x.ipv4_address,adminUp:x.admin_up,carrier:x.carrier,speedMbps:x.speed_mbps,rxMbps:mbps(x.rx_bytes_per_second),txMbps:mbps(x.tx_bytes_per_second)})),radios:[['band2','2.4 GHz'],['band5','5 GHz']].map(([key,band])=>{const r=v.wifi?.home?.[key]||{};return{id:key,band,enabled:r.carrier,channel:r.channel,widthMHz:r.width_mhz};}),clients:{online:active.length,wired:classified?wired.length:null,wireless:classified?wireless.length:null,items:devices.map(d=>({id:d.mac,name:d.name||d.hostname,address:d.ipv4||d.ip,link:d.medium,online:d.current}))},forwarding:{conntrack:{count:v.conntrack?.count,limit:v.conntrack?.maximum},software:{enabled:mode==null?null:[1,2].includes(mode)},hardware:{requested:mode==null?null:[1,3].includes(mode),activeFlows:v.flow_counters?.hardware_flows,health:mode==null?'Unavailable':'Mode '+mode+' · '+(v.flow_counters?.cache_entries??'—')+' cached flows'}},network:{lanIPv4:lan?.ipv4_address,dns:{},dhcp:{},vpn:{}},services:(v.services||[]).map(x=>({id:x.name,label:x.name,state:x.pid?'running':'unknown'})),storage:{rootMode:v.persistent_storage?'SquashFS / persistent configuration':null,dataMount:v.persistent_storage?'UBIFS / rootdata':null}};
+ const sample={schema:'phoebus.telemetry.v1',boottime:t,events:observations,timestamp:s.sample_time||new Date().toISOString(),router:{model:window.management.summary?.device?.platform,uptimeSeconds:s.uptime_seconds},wan:{state:wan?.carrier?'up':'down',carrier:wan?.carrier,speedMbps:wan?.speed_mbps,ipv4:wan?.ipv4_address,rxMbps:mbps(wan?.rx_bytes_per_second),txMbps:mbps(wan?.tx_bytes_per_second),rxBytes:wan?.rx_bytes,txBytes:wan?.tx_bytes},cpu:{utilizationPct:s.cpu_usage_percent,frequencyMHz:s.cpu_frequency_khz==null?null:s.cpu_frequency_khz/1000,vpes:s.cpus?.map(c=>c.usage_percent),load:s.load_averages},memory:{totalBytes:s.memory_total_bytes,availableBytes:s.memory_available_bytes,usedBytes:s.memory_total_bytes==null||s.memory_available_bytes==null?null:s.memory_total_bytes-s.memory_available_bytes,cacheBytes:s.memory_cached_bytes},thermal:{socC:s.soc_temperature_millicelsius==null?null:s.soc_temperature_millicelsius/1000},interfaces:interfaces.filter(x=>x.id==='wan'||/^lan[1-4]$/.test(x.id)).map(x=>({id:x.id,label:x.id==='wan'?'WAN':'LAN '+x.id.slice(3),role:x.id==='wan'?'wan':'lan',ipv4:linkAddress(x,lan,devices),adminUp:x.admin_up,carrier:x.carrier,speedMbps:x.speed_mbps,rxMbps:mbps(x.rx_bytes_per_second),txMbps:mbps(x.tx_bytes_per_second),rxErrors:x.rx_errors,txErrors:x.tx_errors,rxDrops:x.rx_drops,txDrops:x.tx_drops})),radios:[['band2','2.4 GHz'],['band5','5 GHz']].map(([key,band])=>{const r=v.wifi?.home?.[key]||{};return{id:key,band,enabled:r.carrier,channel:r.channel,widthMHz:r.width_mhz};}),clients:{online:active.length,wired:classified?wired.length:null,wireless:classified?wireless.length:null,items:devices.map(d=>({id:d.mac,name:d.name||d.hostname,address:d.ipv4||d.ip,link:d.medium,online:d.current}))},forwarding:{conntrack:{count:v.conntrack?.count,limit:v.conntrack?.maximum},software:{enabled:mode==null?null:[1,2].includes(mode)},hardware:{requested:mode==null?null:[1,3].includes(mode),activeFlows:v.flow_counters?.hardware_flows,health:mode==null?'Unavailable':'Mode '+mode+' · '+(v.flow_counters?.cache_entries??'—')+' cached flows'}},network:{lanIPv4:lan?.ipv4_address,dns:{},dhcp:{},vpn:{}},services:(v.services||[]).map(x=>({id:x.name,label:x.name,state:x.pid?'running':'unknown'})),storage:{usedBytes:disk?.used,totalBytes:disk?.rootCapacity,badBlocks:disk?.bad>=0?disk.bad:null,eccUncorrectable:disk?.ecc>=0?disk.ecc:null,rootMode:v.persistent_storage?'SquashFS / persistent configuration':null,dataMount:v.persistent_storage?'UBIFS / rootdata':null}};
  try{Telemetry.push(sample);}catch(error){document.getElementById('liveStatus').textContent='TELEMETRY ERROR';toast('Telemetry: '+error.message);}
 }
 function signalSearch(){const q=document.getElementById('q').value.toLowerCase();document.getElementById('results').innerHTML=SignalPages.flatMap(g=>g[1]).filter(p=>(p[0]+' '+pageLabel(p[0])).toLowerCase().includes(q)).map(p=>'<button class="result" data-signal-page="'+e(p[0])+'">'+e(pageLabel(p[0]))+'</button>').join('');}
@@ -484,7 +580,7 @@ document.addEventListener('mousemove',ev=>{if(ev.target.closest('#tl-chart'))Tel
 document.addEventListener('mouseout',ev=>{const c=ev.target.closest('#tl-chart');if(c&&!c.contains(ev.relatedTarget))Telemetry.clearPointer();});
 document.addEventListener('keydown',ev=>{if(!window.management.remaining())return;if((ev.ctrlKey||ev.metaKey)&&ev.key.toLowerCase()==='k'){ev.preventDefault();document.querySelector('[data-signal-action="search"]').click();}if(ev.key==='Escape'){closeDrawer();document.getElementById('searchbg').classList.remove('show');}});
 window.addEventListener('router:snapshot',ev=>signalIngest(ev.detail));
-window.addEventListener('router:state',ev=>{signalState=ev.detail;if(signalSnapshot)signalIngest(signalSnapshot);});
+window.addEventListener('router:state',ev=>{const first=!signalState;signalState=ev.detail;if(first&&['Storage','Packages'].includes(current))fillMaintenance(current);if(signalSnapshot)signalIngest(signalSnapshot);});
 window.addEventListener('router:logout',()=>{
  closeDrawer();
  document.getElementById('drawer').replaceChildren();
@@ -494,8 +590,8 @@ window.addEventListener('router:logout',()=>{
  document.getElementById('searchbg').classList.remove('show');
  document.getElementById('adminPage').replaceChildren();
  document.getElementById('adminDialogBody').replaceChildren();
- observations.length=0;resourceSamples.length=0;signalState=signalSnapshot=null;Telemetry.reset();document.getElementById('dashboardView').replaceChildren();});
+ maintainGeneration++;catalog=[];disk=null;observations.length=0;resourceSamples.length=0;signalState=signalSnapshot=null;Telemetry.reset();document.getElementById('dashboardView').replaceChildren();});
 window.addEventListener('router:navigation',ev=>{if(signalNavigating)return;const {page,sub}=ev.detail;const match=SignalPages.flatMap(g=>g[1]).find(p=>p[1]===page&&(!p[2]||p[2]===sub[page]));if(match){current=match[0];signalNav();if(page==='dashboard')document.getElementById('dashboardView').innerHTML=dashboardMarkup();}});
-document.addEventListener('DOMContentLoaded',()=>{document.getElementById('q').addEventListener('input',signalSearch);document.getElementById('drawerbg').addEventListener('click',ev=>{if(ev.target===ev.currentTarget)closeDrawer();});document.getElementById('searchbg').addEventListener('click',ev=>{if(ev.target===ev.currentTarget)ev.currentTarget.classList.remove('show');});try{document.body.classList.toggle('light',localStorage.getItem('signal-field-theme')==='light');document.body.classList.toggle('console-dark',localStorage.getItem('console-contrast')==='dark');}catch{}const hash=decodeURIComponent(location.hash.slice(1));navigate(SignalPages.flatMap(g=>g[1]).some(p=>p[0]===hash)?hash:'Overview');});
+document.addEventListener('DOMContentLoaded',()=>{document.getElementById('q').addEventListener('input',signalSearch);document.getElementById('drawerbg').addEventListener('click',ev=>{if(ev.target===ev.currentTarget)closeDrawer();});document.getElementById('searchbg').addEventListener('click',ev=>{if(ev.target===ev.currentTarget)ev.currentTarget.classList.remove('show');});try{document.body.classList.toggle('light',localStorage.getItem('signal-field-theme')==='light');document.body.classList.toggle('console-dark',localStorage.getItem('console-contrast')==='dark');}catch{}const hash=decodeURIComponent(location.hash.slice(1));navigate(['Updates','Recovery'].includes(hash)||SignalPages.flatMap(g=>g[1]).some(p=>p[0]===hash)?hash:'Overview');});
 
 window.addEventListener('router:visible',drawResources);

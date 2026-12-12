@@ -24,6 +24,7 @@
 #define RULES_TOTAL 16
 #define FORWARDS_MAX 16
 #define POLICY_TEXT 32768
+#include "access.h"
 static const char *const zone_names[] = {"home", "iot", "guest"};
 struct device_rule {
   char id[33], direction[9], action[6], kind[7], target[254], protocol[5],
@@ -1263,6 +1264,10 @@ static int reconcile_locked(const struct policy_model *model) {
     if (settings_boolean(&json, 0, "forceIoTDns", &force[1]) ||
         settings_boolean(&json, 0, "forceGuestDns", &force[2]))
       goto done;
+  }
+  if (web_policy_read().tailnet) {
+    buffer_printf(&f,"-A UI_MGMT_I -i tailscale0 -s 100.64.0.0/10 -p tcp --dport %u -j ACCEPT\n",MGMT_HTTPS_PORT);
+    buffer_printf(&x,"-A UI_MGMT_I -i tailscale0 -s fd7a:115c:a1e0::/48 -p tcp --dport %u -j ACCEPT\n",MGMT_HTTPS_PORT);
   }
   if (client_exceptions(&f, model)) goto done;
   for (unsigned i = 0; i < 3; i++)

@@ -106,6 +106,25 @@ int main(void) {
   assert(!resume_confirmed_offload());
   assert(offload_mode() == 4);
 
+  assert(!platform_write(RUNTIME "/mgmtd/network-sqm.json","{\"enabled\":true}",16,0600));
+  assert(!offload_set(1) && offload_mode() == 4);
+  struct json sqm_accelerator;
+  const char *unsafe = "{\"mode\":1}";
+  assert(!json_parse(&sqm_accelerator,unsafe,strlen(unsafe)));
+  assert(accelerator_prepare(&sqm_accelerator,0,"router",SETTINGS_DIRECTORY));
+  strcpy(transaction.component,"wireguard"); transaction.previous_offload=1;
+  assert(!resume_confirmed_offload() && offload_mode() == 4);
+  assert(!platform_write(RUNTIME "/mgmtd/network-sqm.json","{\"enabled\":false}",17,0600));
+  assert(!resume_confirmed_offload() && offload_mode() == 1);
+  assert(!platform_write(RUNTIME "/mgmtd/network-sqm-offload","2\n",2,0600));
+  assert(!settings_put(SETTINGS_DIRECTORY,"network-old-sqm","{\"enabled\":true}",16,0600));
+  strcpy(transaction.component,"sqm"); transaction.previous_offload=4;
+  assert(!resume_confirmed_offload() && offload_mode() == 2);
+  /* A subsequent manual change supersedes the old pre-SQM checkpoint. */
+  assert(!settings_put(SETTINGS_DIRECTORY,"network-old-sqm","{\"enabled\":false}",17,0600));
+  transaction.previous_offload=1;
+  assert(!resume_confirmed_offload() && offload_mode() == 1);
+
   const char *invalid[]={"{\"mode\":5}","{\"mode\":-1}","{\"mode\":1,\"extra\":1}","{\"mode\":true}"};
   for(unsigned i=0;i<4;i++){struct json parsed;assert(!json_parse(&parsed,invalid[i],strlen(invalid[i])));assert(accelerator_prepare(&parsed,0,"router",SETTINGS_DIRECTORY));}
 
@@ -190,6 +209,25 @@ int main(void) {
   assert(transaction.phase == SETTINGS_REVERTING);
   reap_worker();
   result_is("old");
+  directory("/etc/phoebus");
+  assert(!platform_write(CONFIRM_POLICY,"30\n",3,0644));
+  assert(confirmation_seconds()==30);
+  launch();reap_worker();
+  assert(transaction.phase==SETTINGS_PENDING && transaction.deadline<=boottime_ms()+30000);
+  begin_rollback();reap_worker();
+  assert(!platform_write(CONFIRM_POLICY,"0\n",2,0644));
+  assert(confirmation_seconds()==0);
+  assert(settings_window("recovery")==90 && settings_window("radio")==0);
+  assert(!settings_put(SETTINGS_DIRECTORY,"restore-params","{}",2,0600));
+  launch();reap_worker();
+  assert(transaction.phase==SETTINGS_COMMITTED&&!settings_busy());
+  assert(!platform_write(CONFIRM_POLICY,"999\n",4,0644));
+  assert(confirmation_seconds()==MGMT_CONFIRM_SECONDS);
+  const char *bad_windows[]={"-0\n","0\0junk","000\n","4294967296\n","0\ninvalid","15\n0"};
+  for(size_t i=0;i<sizeof(bad_windows)/sizeof(*bad_windows);i++){
+    assert(!platform_write(CONFIRM_POLICY,bad_windows[i],i==1?6:strlen(bad_windows[i]),0644));
+    assert(confirmation_seconds()==MGMT_CONFIRM_SECONDS);
+  }
   int extra_status;
   assert(waitpid(-1,&extra_status,WNOHANG) == -1 && errno == ECHILD);
   assert(!nftw(root, remove_fixture, 16, FTW_DEPTH | FTW_PHYS));

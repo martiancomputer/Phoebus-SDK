@@ -3,7 +3,8 @@
 # by both firewall families and Dropbear for this activation.
 set -eu
 umask 077
-mkdir -p /run/ssh
+mkdir -p /run/ssh/sessions
+chmod 0700 /run/ssh/sessions
 [ -d /ssh ] && [ ! -L /ssh ] && [ "$(stat -c %u /ssh)" = 0 ] || exit 1
 [ "$(stat -c %a /ssh)" = 700 ] || chmod 0700 /ssh
 if [ ! -e /ssh/server.conf ] && [ ! -L /ssh/server.conf ]; then
@@ -23,6 +24,16 @@ fi
 for user in admin root; do
  /usr/libexec/ssh-config --permissions "$user"
 done
+# Migrate explicit root grants once. Never derive a root grant from admin keys.
+if [ ! -e /etc/ssh-policy.conf ] && [ ! -L /etc/ssh-policy.conf ] &&
+   [ -s /root/.ssh/authorized_keys ] && [ ! -L /root/.ssh/authorized_keys ] &&
+   grep -Eq '^root_login=(key-only|yes)$' "$selected"; then
+ policy=$(mktemp /etc/.ssh-policy.XXXXXX)
+ printf '%s\n' '30 15 15 5 1 0 0' > "$policy"
+ /usr/libexec/persistent-tree sync "$policy"
+ mv "$policy" /etc/ssh-policy.conf
+ /usr/libexec/persistent-tree sync /etc
+fi
 for type in ecdsa ed25519; do
  key=/ssh/dropbear_${type}_host_key
  if [ ! -e "$key" ] && [ ! -L "$key" ]; then

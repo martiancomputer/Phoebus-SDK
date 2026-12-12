@@ -320,7 +320,7 @@ static int tailscale_read(const char *target, char *output, size_t capacity) {
     if (errno != ENOENT)
       return -1;
     return snprintf(output, capacity,
-                    "{\"enabled\":false,\"advertiseHome\":false,"
+                    "{\"enabled\":false,\"shieldsUp\":false,\"advertiseHome\":false,"
                     "\"advertiseExit\":false,\"acceptRoutes\":false,"
                     "\"exitNode\":\"\",\"allowLanAccess\":false}");
   }
@@ -355,7 +355,11 @@ static int tailscale_read(const char *target, char *output, size_t capacity) {
                 enabled ? "true" : "false", advertise ? "true" : "false",
                 advertise_exit ? "true" : "false", accept ? "true" : "false");
   buffer_string(&b, ip);
-  buffer_printf(&b, ",\"allowLanAccess\":%s}", lan ? "true" : "false");
+  bool shields = false;
+  if (json_get(&j, 0, "ShieldsUp") >= 0 &&
+      settings_boolean(&j, 0, "ShieldsUp", &shields)) return -1;
+  buffer_printf(&b, ",\"allowLanAccess\":%s,\"shieldsUp\":%s}",
+                lan ? "true" : "false", shields ? "true" : "false");
   explicit_bzero(raw, sizeof(raw));
   return b.failed ? -1 : (int)b.used;
 }
@@ -394,12 +398,14 @@ static int forwarding_flags(const char *directory, bool rollback) {
 static int tailscale_prepare(const struct json *j, int params,
                              const char *target, const char *directory) {
   const char *const keys[] = {"enabled",  "advertiseHome",  "acceptRoutes",
-                              "exitNode", "allowLanAccess", "advertiseExit"};
+                              "exitNode", "allowLanAccess", "advertiseExit", "shieldsUp"};
+  bool shields = false, has_shields = json_get(j, params, "shieldsUp") >= 0;
   bool enabled, advertise, accept, lan, advertise_exit = false;
   bool has_exit = json_get(j, params, "advertiseExit") >= 0;
   char ip[INET6_ADDRSTRLEN];
   if ((*target && strcmp(target, "router")) ||
-      json_keys(j, params, keys, has_exit ? 6 : 5) ||
+      json_keys(j, params, keys, has_shields ? 7 : has_exit ? 6 : 5) ||
+      (has_shields && settings_boolean(j, params, "shieldsUp", &shields)) ||
       (has_exit &&
        settings_boolean(j, params, "advertiseExit", &advertise_exit)) ||
       settings_boolean(j, params, "enabled", &enabled) ||
@@ -448,6 +454,10 @@ static int tailscale_prepare(const struct json *j, int params,
   struct json old_prefs;
   if (json_parse(&old_prefs, previous, strlen(previous)))
     return -1;
+  /* Older clients never selected an inbound policy. Preserve it independently
+   * of subnet and exit advertisements, including on rollback. */
+  if (!has_shields && json_get(&old_prefs, 0, "ShieldsUp") >= 0 &&
+      settings_boolean(&old_prefs, 0, "ShieldsUp", &shields)) return -1;
   if (!has_exit)
     advertise_exit = advertises_route(&old_prefs, "0.0.0.0/0") &&
                      advertises_route(&old_prefs, "::/0");
@@ -498,7 +508,7 @@ static int tailscale_prepare(const struct json *j, int params,
   buffer_printf(
       &b,
       "],\"AdvertiseRoutesSet\":true,\"ShieldsUp\":%s,\"ShieldsUpSet\":true}",
-      advertise || advertise_exit ? "false" : "true");
+      shields ? "true" : "false");
   if (b.failed ||
       settings_put(directory, "tailscale-candidate", candidate, b.used, 0600))
     return -1;

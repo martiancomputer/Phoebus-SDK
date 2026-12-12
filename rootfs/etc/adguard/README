@@ -1,0 +1,4 @@
+The management broker provisions AdGuardHome.yaml on first enable. Engine API
+changes update this private file. Persistent installations bind /etc; query logs,
+statistics and filter data use /data/adguard. RAM installations use /run/adguard.
+No credentials or live resolver configuration belong in this source directory.

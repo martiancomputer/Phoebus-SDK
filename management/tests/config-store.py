@@ -34,6 +34,16 @@ with tempfile.TemporaryDirectory() as temporary:
         return path
     ssid = write('etc/hostapd.conf', b'ssid=confirmed\n')
     vpn = write('run/router-mgmt/mgmtd/vpn/wg-ui0.conf', b'fixture-private-key\n')
+    additions = {
+        'etc/phoebus/web-access.conf': b'1800 2 0 12 9 3',
+        'etc/ssh-policy.conf': b'30 15 15 5 0 0 0',
+        'etc/ssh-keys/admin/authorized_keys': b'fixture-account',
+        'etc/adguard/AdGuardHome.yaml': b'x' * 70000,
+        'etc/adguard/enabled': b'1',
+        'run/router-mgmt/mgmtd/network-sqm-offload': b'1',
+    }
+    for name, data in additions.items():
+        write(name, data)
     transient = write('run/router-mgmt/mgmtd/settings/journal', b'pending transaction')
     lease = write('var/lib/misc/udhcpd.leases', b'ephemeral lease')
     write('run/router-mgmt/mgmtd/settings-commit-id',b'tx-confirmed')
@@ -66,10 +76,14 @@ with tempfile.TemporaryDirectory() as temporary:
     assert store.config_store_restore(argument)==0
     assert ssid.read_bytes()==b'ssid=cli-edited\n'
     assert store.config_store_begin(argument)==0
+    for name in additions:
+        write(name,b'unconfirmed')
     ssid.write_bytes(b'ssid=unconfirmed-new\n')
     assert store.config_store_restore(argument)==0
     assert ssid.read_bytes()==b'ssid=cli-edited\n'
     assert not (root/'data/config/pending').exists()
+    for name, data in additions.items():
+        assert (root/name).read_bytes()==data, name
     marker_v2.unlink()
     # Restore the original fixture used by the fault-injection checks below.
     ssid.write_bytes(b'ssid=confirmed\n')

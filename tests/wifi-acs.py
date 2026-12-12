@@ -127,6 +127,14 @@ sys.exit(1)
    def running(pid):
     try:return Path(f'/proc/{pid}/stat').read_text().split()[2] != 'Z'
     except FileNotFoundError:return False
+   def idle_sleeping(pid):
+    # mktemp, config parsing and logging also create short-lived children.
+    # Only signal once the real interval sleep has taken over.
+    for child in children(pid):
+     try:
+      if Path(f'/proc/{child}/comm').read_text().strip()=='sleep':return True
+     except FileNotFoundError:pass
+    return False
    for stop_phase in ('idle','scan'):
     config.write_text(original_config.decode().replace('ACS_ENABLE=1','ACS_ENABLE=0') if stop_phase=='idle' else original_config.decode())
     sleeper=r/'bin/sleep'
@@ -136,7 +144,7 @@ sys.exit(1)
     process=subprocess.Popen(['sh',str(script)],env=env,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
     deadline=time.monotonic()+5
     while time.monotonic()<deadline:
-     if (stop_phase=='idle' and children(process.pid)) or (stop_phase=='scan' and (r/'scan-started').exists()):break
+     if (stop_phase=='idle' and idle_sleeping(process.pid)) or (stop_phase=='scan' and (r/'scan-started').exists()):break
      assert process.poll() is None
      time.sleep(.01)
     else:raise AssertionError(('shutdown phase not reached',stop_phase))

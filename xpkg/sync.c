@@ -93,6 +93,26 @@ static int download(const char *base, const char *name, const char *path,
   *used += len;
   return 0;
 }
+/* Only re-use a snapshot after signature, time, sequence and digest checks.
+ * This read path never calls the network transport or installs packages. */
+int rpk_index_read(struct rpk_snapshot *snapshot,char *e,unsigned n) {
+  struct rpk_security_paths security;
+  struct rpk_trust trust;
+  char state[256], accepted[65], hash[65], extra;
+  unsigned long long sequence;
+  uint64_t size;
+  if (rpk_security_prepare(RPK_SYNC_ROOT,&security,e,n)) return -1;
+  if (text(security.snapshot,state,sizeof(state)) ||
+      sscanf(state,"%llu %64s %c",&sequence,accepted,&extra)!=2 || !sequence ||
+      rpk_sha256_file(RPK_SYNC_ROOT "/catalog",hash,&size,e,n) || strcmp(accepted,hash) ||
+      rpk_load_trust(&trust,e,n) ||
+      rpk_snapshot_load(&trust,RPK_SYNC_ROOT "/catalog",RPK_SYNC_ROOT "/catalog.sig",
+                        sequence-1,rpk_trusted_time(),snapshot,e,n) ||
+      snapshot->sequence!=sequence)
+    return fail(e,n,"local repository index unavailable or stale");
+  return 0;
+}
+
 int rpk_sync(int action, const char *const *requests, unsigned nq, int preview,
              char *e, unsigned n) {
   char base[2049], dir[] = RPK_SYNC_ROOT "/cache/.sync-XXXXXX",
@@ -187,25 +207,43 @@ int rpk_sync(int action, const char *const *requests, unsigned nq, int preview,
     goto out;
   int len = snprintf(state, sizeof state, "%llu %s\n",
                      (unsigned long long)snapshot->sequence, digest);
-  char newstate[512];
-  snprintf(newstate, sizeof newstate, "%s/.snapshot-new", security.root);
-  if (unlink(newstate) && errno != ENOENT) goto out;
-  if (put(newstate, state, (size_t)len) ||
-      rename(newstate, security.snapshot)) {
-    fail(e, n, "cannot commit accepted snapshot counter");
-    goto out;
+  /* An unchanged sync needs no new NAND writes. A missing or damaged
+   * local pair can still be repaired by repeating the same signed sync. */
+  if (state_status || strcmp(state,old)) {
+    char newstate[512];
+    snprintf(newstate, sizeof newstate, "%s/.snapshot-new", security.root);
+    if (unlink(newstate) && errno != ENOENT) goto out;
+    if (put(newstate, state, (size_t)len) ||
+        rename(newstate, security.snapshot)) {
+      fail(e, n, "cannot commit accepted snapshot counter");
+      goto out;
+    }
+    int state_dir =
+        open(security.root, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (state_dir < 0) {
+      fail(e, n, "cannot sync accepted snapshot directory");
+      goto out;
+    }
+    int state_sync = fsync(state_dir);
+    close(state_dir);
+    if (state_sync) {
+      fail(e, n, "cannot sync accepted snapshot directory");
+      goto out;
+    }
   }
-  int state_dir =
-      open(security.root, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-  if (state_dir < 0) {
-    fail(e, n, "cannot sync accepted snapshot directory");
-    goto out;
-  }
-  int state_sync = fsync(state_dir);
-  close(state_dir);
-  if (state_sync) {
-    fail(e, n, "cannot sync accepted snapshot directory");
-    goto out;
+  char prior[65], prior_sig[256], current_sig[256];
+  if (rpk_sha256_file(RPK_SYNC_ROOT "/catalog",prior,&size,NULL,0) ||
+      strcmp(prior,digest) ||
+      text(RPK_SYNC_ROOT "/catalog.sig",prior_sig,sizeof(prior_sig)) ||
+      text(sig_path,current_sig,sizeof(current_sig)) || strcmp(prior_sig,current_sig)) {
+    int index_dir=open(RPK_SYNC_ROOT,O_DIRECTORY|O_RDONLY|O_NOFOLLOW|O_CLOEXEC);
+    if(index_dir<0 || rename(sig_path,RPK_SYNC_ROOT "/catalog.sig") ||
+       rename(snapshot_path,RPK_SYNC_ROOT "/catalog") || fsync(index_dir)){
+      if(index_dir>=0)close(index_dir);
+      fail(e,n,"cannot publish local package index");
+      goto out;
+    }
+    close(index_dir);
   }
   if (action == RPK_SYNC_REFRESH) {
     printf("accepted repository snapshot %llu (%u packages)\n",

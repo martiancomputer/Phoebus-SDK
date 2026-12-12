@@ -13,6 +13,7 @@ int platform_write(const char *path, const void *data, size_t length,
                    mode_t mode);
 unsigned platform_authorize_until(const struct request *request, bool mutation,
                                   char session[65], uint64_t *expiry);
+const char *access_source(void);
 unsigned platform_authorize(const struct request *request, bool mutation,
                             char session[65]);
 void platform_request(int fd, enum role role, const struct request *request);

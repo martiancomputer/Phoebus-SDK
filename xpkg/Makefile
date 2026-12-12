@@ -5,7 +5,7 @@ CFLAGS ?= -Os
 CFLAGS += -std=c11 -Wall -Wextra -Werror -fstack-protector-strong -fPIE -ffunction-sections -fdata-sections
 LDFLAGS += -pie -Wl,-z,relro,-z,now,-z,noexecstack,--gc-sections
 LIBS ?= -larchive -lzstd -lcrypto
-SOURCES = firmware.c firmware-metadata.c progress.c main.c security.c archive.c ram.c transaction.c trust.c metadata.c planner.c repository.c services.c sync.c elf.c config.c
+SOURCES = catalog.c firmware.c firmware-metadata.c progress.c main.c security.c archive.c ram.c transaction.c trust.c metadata.c planner.c repository.c services.c sync.c elf.c config.c
 all: $(OUT)/xpkg $(OUT)/rpk
 $(OUT)/xpkg: $(SOURCES) $(wildcard *.h) $(filter %.a,$(LIBS))
 	mkdir -p $(OUT)

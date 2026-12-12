@@ -3,6 +3,7 @@
  * overlays executable firmware. Three-way merge uses previous factory files.
  */
 #define _GNU_SOURCE
+#define _FILE_OFFSET_BITS 64
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -16,6 +17,14 @@
 #include <sys/stat.h>
 #include <unistd.h>
 static void die(const char *s) { perror(s); exit(1); }
+/* A failed directory read must not be mistaken for a complete generation.
+ * On 32-bit systems directory offsets can exceed the narrow readdir ABI. */
+static struct dirent *next_entry(DIR *stream) {
+ errno=0;
+ struct dirent *entry=readdir(stream);
+ if(!entry && errno)die("read configuration directory");
+ return entry;
+}
 static int exists(int d,const char *n,struct stat *s) {
  if(!fstatat(d,n,s,AT_SYMLINK_NOFOLLOW)) return 1;
  if(errno!=ENOENT) die("stat configuration");
@@ -71,7 +80,7 @@ static int conflicts;
 static void merge(int src,int old,int dst,int baseline,const char *prefix,int initial) {
  DIR *stream=fdopendir(dup(src)); if(!stream)die("readdir");
  struct dirent *e;
- while((e=readdir(stream))) {
+ while((e=next_entry(stream))) {
   const char *n=e->d_name;struct stat s,t,o;
   if(!strcmp(n,".")||!strcmp(n,".."))continue;
   if(!exists(src,n,&s))die("source disappeared");
@@ -99,7 +108,7 @@ static void merge(int src,int old,int dst,int baseline,const char *prefix,int in
  /* Removed factory files are not silently retained as active service code. */
  if(old>=0) {
   stream=fdopendir(dup(old));if(!stream)die("old defaults");
-  while((e=readdir(stream))) {
+  while((e=next_entry(stream))) {
    struct stat s,t;const char*n=e->d_name;
    if(!strcmp(n,".")||!strcmp(n,"..")||exists(src,n,&s)||!exists(dst,n,&t))continue;
    if(S_ISDIR(t.st_mode)) {fprintf(stderr,"obsolete configuration directory: %s/%s\n",prefix,n);conflicts++;continue;}
@@ -119,7 +128,7 @@ static void durable(int fd) {
  if(!S_ISDIR(st.st_mode))return;
  DIR *stream=fdopendir(dup(fd));if(!stream)die("durable tree");
  struct dirent *e;
- while((e=readdir(stream))) {
+ while((e=next_entry(stream))) {
   if(!strcmp(e->d_name,".")||!strcmp(e->d_name,".."))continue;
   if(fstatat(fd,e->d_name,&st,AT_SYMLINK_NOFOLLOW))die("durable stat");
   if(S_ISLNK(st.st_mode))continue;

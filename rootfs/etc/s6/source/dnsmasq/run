@@ -14,4 +14,13 @@ if [ -d /run/resolver ]; then
   [ ! -f "$file" ] || chmod 0644 "$file" || exit 1
  done
 fi
+# Explicit opt-in forwarding: retain dnsmasq policy/ipset integration and all
+# existing DHCP scopes. The engine must never bind the client-facing port 53.
+if [ "$(cat /etc/adguard/enabled 2>/dev/null)" = 1 ]; then
+    # Do not let manual catch-all upstreams race the filtering engine. Native
+    # DNS adapter refuses upstream changes while this ownership is enabled.
+    mkdir -p /run/resolver
+    sed 's|^conf-file=/etc/dnsmasq-upstream.conf$|conf-file=/dev/null|' /etc/dnsmasq.conf > /run/resolver/dnsmasq-adguard.conf
+    exec dnsmasq -k -C /run/resolver/dnsmasq-adguard.conf --no-resolv --server=127.0.0.1#5353
+fi
 exec dnsmasq -k -C /etc/dnsmasq.conf

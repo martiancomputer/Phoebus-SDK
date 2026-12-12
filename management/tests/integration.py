@@ -123,7 +123,10 @@ with tempfile.TemporaryDirectory(prefix='mgmt-') as tmp:
         for asset in names:
             (projection/asset).unlink()
         stale_cookie = 'sid=' + 'stale-cookie-' * 8
-        assert call('/', cookie=stale_cookie)[0] == 200
+        status, headers, page = call('/', cookie=stale_cookie)
+        assert status == 200 and b'<title>Phoebus Management</title>' in page
+        assert b'rel="icon"' in page and b'data:image/svg+xml,' in page
+        assert "img-src 'self' data:;" in headers['Content-Security-Policy']
         assert call('/app.js', cookie=stale_cookie)[0] == 200
         assert call('/api/v1/ui/state', cookie=stale_cookie)[0] == 401
         assert call('/', extra={'X_Test_Header':'browser-metadata', 'X!Token':'valid'})[0] == 200
@@ -156,6 +159,29 @@ with tempfile.TemporaryDirectory(prefix='mgmt-') as tmp:
         status, _, inventory = call('/api/v1/ui/state', cookie=cookie)
         assert status == 200 and inventory['read_only'] is False
         assert 'settings.apply' in inventory['operations'] and inventory['persistent_storage'] is False
+        def sessions(action,identity=""):
+            return call('/api/v1/auth/sessions','POST',{'action':action,'id':identity},cookie,csrf)
+        status,_,active=sessions("list")
+        assert status==200 and len(active['sessions'])==1 and active['sessions'][0]['current'],active
+        assert call('/api/v1/auth/sessions','POST',{'action':'all','id':''},cookie)[0]==403
+        assert sessions('others')[0]==200
+        # Review must get the actual window in the original settings read.
+        # Testing a policy change itself always uses the fixed safety window.
+        def policy_read(component):
+            code,_,reply=call('/api/v1/settings/read','POST',
+                              dict(component=component,target='router'),cookie,csrf)
+            assert code==200,(component,code,reply.get('error'))
+            return reply
+        window=root/'etc/phoebus/confirmation-seconds'
+        window.parent.mkdir(exist_ok=True)
+        for seconds in (15,600,0):
+            window.write_text(str(seconds)+'\n')
+            assert policy_read('recovery')['confirm_seconds']==90
+            assert policy_read('leds')['confirm_seconds']==seconds
+        window.unlink()
+        assert policy_read('webaccess')['confirm_seconds']==90
+        assert policy_read('performance')['config']=={'available':False}
+        print('PASS HOST: recovery and ordinary review use the correct confirmation budgets')
         assert inventory['logs']['paging']
         boot = root/'run/router-boot'
         boot.write_text('kernel boot\n' + 'sample record\n'*395)
@@ -378,6 +404,33 @@ with tempfile.TemporaryDirectory(prefix='mgmt-') as tmp:
         assert 10.5 < time.monotonic()-started < 15
         choose_worker(WORKER)
         print('PASS HOST: slow password verification retains its HTTP response and bounded worker deadline')
+
+        # A changed policy applies on issue, including replacement after
+        # successful authentication. A policy read must never extend a token.
+        os.kill(roster()['authd'], signal.SIGKILL)
+        wait_for(lambda: 'authd' not in roster())
+        policy = root/'etc/phoebus/web-access.conf'
+        policy.parent.mkdir(exist_ok=True)
+        def issue(seconds):
+            status, hdr, data = call('/api/v1/auth/login','POST',{'password':changed_password})
+            assert status == 200, status
+            assert f'Max-Age={seconds}' in hdr['Set-Cookie']
+            assert data['session']['expires_in_seconds'] == seconds
+            return hdr['Set-Cookie'].split(';',1)[0], data['csrf_token']
+        policy.write_text('1800 2 0 12 9 3\n')
+        first, _ = issue(1800)
+        cookie, csrf = issue(1800)
+        assert len(sessions('list')[2]['sessions']) == 2
+        assert sessions('others')[0] == 200
+        assert call('/api/v1/auth/session',cookie=first)[0] == 401
+        policy.write_text('3600 1 0 12 9 3\n')
+        previous = cookie
+        assert call('/api/v1/auth/session',cookie=previous)[0] == 200
+        cookie, csrf = issue(3600)
+        assert call('/api/v1/auth/session',cookie=previous)[0] == 401
+        assert sessions('all')[0] == 200
+        assert call('/api/v1/auth/session',cookie=cookie)[0] == 401
+        print('PASS HOST: 30/60-minute issuance, concurrency, replacement, revoke others and revoke all')
 
         bench = subprocess.run([str(EXEC), 'mgmt-bench', '1'], env=env, text=True, capture_output=True, timeout=5)
         assert bench.returncode == 0

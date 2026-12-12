@@ -81,6 +81,11 @@ regular += ['usr/bin/wg','usr/sbin/tailscaled','sbin/tc','usr/sbin/ip-full',
             'usr/sbin/iw','usr/sbin/ipset','usr/sbin/pppd','usr/lib/pppd/pppoe.so',
             'usr/sbin/dhcpcd','usr/sbin/radvd','usr/sbin/bridge','usr/libexec/ssh-lease-guard',
             'etc/ssl/certs/ca-certificates.crt','etc/ntp-management.conf','etc/dnsmasq-policy.conf']
+for name in ('usr/sbin/access-guard','usr/sbin/AdGuardHome','usr/libexec/guard-firewall',
+             'etc/s6/sv/access-guard/run','etc/s6/sv/adguard/run','etc/s6/scripts/adguard-control-policy'):
+    if (root/name).is_file():
+        regular.append(name)
+        assert entries[name][0] & 0o111, name
 for name in regular:
     mode, uid, gid, body = entries[name]
     assert stat.S_ISREG(mode) and uid == gid == 0
@@ -126,6 +131,7 @@ for name in entries:
     assert not name.startswith('usr/share/router-mgmt/tests/'), 'Test content packaged'
 page = entries['usr/share/router-mgmt/index.html'][3]
 script = entries['usr/share/router-mgmt/app.js'][3]
+assert b'<title>Phoebus Management</title>' in page and b'data:image/svg+xml,' in page
 assert b'loginView' in page and b'dashboardView' in page
 assert b'adminPage' in page and b'/monitor.js' in page and b'/admin.js' in page
 monitor=entries['usr/share/router-mgmt/monitor.js'][3]
@@ -142,7 +148,7 @@ assert b'demoSessionExpires' not in admin and b'SIMULATION:' not in admin
 assert b'gateControls()' in admin and b'csrf_token' in script
 assets=['usr/share/router-mgmt/'+name for name in ('index.html','app.js','style.css','monitor.js','admin.js','login.css')]
 assert sum(len(entries[name][3]) for name in assets) <= 300*1024
-assert hashlib.sha256(entries['usr/share/router-mgmt/style.css'][3]).hexdigest() == '3ed9fc4c36b4d6601cb1d9c4f675d3924b953e22a4d9720265aa5fa06d3b0027', 'Reviewed palette and CPU graph styling changed'
+assert hashlib.sha256(entries['usr/share/router-mgmt/style.css'][3]).hexdigest() == 'e822738b05d91c3f703d6dad4295c40a1d8c992f067bbbc7ee506cd2020610d0', 'Reviewed palette, CPU graph or terminal styling changed'
 for band in ('2','5'):
     name='etc/router-mgmt/radio'+band+'.conf'
     assert entries[name][3] == (root/name).read_bytes()

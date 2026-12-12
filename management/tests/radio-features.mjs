@@ -1,0 +1,18 @@
+import fs from 'node:fs';
+import vm from 'node:vm';
+import assert from 'node:assert/strict';
+const source=fs.readFileSync(new URL('../ui/admin.js',import.meta.url),'utf8');
+const first=source.indexOf('function radioFeatureControls('),last=source.indexOf('function radioForm(',first);
+const context=vm.createContext({model:{radios:{r24:{suBeamforming:null,muMimo:null,ofdma:null,twt:null,airtimeFairness:null},r5:{suBeamforming:true,muMimo:false,ofdma:true,twt:null,airtimeFairness:null}}},chk:(key,label,value)=>`<input name="${key}" ${value?'checked':''}>`,kv:(key,value)=>key+': '+value});
+vm.runInContext(source.slice(first,last),context);
+const low=vm.runInContext('radioFeatureControls("r24")',context),high=vm.runInContext('radioFeatureControls("r5")',context);
+assert(!low.includes('<input'));
+assert(high.includes('name="muMimo"') && high.includes('name="ofdma" checked'));
+assert(!high.includes('name="twt"') && !high.includes('name="airtimeFairness"'));
+assert(!high.includes('unsupported'));
+Object.assign(context.model.radios.r24,{suBeamforming:false});
+Object.assign(context.model.radios.r5,{twtResponderCapability:true});
+assert(vm.runInContext('radioFeatureControls("r24")',context).includes('name="suBeamforming"'));
+assert(vm.runInContext('radioFeatureControls("r5")',context).includes('read only'));
+assert(!high.includes('4×4') && !high.includes('4x4'));
+console.log('PASS guarded radio feature controls, unsupported state and independent OFDMA limitation');

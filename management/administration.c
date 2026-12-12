@@ -67,6 +67,27 @@ static int gpio_reload(void) {
   close_fd(&fd);
   return 0;
 }
+static int recovery_read(const char *target, char *out, size_t cap) {
+  if (strcmp(target, "router")) return -1;
+  int n = snprintf(out, cap, "{\"seconds\":%u}", confirmation_seconds());
+  return n < 0 || (size_t)n >= cap ? -1 : n;
+}
+static int recovery_prepare(const struct json *j,int params,const char *target,const char *tx) {
+  const char *const keys[]={"seconds"};
+  unsigned seconds;
+  if (strcmp(target,"router") || json_keys(j,params,keys,1) ||
+      settings_integer(j,params,"seconds",0,MGMT_CONFIRM_MAX,&seconds) ||
+      (seconds && seconds < MGMT_CONFIRM_MIN)) return -1;
+  char data[16];
+  int n=snprintf(data,sizeof(data),"%u\n",seconds);
+  return settings_snapshot_file(tx,"confirmation-old",CONFIRM_POLICY) ||
+         settings_put(tx,"confirmation-new",data,n,0600);
+}
+static int recovery_apply(const char *target,const char *tx,bool rollback) {
+  if(strcmp(target,"router")) return -1;
+  return rollback ? settings_restore_file(tx,"confirmation-old",CONFIRM_POLICY) :
+                    settings_install(tx,"confirmation-new",CONFIRM_POLICY,0644);
+}
 static int system_read(const char *target, char *out, size_t cap) {
   if (strcmp(target, "router"))
     return -1;
@@ -439,38 +460,56 @@ static uint32_t wire_u32(const unsigned char *p) {
   return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
          ((uint32_t)p[2] << 8) | p[3];
 }
+static bool ssh_field(const unsigned char **p,size_t *n,const unsigned char **v,size_t *len) {
+  if(*n<4)return false;
+  *len=wire_u32(*p);
+  if(*len>*n-4)return false;
+  *v=*p+4; *p+=4+*len; *n-=4+*len;
+  return true;
+}
+static bool valid_blob(const char *type,const unsigned char *p,size_t n) {
+  const unsigned char *v;size_t len;
+  if(!ssh_field(&p,&n,&v,&len)||len!=strlen(type)||memcmp(v,type,len))return false;
+  bool sk=!strncmp(type,"sk-",3);
+  if(!strcmp(type,"ssh-ed25519")||!strcmp(type,"sk-ssh-ed25519@openssh.com")){
+    if(!ssh_field(&p,&n,&v,&len)||len!=32)return false;
+  } else if(!strcmp(type,"ssh-mldsa44-ed25519")){
+    if(!ssh_field(&p,&n,&v,&len)||len!=1344)return false;
+  } else {
+    const char *curve=NULL;size_t size=0;
+    if(!strcmp(type,"ecdsa-sha2-nistp256")||!strcmp(type,"sk-ecdsa-sha2-nistp256@openssh.com")){curve="nistp256";size=65;}
+    else if(!strcmp(type,"ecdsa-sha2-nistp384")){curve="nistp384";size=97;}
+    else if(!strcmp(type,"ecdsa-sha2-nistp521")){curve="nistp521";size=133;}
+    if(!curve||!ssh_field(&p,&n,&v,&len)||len!=8||memcmp(v,curve,len)||
+       !ssh_field(&p,&n,&v,&len)||len!=size||v[0]!=4)return false;
+  }
+  if(sk&&(!ssh_field(&p,&n,&v,&len)||len<4||memcmp(v,"ssh:",4)||memchr(v,0,len)))return false;
+  return !n;
+}
 static int validate_public_key(const char *text, char *canonical, size_t cap,
                                char fingerprint[64]) {
-  /* Restrict leases to the fixed-size, modern Ed25519 public-key format. */
-  const char *prefix = "ssh-ed25519 ";
-  if (strncmp(text, prefix, strlen(prefix)))
-    return -1;
-  const char *encoded = text + strlen(prefix);
-  size_t length = strcspn(encoded, " \t\r\n");
-  if (length != 68)
-    return -1;
-  char key[69];
-  memcpy(key, encoded, length);
-  key[length] = 0;
-  unsigned char decoded[64], digest[32];
-  int n = EVP_DecodeBlock(decoded, (const unsigned char *)key, (int)length);
-  if (n != 51 || wire_u32(decoded) != 11 ||
-      memcmp(decoded + 4, "ssh-ed25519", 11) || wire_u32(decoded + 15) != 32)
-    return -1;
-  unsigned digest_size;
-  if (!EVP_Digest(decoded, 51, digest, &digest_size, EVP_sha256(), NULL) ||
-      digest_size != 32)
-    return -1;
-  char base64[45];
-  EVP_EncodeBlock((unsigned char *)base64, digest, sizeof(digest));
-  base64[43] = 0;
-  snprintf(fingerprint, 64, "SHA256:%s", base64);
-  int count = snprintf(canonical, cap,
-                       "no-agent-forwarding,no-port-forwarding,no-X11-"
-                       "forwarding ssh-ed25519 %s\n",
-                       key);
-  return count < 0 || (size_t)count >= cap ? -1 : count;
+  char type[48],encoded[2049];
+  size_t alg=strcspn(text," \t");
+  if(!alg||alg>=sizeof(type)||strpbrk(text,"\r\n"))return -1;
+  memcpy(type,text,alg);type[alg]=0;
+  text+=alg; text+=strspn(text," \t");
+  size_t len=strcspn(text," \t");
+  if(!len||len%4||len>=sizeof(encoded))return -1;
+  memcpy(encoded,text,len);encoded[len]=0;
+  unsigned char blob[1536],digest[32],base64[45],roundtrip[2049];
+  int n=EVP_DecodeBlock(blob,(const unsigned char*)encoded,(int)len);
+  if(n<4)return -1;
+  n-=(encoded[len-1]=='=')+(encoded[len-2]=='=');
+  if(EVP_EncodeBlock(roundtrip,blob,n)!=(int)len || memcmp(roundtrip,encoded,len)||
+     !valid_blob(type,blob,(size_t)n))return -1;
+  unsigned size;
+  if(!EVP_Digest(blob,n,digest,&size,EVP_sha256(),NULL)||size!=32)return -1;
+  EVP_EncodeBlock(base64,digest,32);base64[43]=0;
+  snprintf(fingerprint,64,"SHA256:%s",base64);
+  int count=snprintf(canonical,cap,"no-agent-forwarding,no-port-forwarding,no-X11-forwarding %s %s\n",type,encoded);
+  return count<0||(size_t)count>=cap?-1:count;
 }
+static int ssh_effective_keys(const char *account, char *out, size_t cap);
 static int select_key(const char *supplied, const char *expected,
                       char *canonical, size_t cap) {
   char fingerprint[64];
@@ -479,16 +518,14 @@ static int select_key(const char *supplied, const char *expected,
       return -1;
     return !strcmp(fingerprint, expected) ? 0 : -1;
   }
-  char keys[8192], path[512];
-  struct passwd *account = getpwuid(1000);
-  if (!account || !account->pw_dir ||
-      snprintf(path, sizeof(path), "%s/.ssh/authorized_keys",
-               account->pw_dir) >= (int)sizeof(path) ||
-      settings_read_file(path, keys, sizeof(keys)) < 0)
+  char keys[16384];
+  if (ssh_effective_keys("admin",keys,sizeof(keys))<0)
     return -1;
   char *save;
   for (char *line = strtok_r(keys, "\n", &save); line;
        line = strtok_r(NULL, "\n", &save)) {
+    const char *restricted="no-agent-forwarding,no-port-forwarding,no-X11-forwarding ";
+    if (!strncmp(line,restricted,strlen(restricted)))line+=strlen(restricted);
     if (validate_public_key(line, canonical, cap, fingerprint) >= 0 &&
         !strcmp(fingerprint, expected))
       return 0;
@@ -499,7 +536,7 @@ static int lease_prepare(const struct json *json, int params,
                          const char *target, const char *transaction) {
   if (!lease_target(target) || lease_directory(target))
     return -1;
-  char action[16] = "create", candidate[1024], key[1024], metadata_path[256],
+  char action[16] = "create", candidate[1024], key[3072], metadata_path[256],
        key_path[256];
   if (json_get(json, params, "action") >= 0 &&
       settings_string(json, params, "action", action, sizeof(action), true) < 0)
@@ -523,7 +560,7 @@ static int lease_prepare(const struct json *json, int params,
     if (json_get(json, params, "publicKey") >= 0)
       fields[field_count++] = "publicKey";
     unsigned minutes;
-    char fingerprint[64], public_key[256], user[16];
+    char fingerprint[64], public_key[3072], user[16];
     if (json_keys(json, params, fields, field_count) ||
         settings_integer(json, params, "leaseDuration", 5, 60, &minutes) ||
         (minutes != 5 && minutes != 15 && minutes != 30 && minutes != 60) ||
@@ -543,6 +580,10 @@ static int lease_prepare(const struct json *json, int params,
                   "%u,\"fingerprint\":",
                   target, 2230u + (unsigned)(target[9] - '0'));
     buffer_string(&buffer, fingerprint);
+    char algo[48];
+    if(sscanf(key,"%*s %47s",algo)!=1)return -1;
+    buffer_printf(&buffer,",\"algorithm\":");
+    buffer_string(&buffer,algo);
     buffer_printf(
         &buffer, ",\"expires_ms\":%llu,\"until\":%llu}",
         (unsigned long long)(boottime_ms() + minutes * 60000u),
@@ -862,6 +903,11 @@ static int supervised_services(char *out, size_t cap) {
   return b.failed?-1:(int)b.used;
 }
 
+#include "maintenance.h"
+#include "performance.h"
+#include "access-policy.h"
+#include "ssh-policy.h"
+#include "adguard.h"
 int administration_operation(const char *operation, const struct json *json,
                              int params, char *out, size_t cap) {
   const char *const fields[] = {"tool", "target"};
@@ -872,6 +918,35 @@ int administration_operation(const char *operation, const struct json *json,
       settings_string(json, params, "target", target, sizeof(target), false) <
           0)
     return -1;
+  if (!strcmp(tool,"storage") && !*target)return storage_report(out,cap);
+  if (!strcmp(tool,"catalog"))return catalog_report(target,out,cap);
+  if (!strcmp(tool,"reboot") && !strcmp(target,"confirm")) {
+    if (mgmt_test || settings_busy() || wifi_busy() || settings_recovery_required() ||
+        access("/data/config/pending",F_OK)==0 || !access("/run/power/active",F_OK))return -1;
+    const char *const argv[]={"/sbin/reboot",NULL};
+    if (run(argv))return -1;
+    return snprintf(out,cap,"{\"rebooting\":true}");
+  }
+  if (!strcmp(tool,"sqm")&&!*target)return network_sqm_status(out,cap);
+  if (!strncmp(tool,"ssh",3))return ssh_diagnostic(tool,target,out,cap);
+  if (!strncmp(tool,"adguard-",8))return adguard_diagnostic(tool,target,out,cap);
+  if (!strcmp(tool,"guard-list")&&strlen(target)<=3&&strspn(target,"0123456789")==strlen(target))
+    return guard_call("list",target,out,cap);
+  if ((!strcmp(tool,"quarantine")||!strcmp(tool,"unblock")||!strcmp(tool,"release"))&&
+      (settings_ipv4(target)||settings_ipv6(target))&&strcmp(access_source(),target))
+  {
+    int n=guard_call(tool,target,out,cap);
+    if(n>0&&!strcmp(tool,"quarantine")){
+      /* Releasing quarantine must never resurrect an idle session token. */
+      char payload[96],reply[512];
+      snprintf(payload,sizeof(payload),"{\"source\":\"%.45s\"}",target);
+      int count=ipc_rpc(AUTH,"session.quarantine",payload,reply,sizeof(reply),400);
+      struct json parsed;uint64_t code=0;
+      if(count<=0||json_parse(&parsed,reply,(size_t)count)||
+         json_uint(&parsed,json_get(&parsed,0,"status"),&code)||code!=200)return -1;
+    }
+    return n;
+  }
   if (!strcmp(tool, "journal") || !strcmp(tool, "events"))
     return journal_page(!strcmp(tool, "events"), target, out, cap);
   if (!strcmp(tool, "services") && !*target)
@@ -902,6 +977,13 @@ int administration_operation(const char *operation, const struct json *json,
   return buffer.failed ? -1 : (int)buffer.used;
 }
 const struct settings_adapter administration_adapters[] = {
+    {"webaccess", true, webaccess_read, webaccess_prepare, webaccess_apply, NULL},
+    {"guard", false, guard_read, guard_prepare, guard_apply, NULL},
+    {"sshpolicy", false, sshpolicy_read, sshpolicy_prepare, sshpolicy_apply, NULL},
+    {"sshkey", false, sshkey_read, sshkey_prepare, sshkey_apply, NULL},
+    {"adguard", true, adguard_read, adguard_prepare, adguard_apply, NULL},
+    {"performance", false, performance_read, performance_prepare, performance_apply, NULL},
+    {"recovery", false, recovery_read, recovery_prepare, recovery_apply, NULL},
     {"system", false, system_read, system_prepare, system_apply, NULL},
     {"terminal", false, terminal_read, terminal_prepare, terminal_apply, NULL},
     {"leds", false, leds_read, leds_prepare, leds_apply, NULL},

@@ -1,6 +1,6 @@
 # architecture.md — RTL9607C Management Backend Architecture
 
-**Version:** 1.1
+**Version:** 1.2
 **Target:** Realtek RTL9607C, 256 MiB RAM, custom BSP-7 Linux firmware
 **Status:** Implementation specification
 
@@ -16,8 +16,8 @@ Primary invariants:
 
 - Combined management backend PSS: **20 MiB maximum**, excluding only temporary KDF working memory.
 - Authentication: **one active password hash, one waiting request**.
-- Sessions: **15-minute absolute expiry**.
-- Network configuration confirmation: **90 seconds**.
+- Sessions: **15, 30 or 60 minute absolute expiry (default 15)**.
+- Network configuration confirmation: **90 seconds by default**.
 - Authentication IPC: Unix `SOCK_SEQPACKET` and `SO_PEERCRED`.
 - Password verification: killable child process, not a non-cancellable thread.
 - Hardware flow-cache handling: verified Realtek `rtk_fc` adapter.
@@ -86,7 +86,7 @@ Responsibilities:
 - Supervise child processes and restart eligible failed services.
 - Track service dependencies and safe idle shutdown.
 - Own the durable pending-transaction journal.
-- Enforce the 90-second confirmation deadline.
+- Enforce the configured confirmation deadline.
 - Launch an independent rollback helper if `configd` fails or hangs.
 - Report process health through a protected internal interface.
 
@@ -127,7 +127,7 @@ Responsibilities:
 - Enforce source-based and global login throttling.
 - Enforce one active worker plus one waiting request.
 - Create, validate, and revoke opaque sessions.
-- Enforce 900-second absolute session expiry.
+- Enforce the lifetime selected when the session was issued.
 - Generate and validate session-bound CSRF tokens.
 - Change the administrator password atomically.
 - Revoke sessions after credential replacement.
@@ -378,7 +378,7 @@ Internal session record:
 token_hash
 csrf_token_hash
 created_boottime
-expires_boottime = created_boottime + 900 s
+expires_boottime = created_boottime + issued_lifetime_seconds
 created_walltime (display only)
 ```
 
@@ -441,7 +441,7 @@ Resume verified offload path
 Report applied state to mgmtd
          |
          v
-mgmtd starts 90-second confirmation timer
+mgmtd starts configured confirmation timer
          |
      +---+---+
      |       |
@@ -475,7 +475,7 @@ Rollback must work when:
 - `webd` exits.
 - `configd` crashes.
 - The apply phase hangs.
-- The 90-second confirmation deadline expires.
+- The configured confirmation deadline expires.
 - The router reboots before confirmation.
 
 `mgmtd` must be able to launch a minimal recovery helper without relying on a healthy `configd` process.
@@ -495,7 +495,7 @@ At boot:
 5. Mark recovery complete only after verification.
 6. Start the normal management listener.
 
-Do not attempt to continue a pre-reboot 90-second timer. Any transaction unconfirmed at reboot is rolled back.
+Do not attempt to continue a pre-reboot configured timer. Any transaction unconfirmed at reboot is rolled back.
 
 ## 8. Realtek platform adapter layer
 
@@ -721,3 +721,15 @@ Do not ship configuration mutation endpoints before the rollback guardian and fl
 The architecture is complete when it survives realistic target-device tests involving concurrent logins, expired sessions, slow telemetry consumers, configuration-induced disconnection, killed daemons, interrupted writes, reboot during apply, and existing hardware-offloaded flows.
 
 Passing unit tests on a desktop is insufficient. All release gates in `constraint.md` must be verified on the RTL9607C.
+
+
+## Configuration confirmation policy
+
+The authenticated `recovery/router` adapter stores `seconds` in the persistent
+configuration tree. The default is 90 seconds. Integers from 15 through 600
+set the timeout. An explicit zero commits successful applies immediately
+using the same durable commit function as manual confirmation. A policy
+change itself always requires confirmation within 90 seconds. Invalid files
+fall back to 90 seconds. Apply failures, watchdog timeouts and interrupted
+transactions still use the independent rollback path. With immediate commit,
+a valid but unreachable configuration can require local console recovery.

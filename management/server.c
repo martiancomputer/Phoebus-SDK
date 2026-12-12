@@ -204,6 +204,45 @@ static int management_listener(const char *ip) {
   }
   return fd;
 }
+/* A tunnel socket is bound to both its address and the kernel TUN.
+ * The LAN listener retains independent activation and backlog capacity. */
+static int tunnel_fd[2]={-1,-1};
+static char tunnel_addr[2][INET6_ADDRSTRLEN];
+static bool tunnel_scan(void) {
+  if(mgmt_test)return false;
+  struct ifaddrs *list;
+  if(getifaddrs(&list))return false;
+  char found[2][INET6_ADDRSTRLEN]={{0}};
+  for(struct ifaddrs *it=list;it;it=it->ifa_next){
+    if(!it->ifa_addr||strcmp(it->ifa_name,"tailscale0"))continue;
+    if(it->ifa_addr->sa_family==AF_INET){
+      struct in_addr *v=&((struct sockaddr_in*)it->ifa_addr)->sin_addr;
+      if((ntohl(v->s_addr)>>22)==0x191)inet_ntop(AF_INET,v,found[0],sizeof(found[0]));
+    }else if(it->ifa_addr->sa_family==AF_INET6){
+      struct in6_addr *v=&((struct sockaddr_in6*)it->ifa_addr)->sin6_addr;
+      if(!memcmp(v->s6_addr,"\xfd\x7a\x11\x5c\xa1\xe0",6))inet_ntop(AF_INET6,v,found[1],sizeof(found[1]));
+    }
+  }
+  freeifaddrs(list);
+  bool changed=false;
+  for(unsigned j=0;j<2;j++){
+    if(!strcmp(found[j],tunnel_addr[j]))continue;
+    changed=true;close_fd(&tunnel_fd[j]);tunnel_addr[j][0]=0;
+    if(!found[j][0])continue;
+    int af=j?AF_INET6:AF_INET,fd=socket(af,SOCK_STREAM|SOCK_NONBLOCK|SOCK_CLOEXEC,0),one=1;
+    if(fd<0)continue;
+    struct sockaddr_in a={.sin_family=AF_INET,.sin_port=htons(listen_port())};
+    struct sockaddr_in6 b={.sin6_family=AF_INET6,.sin6_port=htons(listen_port())};
+    setsockopt(fd,SOL_SOCKET,SO_REUSEADDR,&one,sizeof(one));
+    if(setsockopt(fd,SOL_SOCKET,SO_BINDTODEVICE,"tailscale0",11) ||
+       inet_pton(af,found[j],j?(void*)&b.sin6_addr:(void*)&a.sin_addr)!=1 ||
+       bind(fd,j?(void*)&b:(void*)&a,j?sizeof(b):sizeof(a)) || listen(fd,6)){
+      close(fd);continue;
+    }
+    tunnel_fd[j]=fd;strcpy(tunnel_addr[j],found[j]);
+  }
+  return changed;
+}
 static void roles_write(struct service_state *s, pid_t worker) {
   int dir = fixed_open(RUNTIME, O_RDONLY | O_DIRECTORY, 0);
   if (dir < 0)
@@ -246,11 +285,17 @@ static pid_t spawn(enum role r, int listener, const char *origin) {
     int l = fcntl(listener, F_DUPFD_CLOEXEC, 100),
         c = fcntl(cert, F_DUPFD_CLOEXEC, 100),
         k = fcntl(key, F_DUPFD_CLOEXEC, 100);
+    int ts[2];
+    for(int j=0;j<2;j++)ts[j]=tunnel_fd[j]<0?-1:fcntl(tunnel_fd[j],F_DUPFD_CLOEXEC,100);
     if (l < 0 || c < 0 || k < 0 || dup2(l, 3) < 0 || dup2(c, 4) < 0 ||
         dup2(k, 5) < 0)
       _exit(127);
+    for(int j=0;j<2;j++){
+      if(ts[j]<0)close(6+j);
+      else if(dup2(ts[j],6+j)<0)_exit(127);
+    }
   }
-  for (int fd = r == WEB ? 6 : 3; fd < 128; fd++)
+  for (int fd = r == WEB ? 8 : 3; fd < 128; fd++)
     close(fd);
   sigset_t empty;
   sigemptyset(&empty);
@@ -336,7 +381,7 @@ int mgmtd_main(void) {
     net = socket(AF_NETLINK, SOCK_RAW | SOCK_NONBLOCK | SOCK_CLOEXEC,
                  NETLINK_ROUTE);
     struct sockaddr_nl nl = {.nl_family = AF_NETLINK,
-                             .nl_groups = RTMGRP_IPV4_IFADDR | RTMGRP_LINK};
+                             .nl_groups = RTMGRP_IPV4_IFADDR | RTMGRP_IPV6_IFADDR | RTMGRP_LINK};
     if (net < 0 || bind(net, (void *)&nl, sizeof(nl)))
       return 1;
     epoll_add(ep, net, 4, EPOLLIN);
@@ -365,7 +410,7 @@ int mgmtd_main(void) {
       int found = lan_address(current, sizeof(current), NULL);
       if (found)
         current[0] = 0;
-      if (strcmp(current, address)) {
+      if (tunnel_scan() || strcmp(current, address)) {
         if (services[WEB].pid > 0) {
           kill(services[WEB].pid, SIGKILL);
           services[WEB].stopping = true;
@@ -377,8 +422,10 @@ int mgmtd_main(void) {
           listener = management_listener(current);
           if (listener >= 0) {
             snprintf(address, sizeof(address), "%s", current);
-            snprintf(origin, sizeof(origin), "https://%s:%u", address,
-                     listen_port());
+            if (listen_port() == 443)
+              snprintf(origin, sizeof(origin), "https://%s", address);
+            else
+              snprintf(origin, sizeof(origin), "https://%s:%u", address, listen_port());
           }
         }
       }
@@ -386,6 +433,8 @@ int mgmtd_main(void) {
     if (listener >= 0 && !services[WEB].pid && !watching) {
       if (epoll_add(ep, listener, 5, EPOLLIN))
         return 1;
+      for(int j=0;j<2;j++)if(tunnel_fd[j]>=0)
+        epoll_add(ep,tunnel_fd[j],5,EPOLLIN);
       watching = true;
     }
     uint64_t next = wifi_tick(), now = boottime_ms();
@@ -505,6 +554,7 @@ int mgmtd_main(void) {
           ;
       } else if (tag == 5 && listener >= 0 && !services[WEB].pid) {
         epoll_ctl(ep, EPOLL_CTL_DEL, listener, NULL);
+        for(int j=0;j<2;j++)if(tunnel_fd[j]>=0)epoll_ctl(ep,EPOLL_CTL_DEL,tunnel_fd[j],NULL);
         watching = false;
         pid_t pid = spawn(WEB, listener, origin);
         if (pid > 0) {
@@ -670,7 +720,8 @@ struct counter {
   bool rate_valid;
   long mtu, speed;
   char address[INET_ADDRSTRLEN];
-  bool address_from_bridge;
+  bool counters_valid;
+  unsigned long long rx_errors,tx_errors,rx_drops,tx_drops;
 };
 struct cpu_sample {
   uint64_t total, idle, user, system;
@@ -855,7 +906,7 @@ static void sample_read(void) {
     c->tx = tx;
     c->index = index;
     c->address[0] = 0;
-    c->address_from_bridge = false;
+    c->counters_valid = false;
     c->mtu = c->speed = -1;
     snprintf(path, sizeof(path), "/sys/class/net/%s/mtu", c->name);
     if (read_small(path, value, sizeof(value)) > 0) {
@@ -888,17 +939,28 @@ static void sample_read(void) {
                       sizeof(telemetry.interface[i].address));
     freeifaddrs(addresses);
   }
-  for (unsigned i = 2; i <= 5; i++)
-    if (!*telemetry.interface[i].address && *telemetry.interface[0].address) {
-      char path[160], member[32];
-      snprintf(path, sizeof(path), "/sys/class/net/br0/brif/%s/port_no",
-               telemetry.interface[i].name);
-      if (read_small(path, member, sizeof(member)) <= 0)
-        continue;
-      memcpy(telemetry.interface[i].address, telemetry.interface[0].address,
-             sizeof(telemetry.interface[i].address));
-      telemetry.interface[i].address_from_bridge = true;
+  /* A physical bridge member has no address of its own. Its client IPs
+   * come from the FDB-backed inventory. Avoid replicating br0 on each jack.
+   * Read link counters in one pass without any vendor ring/register dumps. */
+  if(read_small("/proc/net/dev",buf,sizeof(buf))>0){
+    char *line=buf, *end;
+    while((end=strchr(line,'\n'))){
+      *end=0;
+      char name[IFNAMSIZ];
+      unsigned long long rx_e,rx_d,tx_e,tx_d;
+      if(sscanf(line," %15[^:]: %*s %*s %llu %llu %*s %*s %*s %*s %*s %*s %llu %llu",
+                name,&rx_e,&rx_d,&tx_e,&tx_d)==5){
+        for(unsigned i=1;i<=5;i++){
+          struct counter *c=&telemetry.interface[i];
+          if(strcmp(c->name,name))continue;
+          c->rx_errors=rx_e;c->tx_errors=tx_e;
+          c->rx_drops=rx_d;c->tx_drops=tx_d;
+          c->counters_valid=true;
+        }
+      }
+      line=end+1;
     }
+  }
   telemetry.previous_ms = now;
 }
 int sample_json(char *out, size_t cap, unsigned kind) {
@@ -1053,8 +1115,10 @@ int sample_json(char *out, size_t cap, unsigned kind) {
       buffer_string(&b, c->address);
     else
       buffer_printf(&b, "null");
-    buffer_printf(&b, ",\"ipv4_source\":\"%s\"",
-                  c->address_from_bridge ? "lan_bridge" : "interface");
+    buffer_printf(&b, ",\"ipv4_source\":%s", *c->address ? "\"interface\"" : "null");
+    if(c->counters_valid)
+      buffer_printf(&b,",\"rx_errors\":%llu,\"tx_errors\":%llu,\"rx_drops\":%llu,\"tx_drops\":%llu",
+                    c->rx_errors,c->tx_errors,c->rx_drops,c->tx_drops);
     buffer_printf(&b, ",\"mtu\":");
     if (c->mtu > 0)
       buffer_printf(&b, "%ld", c->mtu);
@@ -1177,7 +1241,7 @@ static int backend_loop(bool config) {
           close_fd(&clients[i].fd);
           continue;
         }
-        char result[8192];
+        char result[MGMT_IPC_MAX-512];
         if (config && (!strncmp(r.op,"wifi.",5)||!strncmp(r.op,"tailscale.",10)||(!strncmp(r.op,"settings.",9)||!strncmp(r.op,"terminal.",9)||!strcmp(r.op,"diagnostic.run")))) {
           const char *const keys[]={"token","csrf","data"};
           char payload[MGMT_IPC_MAX-512],authpayload[256],authreply[1024],token[65],csrf[65];
@@ -1210,7 +1274,7 @@ static int backend_loop(bool config) {
                   (void)json_string(&j,json_get(&j,error,"code"),code,sizeof(code));
                   reply_send(clients[i].fd,r.id,(unsigned)status,code,NULL);
                 }
-              } else reply_send(clients[i].fd,r.id,503,"wifi_guardian_unavailable",NULL);
+              } else reply_send(clients[i].fd,r.id,503,!strcmp(r.op,"settings.read")?"settings_backend_unavailable":"wifi_guardian_unavailable",NULL);
               explicit_bzero(answer,sizeof(answer));
             }
           }
@@ -1315,7 +1379,7 @@ static int backend_loop(bool config) {
       }
     if (active) {
       if (now >= sample_deadline) {
-        char result[8192];
+        char result[MGMT_IPC_MAX-512];
         if (sample_json(result, sizeof(result), 1) >= 0)
           for (unsigned i = 0; i < MGMT_IPC_CLIENTS; i++)
             if (clients[i].fd >= 0 && subscribed[i] &&

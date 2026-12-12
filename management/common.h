@@ -135,6 +135,8 @@ uint64_t wifi_tick(void);
 bool wifi_reaped(pid_t, int);
 void wifi_shutdown(void);
 bool wifi_busy(void);
+unsigned confirmation_seconds(void);
+#define CONFIRM_POLICY "/etc/phoebus/confirmation-seconds"
 void wifi_request(int, enum role, const struct request *);
 int ensure_service(enum role);
 uint64_t platform_tick(void);

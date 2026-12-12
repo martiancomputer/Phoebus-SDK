@@ -30,7 +30,7 @@ static int prepare_reply(int fd, struct client *c)
     if (strncmp(c->header, "GET /", 5) && strncmp(c->header, "HEAD /", 6))
         return -1;
     int n = snprintf(c->reply, sizeof(c->reply),
-        "HTTP/1.1 302 Found\r\nLocation: https://%s:8443/\r\n"
+        "HTTP/1.1 302 Found\r\nLocation: https://%s/\r\n"
         "Cache-Control: no-store\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", ip);
     if (n <= 0 || (size_t)n >= sizeof(c->reply)) return -1;
     c->length = n;

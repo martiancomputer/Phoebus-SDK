@@ -16,7 +16,7 @@ ARGON_OBJECTS = $(addprefix $(OUT)/argon-,$(addsuffix .o,$(subst /,-,$(ARGON_SOU
 all: $(OUT)/management-runtime $(OUT)/kdf-worker $(OUT)/ssh-lease-guard
 $(OUT):
 	mkdir -p $(OUT)
-$(OUT)/management-runtime: main.c common.c config-store.c common.h mgmt-limits.h platform.h settings.h network.h wireless.h policy.h vpn.h administration.h terminal.h auth.c server.c web.c control.c inventory.c wifi.c platform.c tailscale.c settings.c network.c wireless.c policy.c vpn.c administration.c terminal.c $(BUILD_META) | $(OUT)
+$(OUT)/management-runtime: performance.h ssh-composite.h maintenance.h access.h access-policy.h admission.h web-budget.h ssh-policy.h adguard.h main.c common.c config-store.c common.h mgmt-limits.h platform.h settings.h network.h wireless.h policy.h vpn.h administration.h terminal.h auth.c server.c web.c control.c inventory.c wifi.c platform.c tailscale.c settings.c network.c wireless.c policy.c vpn.c administration.c terminal.c $(BUILD_META) | $(OUT)
 	$(CC) $(CPPFLAGS) $(EXTRA_CPPFLAGS) $(CFLAGS) main.c common.c config-store.c auth.c server.c web.c control.c inventory.c wifi.c platform.c tailscale.c settings.c network.c wireless.c policy.c vpn.c administration.c terminal.c $(LDFLAGS) $(TLS_LIBS) -o $@
 $(OUT)/argon-%.o: $(ARGON2_DIR)/src/%.c | $(OUT)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Wno-error=type-limits -DARGON2_NO_THREADS -I$(ARGON2_DIR)/include -I$(ARGON2_DIR)/src -c $< -o $@

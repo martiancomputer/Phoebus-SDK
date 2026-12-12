@@ -12,10 +12,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 
 #define NETWORK_STATE RUNTIME "/mgmtd/network-"
 #define IP "/usr/sbin/ip-full"
-#define TC "/usr/sbin/tc"
+#define TC "/sbin/tc"
 #define ROUTE_MAX 24
 
 struct wan_config {
@@ -41,7 +42,8 @@ struct routes_config {
 };
 struct sqm_config {
   bool enabled, nat;
-  unsigned down, up;
+  unsigned down, up, overhead, mpu;
+  char diffserv[16], fairness[16];
   char interface[IFNAMSIZ];
 };
 
@@ -531,6 +533,14 @@ static int parse_dns(const struct json *json, int params,
 static const char *resolver_file(bool learned);
 static int dns_prepare(const struct json *json, int params, const char *target,
                        const char *directory) {
+  char adguard_enabled[8] = "";
+  /* Replay restores the router resolver and saved zone policy. The
+   * dnsmasq service still selects AdGuard exclusively for client queries.
+   * Reject only conflicting interactive upstream edits. */
+  if (!mgmt_boot_restore &&
+      settings_read_file("/etc/adguard/enabled", adguard_enabled,
+                         sizeof(adguard_enabled)) >= 0 && adguard_enabled[0] == '1')
+    return -1;
   struct dns_config config = {0};
   char state[512], resolver[256];
   struct buffer b, r;
@@ -908,15 +918,15 @@ static int read_sqm(const char *target, char *output, size_t capacity) {
   buffer_init(&b, output, capacity);
   buffer_printf(&b, "{\"enabled\":false,\"algorithm\":\"cake\",\"interface\":");
   buffer_string(&b, wan);
-  buffer_printf(&b, ",\"down\":90,\"up\":90,\"natAware\":true}");
+  buffer_printf(&b, ",\"down\":90,\"up\":90,\"natAware\":true,\"overhead\":38,\"mpu\":84,\"diffserv\":\"diffserv4\",\"fairness\":\"hosts\"}");
   return b.failed ? -1 : (int)b.used;
 }
 static int parse_sqm(const struct json *json, int params,
                      struct sqm_config *config) {
   const char *const keys[] = {"enabled", "algorithm", "interface",
-                              "down",    "up",        "natAware"};
+                              "down", "up", "natAware", "overhead", "mpu", "diffserv", "fairness"};
   char algorithm[8], wan[IFNAMSIZ];
-  if (json_keys(json, params, keys, 6) ||
+  if (allowed_keys(json, params, keys, 10) ||
       settings_boolean(json, params, "enabled", &config->enabled) ||
       settings_boolean(json, params, "natAware", &config->nat) ||
       settings_string(json, params, "algorithm", algorithm, sizeof(algorithm),
@@ -928,7 +938,41 @@ static int parse_sqm(const struct json *json, int params,
       settings_integer(json, params, "down", 1, 1000, &config->down) ||
       settings_integer(json, params, "up", 1, 1000, &config->up))
     return -1;
+  /* Older confirmed records retain their previous Ethernet/diffserv4 policy. */
+  config->overhead = 38;
+  config->mpu = 84;
+  strcpy(config->diffserv, "diffserv4");
+  strcpy(config->fairness, "hosts");
+  if ((json_get(json, params, "overhead") >= 0 &&
+       settings_integer(json, params, "overhead", 0, 256, &config->overhead)) ||
+      (json_get(json, params, "mpu") >= 0 &&
+       settings_integer(json, params, "mpu", 0, 256, &config->mpu)) ||
+      (json_get(json, params, "diffserv") >= 0 &&
+       settings_string(json, params, "diffserv", config->diffserv, sizeof(config->diffserv), true) < 0) ||
+      (json_get(json, params, "fairness") >= 0 &&
+       settings_string(json, params, "fairness", config->fairness, sizeof(config->fairness), true) < 0))
+    return -1;
+  if (strcmp(config->diffserv, "besteffort") && strcmp(config->diffserv, "diffserv3") &&
+      strcmp(config->diffserv, "diffserv4") && strcmp(config->diffserv, "diffserv8")) return -1;
+  if (strcmp(config->fairness, "hosts") && strcmp(config->fairness, "flows") &&
+      strcmp(config->fairness, "triple-isolate")) return -1;
   return 0;
+}
+int network_sqm_enabled(void) {
+  char state[1024];
+  struct json json;
+  bool enabled;
+  int length = state_read("sqm", state, sizeof(state));
+  if (length < 0) return errno == ENOENT ? 0 : -1;
+  if (json_parse(&json, state, (size_t)length) ||
+      settings_boolean(&json, 0, "enabled", &enabled)) return -1;
+  return enabled;
+}
+int network_sqm_restore_mode(int fallback) {
+  char saved[8];
+  int length = settings_read_file(NETWORK_STATE "sqm-offload", saved, sizeof(saved));
+  if (length < 0 && errno == ENOENT) return fallback;
+  return length == 2 && saved[0] >= '0' && saved[0] <= '5' && saved[1] == '\n' ? saved[0] - '0' : -2;
 }
 static int sqm_preflight(const char *interface) {
   if (mgmt_test)
@@ -958,12 +1002,20 @@ static int sqm_preflight(const char *interface) {
 static int sqm_prepare(const struct json *json, int params, const char *target,
                        const char *directory) {
   struct sqm_config config = {0};
-  char state[512], old[512];
+  char state[1024], old[1024];
   if (!router_target(target) || parse_sqm(json, params, &config) ||
       sqm_preflight(config.interface) ||
       settings_copy_json(json, params, state, sizeof(state)) < 0 ||
       read_sqm(target, old, sizeof(old)) < 0)
     return -1;
+  if (settings_snapshot_file(directory, "sqm-old-offload", NETWORK_STATE "sqm-offload")) return -1;
+  if (config.enabled && network_sqm_enabled() == 0 &&
+      !(mgmt_boot_restore && network_sqm_restore_mode(-1) >= 0)) {
+    int mode = settings_offload_current();
+    if (mode < -1) return -1;
+    char saved[] = {(char)('0' + (mode < 0 ? 4 : mode)), '\n'};
+    if (settings_put(directory, "sqm-new-offload", saved, sizeof(saved), 0600)) return -1;
+  }
   return state_prepare("sqm", directory, state, strlen(state)) ||
                  settings_put(directory, "network-old-sqm", old, strlen(old),
                               0600)
@@ -972,13 +1024,22 @@ static int sqm_prepare(const struct json *json, int params, const char *target,
 }
 static int sqm_apply(const char *target, const char *directory, bool rollback) {
   (void)target;
-  char state[512], output[1024];
+  char state[1024], output[1024];
   struct json json;
   struct sqm_config config = {0};
   const char *name = rollback ? "network-old-sqm" : "network-new-state";
   if (settings_get(directory, name, state, sizeof(state)) < 0 ||
       json_parse(&json, state, strlen(state)) || parse_sqm(&json, 0, &config))
     return -1;
+  if (rollback) {
+    if (settings_restore_file(directory, "sqm-old-offload", NETWORK_STATE "sqm-offload")) return -1;
+  } else {
+    char saved[8];
+    int count = settings_get(directory, "sqm-new-offload", saved, sizeof(saved));
+    if (count >= 0 && settings_install(directory, "sqm-new-offload", NETWORK_STATE "sqm-offload", 0600)) return -1;
+    if (count < 0 && errno != ENOENT) return -1;
+  }
+  if (config.enabled && settings_offload_quiesce()) return -1;
   /* Delete is idempotent when the qdisc is absent. Creation and configuration
    * below must succeed and are covered by the transaction rollback. */
   const char *const root_delete[] = {
@@ -994,7 +1055,9 @@ static int sqm_apply(const char *target, const char *directory, bool rollback) {
     const char *const ifb[] = {IP,         "link", "add", "name",
                                "ifb-mgmt", "type", "ifb", NULL};
     const char *const ifb_up[] = {IP, "link", "set", "ifb-mgmt", "up", NULL};
-    char down[24], up[24];
+    char down[24], up[24], overhead[16], mpu[16];
+    snprintf(overhead, sizeof(overhead), "%u", config.overhead);
+    snprintf(mpu, sizeof(mpu), "%u", config.mpu);
     snprintf(down, sizeof(down), "%umbit", config.down);
     snprintf(up, sizeof(up), "%umbit", config.up);
     const char *const egress[] = {TC,
@@ -1008,10 +1071,10 @@ static int sqm_apply(const char *target, const char *directory, bool rollback) {
                                   "cake",
                                   "bandwidth",
                                   up,
-                                  "diffserv4",
-                                  "dual-srchost",
+                                  config.diffserv,
+                                  !strcmp(config.fairness,"hosts") ? "dual-srchost" : !strcmp(config.fairness,"flows") ? "flows" : "triple-isolate",
                                   config.nat ? "nat" : "nonat",
-                                  "ethernet",
+                                  "overhead", overhead, "mpu", mpu,
                                   NULL};
     const char *const ingress[] = {TC,      "qdisc",          "replace",
                                    "dev",   config.interface, "handle",
@@ -1023,18 +1086,21 @@ static int sqm_apply(const char *target, const char *directory, bool rollback) {
         "redirect", "dev",      "ifb-mgmt", NULL};
     const char *const shape[] = {
         TC,          "qdisc",        "replace",
-        "dev",       "ifb-mgmt",     "root",
+        "dev", "ifb-mgmt", "root", "handle", "7f20:",
         "cake",      "bandwidth",    down,
-        "diffserv4", "dual-dsthost", config.nat ? "nat" : "nonat",
-        "ingress",   "ethernet",     NULL};
+        config.diffserv, !strcmp(config.fairness,"hosts") ? "dual-dsthost" : !strcmp(config.fairness,"flows") ? "flows" : "triple-isolate", config.nat ? "nat" : "nonat",
+        "ingress", "overhead", overhead, "mpu", mpu, NULL};
     if (execute(ifb) || execute(ifb_up) || execute(egress) ||
         execute(ingress) || execute(redirect) || execute(shape))
       return -1;
     const char *const verify[] = {TC,    "qdisc",          "show",
                                   "dev", config.interface, NULL};
     int count = platform_run(verify, NULL, 0, output, sizeof(output), 2000);
-    if (count < 0 || (!mgmt_test && !strstr(output, "cake")))
+    if (count < 0 || (!mgmt_test && (!strstr(output, "cake 7f10:") || !strstr(output,"ingress ffff:"))))
       return -1;
+    const char *const verify_ifb[] = {TC, "qdisc", "show", "dev", "ifb-mgmt", NULL};
+    if (platform_run(verify_ifb, NULL, 0, output, sizeof(output), 1500) < 0 ||
+        (!mgmt_test && !strstr(output, "cake 7f20:"))) return -1;
   }
   if (!config.enabled && !mgmt_test) {
     const char *const verify[] = {TC,    "qdisc",          "show",
@@ -1089,4 +1155,38 @@ int network_start_confirmed(void) {
         (config.ra && service("radvd",true))) return -1;
   } else if (errno != ENOENT) return -1;
   return 0;
+}
+
+/* Root-only reconnect callback. Reapply confirmed enabled policy after a WAN
+ * device is recreated. DHCP renewals with intact qdiscs leave counters alone. */
+int network_sqm_reconcile(void) {
+  if (network_sqm_enabled() <= 0) return network_sqm_enabled() < 0 ? -1 : 0;
+  char state[1024], output[2048], wan[IFNAMSIZ];
+  if (wan_interface(wan) || state_read("sqm",state,sizeof(state)) < 0 || settings_offload_quiesce()) return -1;
+  const char *const show[] = {TC,"qdisc","show","dev",wan,NULL};
+  const char *const ifb[] = {TC,"qdisc","show","dev","ifb-mgmt",NULL};
+  if (platform_run(show,NULL,0,output,sizeof(output),1500) >= 0 && strstr(output,"cake 7f10:") && strstr(output,"ingress ffff:") &&
+      platform_run(ifb,NULL,0,output,sizeof(output),1500) >= 0 && strstr(output,"cake 7f20:")) return 0;
+  if (sqm_preflight(wan)) return -1;
+  const char *directory = RUNTIME "/mgmtd/sqm-reconnect";
+  char full[768]; path_name(full,sizeof(full),directory);
+  if (mkdir(full,0700) && errno != EEXIST) return -1;
+  if (settings_put(directory,"network-new-state",state,strlen(state),0600)) return -1;
+  return sqm_apply("router",directory,false);
+}
+int network_sqm_status(char *output, size_t capacity) {
+  char wan[IFNAMSIZ], upload[4096] = "", download[4096] = "";
+  if (wan_interface(wan)) return -1;
+  const char *const up[] = {TC,"-s","qdisc","show","dev",wan,NULL};
+  const char *const down[] = {TC,"-s","qdisc","show","dev","ifb-mgmt",NULL};
+  bool up_ok = platform_run(up,NULL,0,upload,sizeof(upload),1500) >= 0;
+  bool down_ok = platform_run(down,NULL,0,download,sizeof(download),1500) >= 0;
+  bool active = up_ok && down_ok && strstr(upload,"cake 7f10:") && strstr(upload,"ingress ffff:") && strstr(download,"cake 7f20:");
+  int offload = settings_offload_current();
+  struct buffer b; buffer_init(&b,output,capacity);
+  buffer_printf(&b,"{\"enabled\":%s,\"active\":%s,\"offloadMode\":%d,\"bypassPrevented\":%s,\"interface\":",network_sqm_enabled() > 0 ? "true" : "false",active ? "true" : "false",offload,offload == 4 || offload == -1 ? "true" : "false");
+  buffer_string(&b,wan);
+  buffer_printf(&b,",\"uploadAvailable\":%s,\"downloadAvailable\":%s,\"upload\":",up_ok ? "true" : "false",down_ok ? "true" : "false");
+  buffer_string(&b,upload); buffer_printf(&b,",\"download\":"); buffer_string(&b,download);
+  buffer_printf(&b,"}"); return b.failed ? -1 : (int)b.used;
 }

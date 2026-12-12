@@ -91,9 +91,19 @@ static const char *const files[] = {
  "run/router-mgmt/mgmtd/vpn/wg-ui3.cached.conf",
  "run/router-mgmt/mgmtd/confirmed-offload-mode",
  "run/router-mgmt/tls/key.pem", "run/router-mgmt/tls/cert.pem",
- "run/router-mgmt/tls/address", "run/router-mgmt/tls/fingerprint"
+ "run/router-mgmt/tls/address", "run/router-mgmt/tls/fingerprint",
+ "run/router-mgmt/mgmtd/network-sqm-offload",
+ "etc/phoebus/web-access.conf", "etc/phoebus/access-guard.json",
+ "etc/ssh-policy.conf", "etc/ssh-enrollment.json",
+ "etc/ssh-keys/admin/authorized_keys", "etc/ssh-keys/root/authorized_keys",
+ "etc/adguard/enabled", "etc/adguard/memory", "etc/adguard/AdGuardHome.yaml",
+ "etc/phoebus/confirmation-seconds",
+ "run/router-mgmt/mgmtd/restore-performance-router.json"
 };
 #define FILE_COUNT (sizeof(files) / sizeof(files[0]))
+static size_t file_limit(unsigned index){
+ return !strcmp(files[index],"etc/adguard/AdGuardHome.yaml")?1048576u:FILE_LIMIT;
+}
 struct entry { uint32_t length, mode; };
 static int transfer(int fd, void *data, size_t length, int writing)
 {
@@ -172,11 +182,11 @@ int config_store_save(const char *root)
   int error=errno;if(source>=0)close(source);
   if(input<0&&error!=ENOENT)goto out;
   if(input>=0) {
-   if(fstat(input,&st)||!S_ISREG(st.st_mode)||st.st_size<0||st.st_size>FILE_LIMIT||st.st_nlink!=1||st.st_uid!=geteuid()) {close(input);goto out;}
+   if(fstat(input,&st)||!S_ISREG(st.st_mode)||st.st_size<0||(uint64_t)st.st_size>file_limit(i)||st.st_nlink!=1||st.st_uid!=geteuid()) {close(input);goto out;}
    e.length=(uint32_t)st.st_size;e.mode=(st.st_mode&0777)==0644?0644:0600;
   }
   size_t size=e.length==ABSENT?0:e.length;
-  if(size>STORE_LIMIT-used-sizeof(e)-32) {if(input>=0)close(input);goto out;}
+  if(used>STORE_LIMIT-sizeof(e)-32 || size>STORE_LIMIT-used-sizeof(e)-32) {if(input>=0)close(input);goto out;}
   memcpy(data+used,&e,sizeof(e));used+=sizeof(e);
   if(input>=0) {
    unsigned char extra;
@@ -245,7 +255,7 @@ static int snapshot_load(int dir, unsigned char **output, size_t *size, uint32_t
   offset += sizeof(entry);
   if (entry.mode != 0600 && entry.mode != 0644) goto invalid;
   if (entry.length != ABSENT) {
-   if (entry.length > FILE_LIMIT || entry.length > *size-32-offset) goto invalid;
+   if (entry.length > file_limit(i) || entry.length > *size-32-offset) goto invalid;
    offset += entry.length;
   }
  }

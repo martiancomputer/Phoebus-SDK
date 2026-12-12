@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """CLI transaction tests confined to fresh user/mount namespaces and tmpfs."""
 import functools
+import json
 import http.server
 import threading
 import hashlib
@@ -201,6 +202,11 @@ try:
     assert Path('/run/rpk/bin/remote-alias').read_bytes()==Path('/run/rpk/bin/remote').read_bytes()
 finally:
     server.shutdown();server.server_close();thread.join()
+# With the HTTP server stopped the local index must still return real packages.
+catalog=json.loads(cli('catalog','0'))
+assert catalog['sequence']=='1' and any(i['name']=='remote' and i['local']=='1.0' for i in catalog['rows'])
+assert json.loads(cli('catalog','192'))['rows']==[]
+cli('catalog','invalid',ok=False)
 # Rotate the authorized package signer, revoke the former one, reject replay.
 rotated=Ed25519PrivateKey.generate()
 auth2=('RPK-AUTH-1\nsequence 2\nexpires 4102444800\nkey package package '+public(signing)+' revoked\nkey rotated package '+public(rotated)+' active\nkey repository repository '+public(repository)+' active\n').encode()

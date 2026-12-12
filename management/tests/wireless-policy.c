@@ -61,7 +61,7 @@ int platform_run(const char *const argv[], const char *input, size_t size,
   }
   if (!strcmp(argv[0], "/usr/sbin/iw") && !strcmp(argv[1], "phy")) {
     if (fail_channels) return -1;
-    snprintf(output, capacity, "Wiphy fixture\n");
+    snprintf(output, capacity, "Wiphy fixture\nAvailable Antennas: TX 0x3 RX 0x3\nHE Iftypes: managed\nHE Iftypes: AP\nTWT Responder\n");
     return (int)strlen(output);
   }
   if (strstr(argv[0], "iptables-restore")) {
@@ -294,7 +294,7 @@ static void channel_tests(void) {
   path_name(cold_path,sizeof(cold_path),WIRELESS_STATE "/wifi-iot.json"); CHECK(!unlink(cold_path));
   path_name(cold_path,sizeof(cold_path),"/etc/hostapd-iot5.conf"); CHECK(!unlink(cold_path));
   struct radio_config value;
-  CHECK(!load_radio(1, &value) && !strcmp(value.channel, "auto") && value.operating_channel == 149);
+  CHECK(!load_radio(1, &value, &caps) && !strcmp(value.channel, "auto") && value.operating_channel == 149);
   CHECK(!radio_apply("r5", TX, true));free(j);
   fail_channels = true;
   CHECK(radio_read("r5", output, sizeof(output)) > 0 && strstr(output, "current-config-only"));
@@ -441,7 +441,7 @@ static void wireless_tests(void) {
   free(j);
   file(WIRELESS_STATE "/mib-r24", "unsupported");
   struct radio_config unsupported;
-  CHECK(!load_radio(0,&unsupported)&&unsupported.percentage==0&&!strcmp(unsupported.power,"unchanged"));
+  CHECK(!load_radio(0,&unsupported,&(struct radio_channels){0})&&unsupported.percentage==0&&!strcmp(unsupported.power,"unchanged"));
   CHECK(radio_read("r24",output,sizeof(output))>0&&strstr(output,"\"powerAvailable\":false"));
   file(WIRELESS_STATE "/mib-r24", "60");
 
@@ -673,6 +673,35 @@ static void policy_tests(void) {
   CHECK(lease_identity("02:00:00:00:00:01", expired_ip, expired_zone, true) < 0);
   CHECK(commands > 100);
 }
+static void radio_feature_tests(void) {
+  file(WIRELESS_STATE "/feature-r24-suBeamforming","0");
+  file(WIRELESS_STATE "/feature-r5-suBeamforming","1");
+  file(WIRELESS_STATE "/feature-r5-muMimo","0");
+  file(WIRELESS_STATE "/feature-r5-ofdma","0");
+  char output[16384];
+  CHECK(radio_read("r5",output,sizeof(output))>0);
+  CHECK(strstr(output,"\"suBeamforming\":true") && strstr(output,"\"muMimo\":false"));
+  CHECK(strstr(output,"\"twt\":null") && strstr(output,"\"txChains\":2,\"rxChains\":2"));
+  CHECK(strstr(output,"\"twtResponderCapability\":true"));
+  CHECK(radio_read("r24",output,sizeof(output))>0 && strstr(output,"\"muMimo\":null"));
+  CHECK(strstr(output,"\"suBeamforming\":false"));
+  struct json *j=parsed("{\"enabled\":true,\"channel\":\"40\",\"width\":80,\"power\":\"unchanged\",\"suBeamforming\":true,\"muMimo\":true,\"ofdma\":true}");
+  CHECK(!radio_prepare(j,0,"r5",TX));
+  CHECK(!radio_apply("r5",TX,false));
+  unsigned value=0;
+  CHECK(!radio_feature(1,1,&value,false) && value==1);
+  CHECK(!radio_feature(1,2,&value,false) && value==1);
+  CHECK(!radio_apply("r5",TX,true));
+  CHECK(!radio_feature(1,1,&value,false) && value==0);
+  CHECK(!radio_feature(1,2,&value,false) && value==0);
+  free(j);
+  const char *invalid[]={
+    "{\"enabled\":true,\"channel\":\"40\",\"width\":80,\"power\":\"unchanged\",\"twt\":true}",
+    "{\"enabled\":true,\"channel\":\"40\",\"width\":80,\"power\":\"unchanged\",\"suBeamforming\":false,\"muMimo\":true}",
+    "{\"enabled\":true,\"channel\":\"40\",\"width\":80,\"power\":\"unchanged\",\"ofdma\":\"1;id\"}"
+  };
+  for (unsigned n=0;n<3;n++) { j=parsed(invalid[n]); CHECK(radio_prepare(j,0,"r5",TX)<0); free(j); }
+}
 static int cleanup(const char *path, const struct stat *st, int kind,
                    struct FTW *entry) {
   (void)st;
@@ -700,6 +729,7 @@ int main(void) {
   delayed_ap_status_test();
   wireless_tests();
   policy_tests();
+  radio_feature_tests();
   CHECK(!nftw(root, cleanup, 16, FTW_DEPTH | FTW_PHYS));
   printf("wireless/policy: %u assertions passed\n", assertions);
   return 0;

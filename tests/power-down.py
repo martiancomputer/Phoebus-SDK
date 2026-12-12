@@ -5,7 +5,7 @@ No host process is signalled, no real mounts/devices are touched.
 from pathlib import Path
 import json,os,subprocess,tempfile
 sdk=Path(__file__).resolve().parents[1]
-for failure in ('','package','wait','unmount','detach'):
+for failure in ('','package','wait','engine-busy','unmount','detach'):
  with tempfile.TemporaryDirectory() as d:
   root=Path(d); log=root/'events'; stub=root/'stub'
   stub.write_text('''#!/usr/bin/env python3
@@ -18,18 +18,22 @@ if op=='busybox':
  if a[0] in ('reboot','halt','poweroff'):
   assert a[1:]==['-f'];sys.exit(0)
  raise SystemExit(90)
-if op=='s6-svwait' and mode=='wait':sys.exit(1)
+if op=='s6-svwait':
+ assert a[0]=='-D'
+ if mode=='wait':sys.exit(1)
 if op=='umount' and mode=='unmount':sys.exit(1)
 if op=='ubidetach':
  assert a==['-d','3','/dev/ubi_ctrl']
  if mode=='detach':sys.exit(1)
  (root/'sys/class/ubi/ubi3/mtd_num').unlink()
 ''');stub.chmod(0o700)
-  for path in ('run/service/mgmtd/supervise','run/service/dnsmasq/supervise','run/service/power-control/supervise','run/service/getty-console/supervise','run/power/active','run/rpk','proc','etc','data','sys/class/ubi/ubi3','sys/class/mtd/mtd7'):(root/path).mkdir(parents=True,exist_ok=True)
-  for svc in ('mgmtd','dnsmasq','power-control','getty-console'):os.mkfifo(root/f'run/service/{svc}/supervise/control')
+  for path in ('run/service/mgmtd/supervise','run/service/dnsmasq/supervise','run/service/adguard/supervise','run/service/power-control/supervise','run/service/getty-console/supervise','run/power/active','run/rpk','proc','etc','data','sys/class/ubi/ubi3','sys/class/mtd/mtd7'):(root/path).mkdir(parents=True,exist_ok=True)
+  for svc in ('mgmtd','dnsmasq','adguard','power-control','getty-console'):os.mkfifo(root/f'run/service/{svc}/supervise/control')
   (root/'run/power/action').write_text('reboot\n');(root/'run/rpk/lock').touch();(root/'etc/persistent-config-required').touch()
   (root/'proc/uptime').write_text('45.50 100.0\n');(root/'sys/class/ubi/ubi3/mtd_num').write_text('7\n');(root/'sys/class/mtd/mtd7/name').write_text('system\n')
   (root/'proc/mounts').write_text(''.join(f'ubi3:rootdata {root}{m} ubifs rw 0 0\n' for m in ('/data','/etc','/etc/dropbear','/run/rpk','/home')))
+  if failure=='engine-busy':
+   with (root/'proc/mounts').open('a') as f:f.write(f'/dev/loop1 {root}/run/adguard-engine squashfs ro 0 0\n')
   s=(sdk/'rootfs/usr/libexec/power-down').read_text()
   # Replace only operations whose side effects must stay inside the fixture.
   s=s.replace('/usr/libexec/boot-mark',str(stub)+' mark').replace('/bin/s6-svc',str(stub)+' s6-svc').replace('/bin/s6-svwait',str(stub)+' s6-svwait').replace('/bin/busybox',str(stub)+' busybox')
@@ -44,7 +48,7 @@ if op=='ubidetach':
   detach=any(e[0]=='ubidetach' for e in events)
   assert (r.returncode==0)==(failure==''),(failure,r.stderr,events)
   assert reset==(failure==''),(failure,events)
-  if failure in ('package','wait','unmount'):assert not detach,(failure,events)
+  if failure in ('package','wait','engine-busy','unmount'):assert not detach,(failure,events)
   if not failure:
    unmounts=[e[1] for e in events if e[0]=='umount'];assert unmounts[-1]==str(root/'data');assert unmounts.index(str(root/'etc/dropbear'))<unmounts.index(str(root/'etc'))
   assert not (root/'run/power/active').exists()

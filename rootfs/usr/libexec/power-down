@@ -19,7 +19,8 @@ wait_service() {
  read -r now _ < /proc/uptime
  remaining=$((deadline - ${now%%.*}))
  [ "$remaining" -gt 0 ] || { echo 'Shutdown deadline exceeded; not resetting' >&2; exit 1; }
- /bin/s6-svwait -d -t "$((remaining * 1000))" "$1"
+ # Wait for finish scripts too. The AdGuard loop mount pins rootdata.
+ /bin/s6-svwait -D -t "$((remaining * 1000))" "$1"
 }
 mark begin
 # Existing package transactions must complete before services are stopped.
@@ -40,6 +41,10 @@ for service in /run/service/*; do
  case "${service##*/}" in power-control|getty-console) continue ;; esac
  wait_service "$service"
 done
+if grep -q ' /run/adguard-engine squashfs ' /proc/mounts; then
+ echo 'AdGuard engine mount still holds rootdata; shutdown cancelled' >&2
+ exit 1
+fi
 exec 9>&-
 mark services-stopped
 if [ -e /etc/persistent-config-required ]; then

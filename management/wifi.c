@@ -231,7 +231,7 @@ static int status_json(char *out, size_t cap) {
       (unsigned long long)(tx.deadline > boottime_ms()
                                ? tx.deadline - boottime_ms()
                                : 0),
-      MGMT_CONFIRM_SECONDS);
+      confirmation_seconds());
   return b.failed ? -1 : (int)b.used;
 }
 static void publish(void) {
@@ -483,6 +483,40 @@ int wifi_init(void) {
   return result;
 }
 
+static const char *commit_applied_wifi(void) {
+  char current[FILE_MAX], candidate[FILE_MAX];
+  bool same = true;
+  for (unsigned i = 0; i < 2 && same; ++i)
+    if (tx.mask & (1u << i)) {
+      char name[24];
+      snprintf(name, sizeof(name), "new%u", i);
+      int a = read_file(conf[i], current, sizeof(current)),
+          b = stored(name, candidate, sizeof(candidate));
+      if (a < 0 || b != a || memcmp(current, candidate, (size_t)a))
+        same = false;
+    }
+  explicit_bzero(current, sizeof(current));
+  explicit_bzero(candidate, sizeof(candidate));
+  if (!same) {
+    rollback();
+    return "candidate_changed_during_confirmation";
+  }
+  tx.phase = CONFIRMING;
+  tx.deadline = 0;
+  int commit_result = save() ? -1 : commit_confirmed_settings("wifi-commit-id", tx.id);
+  if (commit_result == -2) {
+    usable = false;
+    return "durability_uncertain";
+  } else if (commit_result) {
+    rollback();
+    return "confirmation_failed";
+  } else {
+    tx.phase = COMMITTED;
+    (void)save();
+    publish();
+  }
+  return NULL;
+}
 bool wifi_reaped(pid_t pid, int status) {
   if (pid != child || !child)
     return false;
@@ -492,7 +526,12 @@ bool wifi_reaped(pid_t pid, int status) {
   if (tx.phase == APPLYING) {
     if (ok) {
       tx.phase = PENDING;
-      tx.deadline = boottime_ms() + MGMT_CONFIRM_SECONDS * 1000u;
+      unsigned seconds = confirmation_seconds();
+      if (!seconds) {
+        (void)commit_applied_wifi();
+        return true;
+      }
+      tx.deadline = boottime_ms() + seconds * 1000u;
       if (save())
         rollback();
       else
@@ -613,7 +652,7 @@ void wifi_request(int fd, enum role role, const struct request *r) {
   unsigned char digest[32];
   if (apply &&
       expiry <
-          boottime_ms() + (MGMT_CONFIRM_SECONDS + MGMT_APPLY_SECONDS) * 1000u) {
+          boottime_ms() + (confirmation_seconds() + MGMT_APPLY_SECONDS) * 1000u) {
     code = 409;
     error = "session_near_expiry_login_again";
     goto done;
@@ -782,40 +821,8 @@ void wifi_request(int fd, enum role role, const struct request *r) {
         error = "confirmation_expired_or_not_ready";
         goto done;
       }
-      char current[FILE_MAX], candidate[FILE_MAX];
-      bool same = true;
-      for (unsigned i = 0; i < 2 && same; ++i)
-        if (tx.mask & (1u << i)) {
-          char name[24];
-          snprintf(name, sizeof(name), "new%u", i);
-          int a = read_file(conf[i], current, sizeof(current)),
-              b = stored(name, candidate, sizeof(candidate));
-          if (a < 0 || b != a || memcmp(current, candidate, (size_t)a))
-            same = false;
-        }
-      explicit_bzero(current, sizeof(current));
-      explicit_bzero(candidate, sizeof(candidate));
-      if (!same) {
-        code = 409;
-        error = "candidate_changed_during_confirmation";
-        goto done;
-      }
-      tx.phase = CONFIRMING;
-      tx.deadline = 0;
-      int commit_result = save() ? -1 : commit_confirmed_settings("wifi-commit-id", tx.id);
-      if (commit_result == -2) {
-        usable = false;
-        code = 503;
-        error = "durability_uncertain";
-      } else if (commit_result) {
-        rollback();
-        code = 503;
-        error = "confirmation_failed";
-      } else {
-        tx.phase = COMMITTED;
-        (void)save();
-        publish();
-      }
+      error = commit_applied_wifi();
+      if (error) code = !strcmp(error,"candidate_changed_during_confirmation") ? 409 : 503;
     } else {
       if (tx.phase == REVERTED)
         goto done;
