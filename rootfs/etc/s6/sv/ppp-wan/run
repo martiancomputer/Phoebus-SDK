@@ -1,3 +1,9 @@
 #!/bin/sh
 umask 077
-exec /usr/libexec/wan-exec -- /usr/sbin/pppd file /etc/ppp-ui.options
+# ppp0 does not exist until pppd connects. Wait on its Ethernet parent.
+parent=
+while IFS= read -r line; do
+ case "$line" in nic-*) parent=${line#nic-}; break ;; esac
+done < /etc/ppp-ui.options
+[ -n "$parent" ] || exit 1
+exec /usr/libexec/wan-exec --interface "$parent" -- /usr/sbin/pppd file /etc/ppp-ui.options

@@ -4904,9 +4904,6 @@
 	#endif
 #endif // CONFIG_NET_PCI
 
-//-------------------------------------------------------------
-// for App tr069
-//-------------------------------------------------------------
 #ifndef __ECOS
 #define CONFIG_WLAN_STATS_EXTENTION 	1
 #endif

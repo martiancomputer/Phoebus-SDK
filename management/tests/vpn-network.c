@@ -18,13 +18,14 @@
 #include <unistd.h>
 int __real_platform_run(const char *const[], const char *, size_t, char *,
                         size_t, unsigned);
-static unsigned reconciles, guard_inserts;
-static bool fail_wg, fail_preflight, fail_filter;
+static unsigned reconciles, guard_inserts, dns_restarts;
+static bool fail_wg, fail_preflight, fail_filter, fail_batch;
 int __wrap_platform_run(const char *const argv[], const char *input,
                         size_t size, char *out, size_t capacity,
                         unsigned timeout) {
   const char *tool = NULL;
   if (!strcmp(argv[0], "/bin/s6-svc")) {
+    if (argv[2] && !strcmp(argv[2], "/run/service/dnsmasq")) ++dns_restarts;
     out[0] = 0;
     return 0;
   }
@@ -45,6 +46,10 @@ int __wrap_platform_run(const char *const argv[], const char *input,
     tool = getenv("TEST_IPTABLES");
   else if (!strcmp(argv[0], "/sbin/ip6tables"))
     tool = getenv("TEST_IP6TABLES");
+  else if (!strcmp(argv[0], "/sbin/iptables-save"))
+    tool = getenv("TEST_SAVE");
+  else if (!strcmp(argv[0], "/sbin/ip6tables-save"))
+    tool = getenv("TEST_SAVE6");
   else if (!strcmp(argv[0], "/sbin/iptables-restore"))
     tool = getenv("TEST_RESTORE");
   else if (!strcmp(argv[0], "/sbin/ip6tables-restore"))
@@ -63,6 +68,10 @@ int __wrap_platform_run(const char *const argv[], const char *input,
   mapped[count] = NULL;
   mapped[0] = tool;
   for (unsigned i = 0; i < count; i++) {
+    if (fail_batch && !strcmp(argv[i], "-batch")) {
+      fail_batch = false;
+      return -1;
+    }
     if (!strcmp(argv[i], "--test") && fail_preflight) {
       out[0] = 0;
       return -1;
@@ -210,6 +219,40 @@ int main(void) {
   assert(command(route, output, sizeof(output)) > 0 && !strcmp(before, output));
   firewall(output, sizeof(output));
   assert(!strstr(output, "-j UI_MGMT_G"));
+  /* Provider profiles may have identical /32 addresses and default AllowedIPs.
+   * A second transaction must leave the first interface and routes intact. */
+  directory("/second");
+  assert(!adapter->prepare(&json, 0, "wg-ui1", "/second"));
+  assert(!adapter->apply("wg-ui1", "/second", false));
+  assert(if_nametoindex("wg-ui0") && if_nametoindex("wg-ui1"));
+  const char *del[]={"/usr/sbin/ip-full","link","delete","wg-ui0",NULL};
+  assert(command(del,output,sizeof(output))>=0);
+  del[3]="wg-ui1";
+  assert(command(del,output,sizeof(output))>=0);
+  mgmt_boot_restore=true;
+  int restored=vpn_boot_restore();
+  mgmt_boot_restore=false;
+  assert(!restored && if_nametoindex("wg-ui0") && if_nametoindex("wg-ui1"));
+  file(RUNTIME "/mgmtd/policy.json",
+       "{\"devices\":[{\"mac\":\"02:00:00:00:00:01\",\"ip\":\"198.18.0.100\","
+       "\"zone\":\"home\",\"blocked\":false,\"reserved\":false,\"via\":\"wg-ui0\","
+       "\"mode\":\"all\",\"failClosed\":true,\"exitNode\":\"\",\"rules\":[]},"
+       "{\"mac\":\"02:00:00:00:00:02\",\"ip\":\"198.18.0.101\","
+       "\"zone\":\"home\",\"blocked\":false,\"reserved\":false,\"via\":\"wg-ui1\","
+       "\"mode\":\"all\",\"failClosed\":true,\"exitNode\":\"\",\"rules\":[]}],\"forwards\":[]}");
+  assert(!policy_reconcile());
+  const char *test_route[] = {"/usr/sbin/ip-full","-4","route","get",
+                              "203.0.113.198","mark","0x7000",NULL};
+  assert(command(test_route,output,sizeof(output))>0 && strstr(output,"dev wg-ui0"));
+  test_route[6]="0x7100";
+  assert(command(test_route,output,sizeof(output))>0 && strstr(output,"dev wg-ui1"));
+  test_route[4]="198.18.0.102";
+  assert(command(test_route,output,sizeof(output))>0 && strstr(output,"dev br0"));
+  assert(command(route, output, sizeof(output)) > 0 && !strcmp(before, output));
+  file(RUNTIME "/mgmtd/policy.json","{\"devices\":[],\"forwards\":[]}");
+  assert(!policy_reconcile());
+  assert(!adapter->apply("wg-ui1","/second",true));
+  assert(if_nametoindex("wg-ui0") && !if_nametoindex("wg-ui1"));
   assert(!adapter->apply("wg-ui0", "/transaction", true));
   assert(!if_nametoindex("wg-ui0"));
 
@@ -241,10 +284,45 @@ int main(void) {
        "\"direct\",\"mode\":\"all\",\"failClosed\":false,\"exitNode\":\"\","
        "\"rules\":[]}],\"forwards\":[]}");
   assert(!policy_reconcile());
+  /* A failed route transaction must leave forwarding guarded. A fresh
+   * replay should recover without accumulating jumps. */
+  fail_batch = true;
+  assert(policy_reconcile() < 0 && !fail_batch);
+  firewall(output, sizeof(output));
+  assert(strstr(output, "-j UI_MGMT_G"));
+  assert(!policy_reconcile());
+  firewall(output, sizeof(output));
+  assert(!strstr(output, "-j UI_MGMT_G"));
+  const char *jump = strstr(output, "-j UI_MGMT_F");
+  assert(jump && !strstr(jump + 1, "-j UI_MGMT_F"));
+  unsigned restarts = dns_restarts;
+  assert(!policy_reconcile_boot() && dns_restarts == restarts);
+  file("/etc/dnsmasq-policy.conf", "# stale\n");
+  assert(!policy_reconcile_boot() && dns_restarts == restarts + 1);
   const char *const managed[] = {
       "/usr/sbin/ip-full", "-4", "route", "show", "table", "200", NULL};
   assert(command(managed, output, sizeof(output)) > 0 &&
          strstr(output, "via 198.19.0.1"));
+  /* Replay can finish before the first upstream lease. Keep direct
+   * traffic out of other tables until the bound hook installs a gateway. */
+  const char *const no_lease[] = {"/usr/sbin/ip-full", "-4", "route", "del",
+                                  "default", "dev", "wan-test", NULL};
+  assert(command(no_lease, output, sizeof(output)) >= 0);
+  assert(!policy_reconcile_boot());
+  assert(command(managed, output, sizeof(output)) > 0 &&
+         strstr(output, "blackhole default") && !strstr(output, "default dev"));
+  assert(policy_wan_bound("wan-test") < 0);
+  const char *const change[] = {"/usr/sbin/ip-full", "-4", "route", "replace",
+                                 "default", "via", "198.19.0.3", "dev", "wan-test", NULL};
+  assert(command(change, output, sizeof(output)) >= 0);
+  assert(policy_wan_bound("br0") < 0);
+  assert(!policy_wan_bound("wan-test"));
+  assert(command(managed, output, sizeof(output)) > 0 &&
+         strstr(output, "via 198.19.0.3") && strstr(output, "throw 198.18.0.0/24"));
+  const char *const original[] = {"/usr/sbin/ip-full", "-4", "route", "replace",
+                                   "default", "via", "198.19.0.1", "dev", "wan-test", NULL};
+  assert(command(original, output, sizeof(output)) >= 0);
+  assert(!policy_wan_bound("wan-test"));
   snprintf(
       config, sizeof(config),
       "[Interface]\nPrivateKey=%s\nAddress=::/"
@@ -270,6 +348,26 @@ int main(void) {
   assert(if_nametoindex("wg-ui1"));
   assert(!adapter->apply("wg-ui1", "/transaction", true));
 
+  /* Even a /32 must not duplicate the LAN interface address. */
+  snprintf(config, sizeof(config),
+           "[Interface]\nPrivateKey=%s\nAddress=198.18.0.1/32\n"
+           "[Peer]\nPublicKey=%s\nAllowedIPs=0.0.0.0/0\n",private,public);
+  import_request(config,true,payload,sizeof(payload),&json);
+  assert(adapter->prepare(&json,0,"wg-ui1","/transaction")<0);
+  assert(adapter->read("server",output,sizeof(output))>0 && strstr(output,"10.30.0.1/24"));
+  const char *network = "{\"action\":\"configure\",\"enabled\":true,\"port\":51820,"
+                        "\"subnet\":\"192.0.2.0/24\"}";
+  assert(!json_parse(&json,network,strlen(network)));
+  assert(!adapter->prepare(&json,0,"server","/transaction"));
+  assert(!adapter->apply("server","/transaction",false));
+  assert(adapter->read("server",output,sizeof(output))>0 && strstr(output,"192.0.2.1/24"));
+  assert(!adapter->apply("server","/transaction",true));
+  for (unsigned i=0;i<3;i++) {
+    const char *bad[]={"198.18.0.0/25","198.18.0.0/16","192.0.2.123/24"};
+    snprintf(payload,sizeof(payload),"{\"action\":\"configure\",\"enabled\":true,\"port\":51820,\"subnet\":\"%s\"}", bad[i]);
+    assert(!json_parse(&json,payload,strlen(payload)));
+    assert(adapter->prepare(&json,0,"server","/transaction")<0);
+  }
   const char *server = "{\"action\":\"configure\",\"enabled\":true,\"port\":"
                        "51820,\"address\":\"203.0.113.1/24\"}";
   assert(!json_parse(&json, server, strlen(server)));
@@ -283,7 +381,7 @@ int main(void) {
   firewall(output, sizeof(output));
   assert(!strstr(output, "-j UI_MGMT_G"));
   assert(command(route, output, sizeof(output)) > 0 && !strcmp(before, output));
-  puts("PASS namespace kernel firewall/routing, inactive import, WireGuard "
+  puts("PASS two simultaneous WireGuard clients, per-device routes, boot replay, subnet conflicts, inactive import, WireGuard "
        "setconf failure, guarded firewall failure and rollback");
   return 0;
 }

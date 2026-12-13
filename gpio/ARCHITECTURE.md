@@ -17,7 +17,7 @@ worker or periodic sysfs network scan occurs in this process.
 | RTNETLINK link multicast + initial link dump | LAN socket carrier and selected WAN carrier |
 | IPv4 address multicast + initial address dump | WAN address present/lost, including daemon restart |
 | hostapd ATTACH, initial STATUS and AP events | actual radio readiness, disable and termination |
-| inotify + bounded reconnect backoff | hostapd socket creation/replacement; no AP-state polling |
+| inotify socket and directory events | hostapd socket creation/replacement; no AP-state polling |
 | protected s6 run/finish scripts | radio starting/stopped; independent of LED availability |
 | udhcpc callback | bound/renew/deconfig notifications |
 | udhcpd notify_file | lease-file update; compare absolute expiry to suppress periodic rewrites |
@@ -29,15 +29,24 @@ not treated as a fifth LAN socket. WAN comes from the protected runtime
 `wan_iface` selection (allowlisted interface names; default `eth0.8`). No VLAN,
 PHY, forwarding, address, DHCP or accelerator configuration is changed.
 
-The kernel handoff uses existing `userspace_ready`/`phase` attributes. Only the
-initial handoff has a bounded 50 ms retry, capped at two seconds, so userspace
-does not overwrite the initial flash/off sequence. After handoff there are no
-LED-state reads: cached brightness avoids redundant writes. Missing or failed
+The kernel owns the power blink through persistent storage restoration and
+service validation. The s6 bootstrap creates a volatile startup marker,
+then starts the GPIO service before network replay. The daemon watches for
+marker removal before sampling it, so restarts and the initial handoff both
+see the current boot state. Power uses the configured boot pattern until
+the confirmed network policy, base bundle and service activation succeed.
+Wi-Fi indicators start dark and follow each radio startup and hostapd events.
+The kernel also receives a completion signal if the LED daemon is disabled.
+Boot completion is independent of WAN carrier and Internet reachability.
+
+The kernel handoff uses existing `userspace_ready`/`phase` attributes. The kernel completes the readiness write after the last boot LED update.
+The daemon waits on that acknowledgement once and never reads the phase on a
+timer. Cached brightness avoids redundant LED writes. Missing or failed
 LED attributes disable only that output and set a status failure bit.
 
 ## Timers and ordering
 
-Only active animations have deadlines. All indicators progress independently;
+Only active animations and in-flight operations have deadlines. All indicators progress independently;
 there is no serial animation script. Steady states have no animation timer.
 Configuration durations are 25–10000 ms, brightness 0–255, LAN count 1–4 or
 `port_number`. Fast failure blinking is 100 ms per edge.
@@ -53,12 +62,14 @@ correctly produce link indication but no DHCP tick.
 
 WAN no-carrier has highest priority and extinguishes both color channels. With
 carrier, the default progresses blinking orange → solid orange on DHCP/address
-acquisition → green on successful connectivity. A native 16-byte ICMP echo to
-the agreed connectivity endpoint runs every 30 seconds **only** with carrier
-and an address. This is a connectivity test, not repeated enumeration of network
-state. One outstanding probe has a 1.5-second deadline; three consecutive failures
-are required to revoke an online state. No ping subprocess exists. An unavailable
-raw socket never yields a false green indication. No packet capture is performed.
+acquisition → green on successful connectivity. A link, address, default-route or lease notification can initiate
+a single asynchronous connectivity check when the WAN has carrier and an
+address. Its response deadline is 1.5 seconds. Neither success nor timeout
+schedules another check. Three consecutive failed event-driven checks revoke
+the online state. Explicit link, route and lease loss take effect immediately.
+A silent upstream failure with no local event remains undetected until a new
+event or an explicit resynchronization. An unavailable raw socket cannot
+produce a green indication.
 
 Service lifecycle events cannot falsely assert AP-ready. Only hostapd ENABLED
 does so. Protected VPN services must emit their own semantic connected state;
@@ -71,7 +82,7 @@ must replay their authoritative state after reconnecting.
 ## Integration and validation
 
 The `gpio-daemon` s6 service has **no network dependency**, and no network service
-depends on it. It is started concurrently in `ok-all`. DHCP and hotplug hooks
+depends on it. It starts before network replay and stays in the normal service bundle. DHCP and hotplug hooks
 fail open for indicator delivery. Stopping/crashing this process cannot execute
 any network configuration operation. s6 restarts it; startup reconstructs links,
 WAN addressing, hostapd readiness and prior VPN notification state.

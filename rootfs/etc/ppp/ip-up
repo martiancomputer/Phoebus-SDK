@@ -12,6 +12,7 @@ if [ -s /etc/resolv.manual ]; then
 else
     cat /etc/resolv.wan > /etc/resolv.conf
 fi
+/usr/sbin/config-store --wan-bound "$1" || logger -t wan "PPP route refresh failed"
 /usr/sbin/config-store --sqm-reconcile || logger -t sqm "SQM reconnect failed"
 /usr/sbin/gpioctl event internet bound || :
 exit 0

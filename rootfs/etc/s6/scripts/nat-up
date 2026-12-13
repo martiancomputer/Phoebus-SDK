@@ -27,12 +27,15 @@ echo 0 > "$SYSCTL_ROOT/net/ipv4/conf/all/accept_source_route"
 
 # Install the closed baseline atomically, rather than spawning one process per
 # rule. No broad LAN/ESTABLISHED accept exists until SSH policy is installed.
+# Keep the client's DHCP reply path open throughout the filter replacement.
+# Link negotiation can now complete before the SSH policy transaction.
 # The outer transaction lock covers both this restore and nested ssh-policy.
 iptables-restore -w 10 <<EOF
 *filter
 :INPUT DROP [0:0]
 :FORWARD DROP [0:0]
 :OUTPUT ACCEPT [0:0]
+-A INPUT -i $WAN -p udp --sport 67 --dport 68 -j ACCEPT
 COMMIT
 *nat
 :PREROUTING ACCEPT [0:0]

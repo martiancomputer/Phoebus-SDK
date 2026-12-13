@@ -10,10 +10,11 @@ if [ -e /etc/persistent-config-required ]; then
  # Keep WAN management and all forwarding closed while the rest is replayed.
  /bin/sh /etc/s6/scripts/wan-boot-guard
  # DHCP opens its selected port while the other wired ports open in parallel.
- s6-rc -l /run/s6-rc/live -u change wan ethernet
+ /usr/libexec/boot-mark wan-guard-ready
+ s6-rc -l /run/s6-rc/live -u change wan ethernet logging
  /usr/libexec/boot-mark ethernet-ready
- s6-rc -l /run/s6-rc/live -u change logging
  /usr/sbin/config-store --start-uplink
+ /usr/libexec/boot-mark uplink-launched
  : > /run/router-mgmt/boot-replay
  s6-rc -l /run/s6-rc/live -u change nat
  /usr/libexec/boot-mark policy-restore-start
@@ -35,3 +36,16 @@ mkdir -p /run/router-mgmt
 
 # A local event releases Tailscale only after confirmed preferences/policy exist.
 /usr/sbin/mgmtd --network-ready
+
+# Wired recovery and management are available while waiting for the ISP.
+# Do not block offline administration or treat DNS failure as policy failure.
+if [ -e /etc/persistent-config-required ]; then
+ mode=configured
+ if /usr/sbin/config-store --wan-dhcp; then mode=dhcp; fi
+ if /usr/libexec/wan-exec --wait-ready "$mode" &&
+    timeout 3 nslookup -type=A example.com 127.0.0.1 >/dev/null 2>&1; then
+  /usr/libexec/boot-mark wifi-wan-ready || :
+ else
+  /usr/libexec/boot-mark wifi-wan-unconfirmed || :
+ fi
+fi

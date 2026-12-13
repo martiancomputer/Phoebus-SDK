@@ -287,16 +287,12 @@ void ca_kh_bypass_udp_portlist_dump(void);
 int ca_kh_bypass_udp_portlist_exist(ca_uint16_t port);
 ca_status_t ca_kh_bypass_udp_portlist_init(void);
 
-ca_status_t ca_kh_tr069_intf_get(ca_int32_t *ifindex, ca_uint8_t *cos);
-ca_status_t ca_kh_tr069_intf_clean(void);
-
 ca_status_t ca_kh_8021q_pcp_handler(struct sk_buff *skb);
 
 /* for multiple route */
 /* bitwise flags of WAN type */
 typedef enum {
 	CA_WAN_TYPE_NONE	= 0,
-	CA_WAN_TYPE_TR069	= 0x01,
 	CA_WAN_TYPE_INTERNET	= 0x02,
 	CA_WAN_TYPE_VOIP	= 0x04,
 	CA_WAN_TYPE_OTHER	= 0x08,

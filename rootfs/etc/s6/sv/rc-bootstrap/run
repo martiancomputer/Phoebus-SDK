@@ -9,23 +9,36 @@
 COMPILED=/run/s6-rc/compiled
 LIVE=/run/s6-rc/live
 
-if [ -d "$COMPILED" ]; then
-	s6-rc-init -c "$COMPILED" -l "$LIVE" /run/service && \
-        /bin/sh /etc/s6/scripts/restore-confirmed && \
-	s6-rc -l "$LIVE" -u change ok-all && \
-	/usr/sbin/config-store --start-services && \
-	echo "s6-rc: bundle ok-all up" || \
-	echo "s6-rc: bringup FAILED (console still available)"
+bring_up() {
+    s6-rc-init -c "$COMPILED" -l "$LIVE" /run/service || return 1
+    # Start the indicator as soon as persistent service validation is complete.
+    # A disabled or failed indicator must never gate networking.
+    : > /run/phoebus-booting || return 1
+    s6-rc -l "$LIVE" -u change gpio-daemon || echo 's6-rc: GPIO indicator unavailable'
+    /bin/sh /etc/s6/scripts/restore-confirmed || return 1
+    s6-rc -l "$LIVE" -u change ok-all || return 1
+    /usr/sbin/config-store --start-services || return 1
+    rm -f /run/phoebus-booting || return 1
+    # If the LED service was disabled, finish the kernel blink here.
+    ready=/sys/bus/platform/devices/boot-leds/userspace_ready
+    if [ -w "$ready" ]; then echo 1 > "$ready" || :; fi
+    /usr/libexec/boot-mark system-ready || :
+}
+
+status=1
+if [ ! -d "$COMPILED" ]; then
+    echo "s6-rc: no compiled DB at $COMPILED (console still available)" >&2
+elif bring_up; then
+    status=0
+    echo "s6-rc: bundle ok-all up"
+    # Only start verified add-ons after the base services and policy are up.
+    if [ -x /usr/bin/xpkg ]; then
+        /usr/bin/xpkg boot-services || echo "xpkg: add-on services unavailable; base services continue" >&2
+    fi
 else
-	echo "s6-rc: no compiled DB at $COMPILED (skipping)"
+    echo "s6-rc: bringup FAILED (console still available)" >&2
 fi
 
-# XPKG is a one-shot verifier/integration command, never a resident daemon.
-# Missing or invalid RAM state leaves all base services running. No /data or
-# flash setup is performed by the RAM-boot integration.
-if [ -x /usr/bin/xpkg ]; then
-	/usr/bin/xpkg boot-services || echo "xpkg: add-on services unavailable; base services continue"
-fi
-
-# one-shot: stop respawning
-s6-svc -d /run/service/rc-bootstrap 2>/dev/null
+# Stop respawning on failure too, while retaining the outcome of bring_up.
+s6-svc -d /run/service/rc-bootstrap 2>/dev/null || exit 1
+exit "$status"

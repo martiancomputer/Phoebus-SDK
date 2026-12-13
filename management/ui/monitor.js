@@ -9,7 +9,7 @@ function download(name,text,type){const url=URL.createObjectURL(new Blob([text],
 const Telemetry = (() => {
   'use strict';
   const PERIOD = 2000, STALE_MS = 10000, MAX_HISTORY = 900;
-  const state = {mode:'push',paused:false,range:300,sample:null,history:[],receivedAt:0,error:'',path:'',request:null,generation:0,lastTick:0,bootMs:Date.now(),plot:null,hover:null};
+  const state = {mode:'push',paused:false,range:300,sample:null,history:[],receivedAt:0,error:'',path:'',request:null,generation:0,lastTick:0,bootMs:Date.now(),hoverId:null,hover:null};
   const MB = 1048576;
   const numeric = (value,min=0,max=1e15) => {
     if(value===undefined||value===null)return null;
@@ -102,12 +102,18 @@ const Telemetry = (() => {
     if (at === previous) { update(); return {accepted:false,reason:'duplicate'}; }
     state.receivedAt = Date.now();
     state.receiptClock = performance.now();
-    state.history.push({at,rx:value.wan.rxMbps,tx:value.wan.txMbps});
+    const lan=[];
+    for(const p of value.interfaces||[])if(/^lan[1-4]$/.test(p.id)){
+      const k=2*(p.id[3]-1);
+      lan[k]=p.carrier?p.rxMbps:null;
+      lan[k+1]=p.carrier?p.txMbps:null;
+    }
+    state.history.push({at,rx:value.wan.rxMbps,tx:value.wan.txMbps,lan});
     if(state.history.length>MAX_HISTORY)state.history.splice(0,state.history.length-MAX_HISTORY);
     update();return {accepted:true};
   }
   function reset(mode) {
-    state.generation++;state.request?.abort();state.request=null;state.mode=mode;state.sample=null;state.history=[];state.receivedAt=0;state.error='';state.hover=null;state.plot=null;state.lastTick=0;
+    state.generation++;state.request?.abort();state.request=null;state.mode=mode;state.sample=null;state.history=[];state.receivedAt=0;state.error='';state.hover=null;state.hoverId=null;state.lastTick=0;
   }
   function freshness() {
     if(state.paused)return {label:'PAUSED',detail:'Held at '+time(state.sample?.timestamp),stale:false};
@@ -128,11 +134,18 @@ const Telemetry = (() => {
   function exportSnapshot(){if(!state.sample)return toast('No telemetry sample is available.');download('phoebus-telemetry-snapshot.json',JSON.stringify({source:state.mode,sourceStatus:freshness().label,receivedAt:new Date(state.receivedAt).toISOString(),sample:state.sample},null,2),'application/json');}
   const panelHead=(title,icon,page)=>'<div class="tl-panel-head"><h2 class="tl-title">'+I(icon)+e(title)+'</h2><button class="tl-link" data-signal-action="navigate(\''+page+'\')">Details</button></div>';
   const vital=(label,icon,id,unit)=>'<div class="tl-vital"><div class="tl-vital-label">'+e(label)+I(icon)+'</div><div class="tl-vital-value"><span id="tl-'+id+'">—</span><small>'+unit+'</small></div><div class="tl-vital-foot" id="tl-'+id+'-foot">Unreported</div></div>';
+  const ranges=()=>'<div class="tl-ranges" role="group" aria-label="Traffic history window">'+[60,300,900].map(v=>'<button data-tl-range="'+v+'" aria-pressed="'+(state.range===v)+'" data-signal-action="Telemetry.setRange('+v+')">'+v/60+'m</button>').join('')+'</div>';
+  function ports(){
+    return '<div class="overview-tools"><button class="tui-btn" data-signal-page="Internet">Internet / WAN →</button>'+ranges()+'</div><div class="admin-grid">'+[1,2,3,4].map(n=>
+      `<section class="tl-traffic span-6 lan"><div class="tl-traffic-head"><h2 class="tl-title">${I('port')} LAN ${n}</h2><b id="link${n}">—</b></div>
+      <div id="lan${n}" class="tl-chart"></div><div class="tl-traffic-foot"><span id="map${n}"></span>
+      <span class="tl-key" id="rx${n}"></span><span class="tl-key upload" id="tx${n}"></span></div></section>`).join('')+'</div>';
+  }
   function view() {
     return '<div class="tl-head"><div><div class="tl-kicker">Network telemetry / Observation 01</div><h1>SIGNAL <span>FIELD.</span></h1></div><div class="tl-head-right"><div class="tl-source-label"><i class="tl-dot" id="tl-source-dot"></i><span id="tl-source-label">WAITING FOR DATA</span></div><small id="tl-source-detail">Authenticated telemetry · awaiting sample</small></div></div>'+
       '<div id="tl-board" class="tl-board"><div class="tl-bar"><div class="tl-bar-left"><span id="tl-router">ROUTER</span><span class="tl-dim tl-freshness" id="tl-freshness">Awaiting sample</span></div><div class="tl-bar-right"><button class="tl-button" data-signal-action="Telemetry.togglePause()" id="tl-pause" aria-pressed="false">Pause</button><button class="tl-button" data-signal-action="Telemetry.sourceDrawer()">'+I('activity')+' Source</button><button class="tl-button" data-signal-action="Telemetry.exportSnapshot()" aria-label="Export current telemetry snapshot">'+I('download')+' Snapshot</button></div></div>'+
       '<div class="tl-vitals">'+vital('WAN download','down','rx','Mb/s')+vital('WAN upload','updown','tx','Mb/s')+vital('Internet RTT','activity','latency','ms')+vital('CPU utilization','cpu','cpu','%')+vital('Memory used','memory','ram','MiB')+vital('SoC temperature','temp','temp','°C')+'</div>'+
-      '<div class="tl-primary"><section class="tl-traffic" aria-label="WAN traffic history"><div class="tl-traffic-head"><div><h2 class="tl-title">'+I('activity')+' Throughput / WAN</h2><div class="tl-traffic-sub"><span class="tl-key">Download</span><span class="tl-key upload">Upload</span></div></div><div class="tl-ranges" role="group" aria-label="Traffic history window">'+[60,300,900].map(v=>'<button data-tl-range="'+v+'" aria-pressed="'+(state.range===v)+'" data-signal-action="Telemetry.setRange('+v+')">'+v/60+'m</button>').join('')+'</div></div>'+
+      '<div class="tl-primary"><section class="tl-traffic" aria-label="WAN traffic history"><div class="tl-traffic-head"><div><h2 class="tl-title">'+I('activity')+' Throughput / WAN</h2><div class="tl-traffic-sub"><span class="tl-key">Download</span><span class="tl-key upload">Upload</span></div></div>'+ranges()+'</div>'+
       '<div id="tl-chart" class="tl-chart" data-signal-move="Telemetry.chartPointer(event)" data-signal-leave="Telemetry.clearPointer()"></div><div class="tl-traffic-foot"><span id="tl-link-summary">WAN link unreported</span><span id="tl-chart-summary">No samples</span></div></section>'+
       '<section class="tl-compute" aria-label="Compute telemetry">'+panelHead('Compute / memory','cpu','System')+'<div class="tl-cpu-caption"><b id="tl-frequency">— MHz</b><small id="tl-policy">Policy unreported</small></div><div id="tl-vpes" class="tl-vpes"></div><div class="tl-inline-stats"><span>LOAD / 1 · 5 · 15m</span><span id="tl-load">— / — / —</span></div>'+
       '<div class="tl-memory"><div class="tl-memory-line"><span>MEMORY</span><strong id="tl-memory-summary">— / — MiB</strong></div><div class="tl-track" role="meter" aria-label="Memory used" aria-valuemin="0" aria-valuemax="100" id="tl-memory-meter"><i id="tl-memory-fill"></i></div><div class="tl-memory-foot"><span id="tl-memory-available">Available —</span><span id="tl-memory-cache">Cache —</span></div></div>'+
@@ -146,7 +159,9 @@ const Telemetry = (() => {
       '<section class="tl-events" aria-label="Recent observations"><div class="tl-panel-head"><h2 class="tl-title">'+I('clock')+' Recent observations</h2><button class="tl-link" data-signal-action="navigate(\'Events\')">Session activity</button></div><div class="tl-event-list" id="tl-event-list"></div></section>';
   }
   function update() {
-    if(document.hidden||current!=='Traffic'||!document.getElementById('tl-board'))return;
+    if(document.hidden)return;
+    if(current==='Ethernet ports')return drawTraffic();
+    if(current!=='Traffic'||!document.getElementById('tl-board'))return;
     const s=state.sample||normalize({schema:'phoebus.telemetry.v1',timestamp:new Date().toISOString()}),status=freshness(),demo=state.mode==='demo';
     const board=document.getElementById('tl-board');board.classList.toggle('tl-frozen',state.paused);board.classList.toggle('tl-stale',status.stale);
     valText('tl-source-label',status.label);valText('tl-source-detail',status.detail);
@@ -234,11 +249,25 @@ const Telemetry = (() => {
     valText('tl-storage-note',state.mode==='demo'?'Reference layout: 126 MiB system UBI. Usable space and NAND health require device measurements.':'— means this source did not report the measurement.');
   }
   function drawTraffic() {
-    const el=document.getElementById('tl-chart');if(!el)return;
+    if(current!=='Ethernet ports')return plotTraffic('tl-chart',0);
+    for(let n=1;n<=4;n++){
+      const id='lan'+n,p=state.sample?.interfaces?.find(x=>x.id===id);
+      const dev=signalSnapshot?.interfaces?.find(x=>x.id===id)?.name;
+      const port=signalState?.system?.ports?.find(x=>x.interface===dev)?.switch_port;
+      valText('map'+n,'Switch port '+(port??'—')+' → '+(dev||'—')+' → LAN '+n);
+      valText('link'+n,freshness().stale?'Stale sample':p?.carrier===false?'No carrier':!p?.carrier?'Unknown':'Carrier · '+(p.speedMbps?p.speedMbps+' Mb/s':'—')+' · '+(p.duplex?p.duplex+' duplex':'—'));
+      for(const k of ['rx','tx'])valText(k+n,k.toUpperCase()+' '+(p?.carrier&&p[k+'Mbps']!=null?fmt(p[k+'Mbps'],2)+' Mb/s':'—'));
+      plotTraffic(id,n);
+    }
+  }
+  function plotTraffic(id,n){
+    const el=document.getElementById(id);if(!el)return;
     const end=state.history.at(-1)?.at ?? 0,start=end-state.range*1000;
     const held=!!state.sample&&(state.paused||freshness().stale),endpoint=held?time(state.sample.timestamp):state.sample?'Now':'—';
     const endpointNote=held?'Ends at '+(state.paused?'held':'last')+' sample '+time(state.sample.timestamp):'';
-    const points=state.history.filter(p=>p.at>=start&&p.at<=end),values=points.flatMap(p=>[p.rx,p.tx]).filter(v=>typeof v==='number');
+    let points=state.history.filter(p=>p.at>=start&&p.at<=end);
+    if(n)points=points.map(p=>({at:p.at,rx:p.lan[n*2-2]??null,tx:p.lan[n*2-1]??null}));
+    const values=points.flatMap(p=>[p.rx,p.tx]).filter(v=>typeof v==='number');
     const maximum=values.length?Math.max(...values,10):100,step=maximum>400?100:maximum>160?50:maximum>60?20:10,ceiling=Math.ceil(maximum*1.12/step)*step;
     const style=getComputedStyle(el),width=Math.max(280,el.clientWidth-parseFloat(style.paddingLeft)-parseFloat(style.paddingRight)),height=el.clientHeight||221,left=width<480?36:47,right=width-15,top=25,bottom=height-38;
     const x=t=>left+(t-start)/(end-start)*(right-left),y=v=>bottom-v/ceiling*(bottom-top);
@@ -248,7 +277,7 @@ const Telemetry = (() => {
       if(seg.length)segments.push(seg);
       return segments.map(segment=>{
         const path=segment.map((p,i)=>(i?'L':'M')+x(p.at).toFixed(1)+','+y(p[key]).toFixed(1)).join(' ');
-        return '<path class="'+(area?'tl-area':key==='rx'?'tl-rx':'tl-tx')+'" d="'+path+(area?' L'+x(segment[segment.length-1].at).toFixed(1)+','+bottom+' L'+x(segment[0].at).toFixed(1)+','+bottom+' Z':'')+'"/>';
+        return '<path '+(area?'fill="url(#fill-'+id+')" ':'')+'class="'+(area?'tl-area':key==='rx'?'tl-rx':'tl-tx')+'" d="'+path+(area?' L'+x(segment[segment.length-1].at).toFixed(1)+','+bottom+' L'+x(segment[0].at).toFixed(1)+','+bottom+' Z':'')+'"/>';
       }).join('');
     }
     let grid='';
@@ -256,33 +285,35 @@ const Telemetry = (() => {
     (width<480?[0,.5,1]:[0,.25,.5,.75,1]).forEach(v=>{const xp=left+(right-left)*v;grid+='<text text-anchor="'+(v===0?'start':v===1?'end':'middle')+'" x="'+xp+'" y="'+(height-14)+'">'+(v===1?e(endpoint):fmt(state.range*(1-v)/60,Number.isInteger(state.range*(1-v)/60)?0:1)+(held?'m before':'m ago'))+'</text>';});
     const last=points[points.length-1];
     const dots=last?['rx','tx'].filter(k=>last[k]!==null).map(k=>'<circle cx="'+x(last.at)+'" cy="'+y(last[k])+'" r="'+(k==='rx'?3:2.5)+'" fill="'+(k==='rx'?'var(--accent)':'var(--blue)')+'"/>').join(''):'';
-    el.innerHTML='<svg viewBox="0 0 '+width+' '+height+'" role="img" aria-label="WAN download and upload over a '+state.range/60+' minute window. '+(endpointNote?e(endpointNote)+'. ':'')+(last?'Latest download '+fmt(last.rx,1)+' and upload '+fmt(last.tx,1)+' megabits per second.':'No measurements available.')+'"><defs><linearGradient id="tl-traffic-fill" x1="0" x2="0" y1="0" y2="1"><stop offset="0%" stop-color="#e4e5de" stop-opacity=".14"/><stop offset="100%" stop-color="#e4e5de" stop-opacity=".015"/></linearGradient></defs><text x="'+left+'" y="13">Mb/s</text>'+grid+paths('rx',true)+paths('rx',false)+paths('tx',false)+dots+(!values.length?'<text x="'+((left+right)/2)+'" y="'+(height/2)+'" text-anchor="middle">Awaiting traffic measurements</text>':'')+'<g id="tl-chart-hover"></g></svg>';
-    state.plot={points,start,end,x,y,left,right,width,height,bottom};
+    el.innerHTML='<svg viewBox="0 0 '+width+' '+height+'" role="img" aria-label="'+(n?'LAN '+n+' RX and TX':'WAN download and upload')+' over a '+state.range/60+' minute window. '+(endpointNote?e(endpointNote)+'. ':'')+(last?'Latest RX '+fmt(last.rx,1)+' and TX '+fmt(last.tx,1)+' megabits per second.':'No measurements available.')+'"><defs><linearGradient id="fill-'+id+'" x1="0" x2="0" y1="0" y2="1"><stop offset="0%" stop-color="#e4e5de" stop-opacity=".14"/><stop offset="100%" stop-color="#e4e5de" stop-opacity=".015"/></linearGradient></defs><text x="'+left+'" y="13">Mb/s</text>'+grid+paths('rx',true)+paths('rx',false)+paths('tx',false)+dots+(!values.length?'<text x="'+((left+right)/2)+'" y="'+(height/2)+'" text-anchor="middle">Awaiting traffic measurements</text>':'')+'<g id="'+id+'-hover"></g></svg>';
+    el.plot={points,start,end,x,y,left,right,width,height,bottom};
+    if(state.hover!==null&&state.hoverId===id)drawHover(state.hover);
+    if(n)return;
     const sampled=points.length>1?Math.max(0,(points[points.length-1].at-points[0].at)/1000):0;
     valText('tl-chart-summary',(state.paused?'HELD · ':state.mode==='demo'?'DEMO · ':'')+(sampled>=60?fmt(sampled/60,1)+'m':fmt(sampled)+'s')+' sampled / '+state.range/60+'m window'+(endpointNote?' · '+endpointNote:''));
-    if(state.hover!==null)drawHover(state.hover);
+
   }
   function drawHover(at) {
-    const plot=state.plot;if(!plot||!plot.points.length)return;
+    const plot=document.getElementById(state.hoverId)?.plot;if(!plot||!plot.points.length)return;
     const p=plot.points.reduce((a,b)=>Math.abs(a.at-at)<Math.abs(b.at-at)?a:b),xp=plot.x(p.at),boxX=Math.min(plot.right-168,Math.max(plot.left,xp-84));
-    html('tl-chart-hover','<line class="tl-cross" x1="'+xp+'" y1="22" x2="'+xp+'" y2="'+plot.bottom+'"/><rect class="tl-hover-bg" x="'+boxX+'" y="29" width="168" height="46"/><text class="tl-hover-text" x="'+(boxX+9)+'" y="46">'+e(time(Date.parse(state.sample.timestamp) + p.at - state.history.at(-1).at))+'</text><text class="tl-hover-text" x="'+(boxX+9)+'" y="64">↓ '+fmt(p.rx,1)+'  ↑ '+fmt(p.tx,1)+' Mb/s</text>');
+    html(state.hoverId+'-hover','<line class="tl-cross" x1="'+xp+'" y1="22" x2="'+xp+'" y2="'+plot.bottom+'"/><rect class="tl-hover-bg" x="'+boxX+'" y="29" width="168" height="46"/><text class="tl-hover-text" x="'+(boxX+9)+'" y="46">'+e(time(Date.parse(state.sample.timestamp) + p.at - state.history.at(-1).at))+'</text><text class="tl-hover-text" x="'+(boxX+9)+'" y="64">↓ '+fmt(p.rx,1)+'  ↑ '+fmt(p.tx,1)+' Mb/s</text>');
   }
   function chartPointer(event) {
-    const svg=document.querySelector('#tl-chart svg'),plot=state.plot;if(!svg||!plot)return;
+    const el=event.target.closest('.tl-chart'),svg=el?.querySelector('svg'),plot=el?.plot;if(!svg||!plot)return;
     const box=svg.getBoundingClientRect(),scale=Math.min(box.width/plot.width,box.height/plot.height),offset=(box.width-plot.width*scale)/2,xp=(event.clientX-box.left-offset)/scale;
     if(xp<plot.left||xp>plot.right)return clearPointer();
-    state.hover=plot.start+(xp-plot.left)/(plot.right-plot.left)*(plot.end-plot.start);drawHover(state.hover);
+    state.hoverId=el.id;state.hover=plot.start+(xp-plot.left)/(plot.right-plot.left)*(plot.end-plot.start);drawHover(state.hover);
   }
-  function clearPointer(){state.hover=null;html('tl-chart-hover','');}
+  function clearPointer(){state.hover=null;if(state.hoverId)html(state.hoverId+'-hover','');}
   setInterval(update,1000);
-  return {view,push:raw=>accept(raw,'push'),reset:disconnect,togglePause,setRange,sourceDrawer,exportSnapshot,chartPointer,clearPointer};
+  return {view,push:raw=>accept(raw,'push'),ports,reset:disconnect,togglePause,setRange,sourceDrawer,exportSnapshot,chartPointer,clearPointer};
 })();
 
 /* Shell navigation shares the existing validated configuration adapters. */
 const SignalPages=[
- ['Observe',[['Overview','dashboard'],['Topology','topology'],['Clients','devices'],['Traffic','dashboard'],['Acceleration','network','hardware'],['Events','events'],['Logs','diagnostics','logs']]],
+ ['Observe',[['Overview','dashboard'],['Topology','topology'],['Clients','devices'],['Traffic','dashboard'],['Ethernet ports','dashboard'],['Acceleration','network','hardware'],['Events','events'],['Logs','diagnostics','logs']]],
  ['Configure',[['Internet','network','wan'],['Wireless','network','wireless'],['SSIDs','wifi'],['Networks','network','zones'],['Firewall','network','firewall'],['Device rules','network','policies'],['QoS','network','sqm'],['Performance','network','performance'],['DNS & DHCP','network','dns'],['AdGuard Home','network','adguard'],['VPN','network','wireguard'],['Tailscale','network','tailscale'],['Routes','network','routing']]],
- ['Maintain',[['System','administration','system'],['Storage','storage'],['Packages','packages'],['Services','administration','services'],['Diagnostics','diagnostics','tools'],['Ethernet ports','diagnostics','ports'],['Terminal','administration','shell'],['Settings','administration','access'],['GPIO / LEDs','administration','leds']]]
+ ['Maintain',[['System','administration','system'],['Storage','storage'],['Packages','packages'],['Services','administration','services'],['Diagnostics','diagnostics','tools'],['Terminal','administration','shell'],['Settings','administration','access'],['GPIO / LEDs','administration','leds']]]
 ];
 const pageLabels = {
   Packages:'Packages & updates', Overview:'Resource monitor', SSIDs:'Wi-Fi networks', Networks:'LAN & VLANs',
@@ -425,7 +456,7 @@ function drawResources() {
     });
   });
 }
-function dashboardMarkup(){return current==='Overview'?resourceView():Telemetry.view();}
+function dashboardMarkup(){return current==='Overview'?resourceView():current==='Ethernet ports'?Telemetry.ports():Telemetry.view();}
 let signalNavigating=false,signalState=null,signalSnapshot=null;
 function signalNav() {
   const nav=document.getElementById('nav');
@@ -570,14 +601,14 @@ function signalIngest(s){
    while(resourceSamples.length>480||resourceSamples[0].sample_boottime_ms<t-120000)resourceSamples.shift();
  }
  drawResources();const v=signalState||{},interfaces=s.interfaces||[],wan=interfaces.find(x=>x.id==='wan'),lan=interfaces.find(x=>x.id==='lan'),devices=v.devices?.items||[],active=devices.filter(d=>d.current===true),wireless=active.filter(d=>/wireless|wi-fi|wlan|ghz/i.test(d.medium||'')),wired=active.filter(d=>/wired|ethernet|^lan/i.test(d.medium||'')),classified=wireless.length+wired.length===active.length;const mbps=x=>typeof x==='number'&&Number.isFinite(x)?x*8/1e6:null;const mode=v.offload?.mode;
- const sample={schema:'phoebus.telemetry.v1',boottime:t,events:observations,timestamp:s.sample_time||new Date().toISOString(),router:{model:window.management.summary?.device?.platform,uptimeSeconds:s.uptime_seconds},wan:{state:wan?.carrier?'up':'down',carrier:wan?.carrier,speedMbps:wan?.speed_mbps,ipv4:wan?.ipv4_address,rxMbps:mbps(wan?.rx_bytes_per_second),txMbps:mbps(wan?.tx_bytes_per_second),rxBytes:wan?.rx_bytes,txBytes:wan?.tx_bytes},cpu:{utilizationPct:s.cpu_usage_percent,frequencyMHz:s.cpu_frequency_khz==null?null:s.cpu_frequency_khz/1000,vpes:s.cpus?.map(c=>c.usage_percent),load:s.load_averages},memory:{totalBytes:s.memory_total_bytes,availableBytes:s.memory_available_bytes,usedBytes:s.memory_total_bytes==null||s.memory_available_bytes==null?null:s.memory_total_bytes-s.memory_available_bytes,cacheBytes:s.memory_cached_bytes},thermal:{socC:s.soc_temperature_millicelsius==null?null:s.soc_temperature_millicelsius/1000},interfaces:interfaces.filter(x=>x.id==='wan'||/^lan[1-4]$/.test(x.id)).map(x=>({id:x.id,label:x.id==='wan'?'WAN':'LAN '+x.id.slice(3),role:x.id==='wan'?'wan':'lan',ipv4:linkAddress(x,lan,devices),adminUp:x.admin_up,carrier:x.carrier,speedMbps:x.speed_mbps,rxMbps:mbps(x.rx_bytes_per_second),txMbps:mbps(x.tx_bytes_per_second),rxErrors:x.rx_errors,txErrors:x.tx_errors,rxDrops:x.rx_drops,txDrops:x.tx_drops})),radios:[['band2','2.4 GHz'],['band5','5 GHz']].map(([key,band])=>{const r=v.wifi?.home?.[key]||{};return{id:key,band,enabled:r.carrier,channel:r.channel,widthMHz:r.width_mhz};}),clients:{online:active.length,wired:classified?wired.length:null,wireless:classified?wireless.length:null,items:devices.map(d=>({id:d.mac,name:d.name||d.hostname,address:d.ipv4||d.ip,link:d.medium,online:d.current}))},forwarding:{conntrack:{count:v.conntrack?.count,limit:v.conntrack?.maximum},software:{enabled:mode==null?null:[1,2].includes(mode)},hardware:{requested:mode==null?null:[1,3].includes(mode),activeFlows:v.flow_counters?.hardware_flows,health:mode==null?'Unavailable':'Mode '+mode+' · '+(v.flow_counters?.cache_entries??'—')+' cached flows'}},network:{lanIPv4:lan?.ipv4_address,dns:{},dhcp:{},vpn:{}},services:(v.services||[]).map(x=>({id:x.name,label:x.name,state:x.pid?'running':'unknown'})),storage:{usedBytes:disk?.used,totalBytes:disk?.rootCapacity,badBlocks:disk?.bad>=0?disk.bad:null,eccUncorrectable:disk?.ecc>=0?disk.ecc:null,rootMode:v.persistent_storage?'SquashFS / persistent configuration':null,dataMount:v.persistent_storage?'UBIFS / rootdata':null}};
+ const sample={schema:'phoebus.telemetry.v1',boottime:t,events:observations,timestamp:s.sample_time||new Date().toISOString(),router:{model:window.management.summary?.device?.platform,uptimeSeconds:s.uptime_seconds},wan:{state:wan?.carrier?'up':'down',carrier:wan?.carrier,speedMbps:wan?.speed_mbps,ipv4:wan?.ipv4_address,rxMbps:mbps(wan?.rx_bytes_per_second),txMbps:mbps(wan?.tx_bytes_per_second),rxBytes:wan?.rx_bytes,txBytes:wan?.tx_bytes},cpu:{utilizationPct:s.cpu_usage_percent,frequencyMHz:s.cpu_frequency_khz==null?null:s.cpu_frequency_khz/1000,vpes:s.cpus?.map(c=>c.usage_percent),load:s.load_averages},memory:{totalBytes:s.memory_total_bytes,availableBytes:s.memory_available_bytes,usedBytes:s.memory_total_bytes==null||s.memory_available_bytes==null?null:s.memory_total_bytes-s.memory_available_bytes,cacheBytes:s.memory_cached_bytes},thermal:{socC:s.soc_temperature_millicelsius==null?null:s.soc_temperature_millicelsius/1000},interfaces:interfaces.filter(x=>x.id==='wan'||/^lan[1-4]$/.test(x.id)).map(x=>({id:x.id,label:x.id==='wan'?'WAN':'LAN '+x.id.slice(3),role:x.id==='wan'?'wan':'lan',ipv4:linkAddress(x,lan,devices),adminUp:x.admin_up,carrier:x.carrier,speedMbps:x.speed_mbps,duplex:x.duplex,rxMbps:mbps(x.rx_bytes_per_second),txMbps:mbps(x.tx_bytes_per_second),rxErrors:x.rx_errors,txErrors:x.tx_errors,rxDrops:x.rx_drops,txDrops:x.tx_drops})),radios:[['band2','2.4 GHz'],['band5','5 GHz']].map(([key,band])=>{const r=v.wifi?.home?.[key]||{};return{id:key,band,enabled:r.carrier,channel:r.channel,widthMHz:r.width_mhz};}),clients:{online:active.length,wired:classified?wired.length:null,wireless:classified?wireless.length:null,items:devices.map(d=>({id:d.mac,name:d.name||d.hostname,address:d.ipv4||d.ip,link:d.medium,online:d.current}))},forwarding:{conntrack:{count:v.conntrack?.count,limit:v.conntrack?.maximum},software:{enabled:mode==null?null:[1,2].includes(mode)},hardware:{requested:mode==null?null:[1,3].includes(mode),activeFlows:v.flow_counters?.hardware_flows,health:mode==null?'Unavailable':'Mode '+mode+' · '+(v.flow_counters?.cache_entries??'—')+' cached flows'}},network:{lanIPv4:lan?.ipv4_address,dns:{},dhcp:{},vpn:{}},services:(v.services||[]).map(x=>({id:x.name,label:x.name,state:x.pid?'running':'unknown'})),storage:{usedBytes:disk?.used,totalBytes:disk?.rootCapacity,badBlocks:disk?.bad>=0?disk.bad:null,eccUncorrectable:disk?.ecc>=0?disk.ecc:null,rootMode:v.persistent_storage?'SquashFS / persistent configuration':null,dataMount:v.persistent_storage?'UBIFS / rootdata':null}};
  try{Telemetry.push(sample);}catch(error){document.getElementById('liveStatus').textContent='TELEMETRY ERROR';toast('Telemetry: '+error.message);}
 }
 function signalSearch(){const q=document.getElementById('q').value.toLowerCase();document.getElementById('results').innerHTML=SignalPages.flatMap(g=>g[1]).filter(p=>(p[0]+' '+pageLabel(p[0])).toLowerCase().includes(q)).map(p=>'<button class="result" data-signal-page="'+e(p[0])+'">'+e(pageLabel(p[0]))+'</button>').join('');}
 document.addEventListener('click',ev=>{const page=ev.target.closest('[data-signal-page]');if(page){navigate(page.dataset.signalPage);return;}const el=ev.target.closest('[data-signal-action]');if(!el)return;const action=el.dataset.signalAction;const navigation=/^navigate\('([^']+)'\)$/.exec(action);if(navigation){navigate(navigation[1]);return;}const range=/^Telemetry\.setRange\((60|300|900)\)$/.exec(action);if(range){Telemetry.setRange(Number(range[1]));return;}const actions={'Telemetry.togglePause()':()=>Telemetry.togglePause(),'Telemetry.sourceDrawer()':()=>Telemetry.sourceDrawer(),'Telemetry.exportSnapshot()':()=>Telemetry.exportSnapshot(),'close-drawer':closeDrawer,theme:()=>{const dark=document.body.classList.toggle('console-dark');
  try{localStorage.setItem('console-contrast',dark?'dark':'paper');}catch{}},search:()=>{document.getElementById('searchbg').classList.add('show');document.getElementById('q').value='';signalSearch();document.getElementById('q').focus();}};actions[action]?.();});
-document.addEventListener('mousemove',ev=>{if(ev.target.closest('#tl-chart'))Telemetry.chartPointer(ev);});
-document.addEventListener('mouseout',ev=>{const c=ev.target.closest('#tl-chart');if(c&&!c.contains(ev.relatedTarget))Telemetry.clearPointer();});
+document.addEventListener('mousemove',ev=>{if(ev.target.closest('.tl-chart'))Telemetry.chartPointer(ev);});
+document.addEventListener('mouseout',ev=>{const c=ev.target.closest('.tl-chart');if(c&&!c.contains(ev.relatedTarget))Telemetry.clearPointer();});
 document.addEventListener('keydown',ev=>{if(!window.management.remaining())return;if((ev.ctrlKey||ev.metaKey)&&ev.key.toLowerCase()==='k'){ev.preventDefault();document.querySelector('[data-signal-action="search"]').click();}if(ev.key==='Escape'){closeDrawer();document.getElementById('searchbg').classList.remove('show');}});
 window.addEventListener('router:snapshot',ev=>signalIngest(ev.detail));
 window.addEventListener('router:state',ev=>{const first=!signalState;signalState=ev.detail;if(first&&['Storage','Packages'].includes(current))fillMaintenance(current);if(signalSnapshot)signalIngest(signalSnapshot);});

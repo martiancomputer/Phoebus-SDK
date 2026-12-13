@@ -22,7 +22,7 @@ const tabs=[['dashboard','d','Dashboard','System monitor'],['wifi','w','Wi-Fi','
 const subtabs={
  network:[['zones','Zones / VLANs'],['wan','WAN / LAN'],['dns','DHCP / DNS'],['adguard','AdGuard Home'],['firewall','Firewall / NAT'],['policies','Device Rules'],['wireless','Radio Advanced'],['routing','Routes / IPv6'],['wireguard','WireGuard'],['tailscale','Tailscale'],['sqm','Traffic / SQM'],['performance','Performance'],['hardware','Switch / rtk_fc']],
  administration:[['access','Access / SSH'],['shell','WebShell'],['services','Services'],['leds','GPIO / LEDs'],['system','System / Backup']],
- diagnostics:[['tools','Tools'],['ports','Ports / PHY'],['logs','Logs']]
+ diagnostics:[['tools','Tools'],['logs','Logs']]
 };
 const frame=(name,meta,cls,content)=>`<section class="panel ${cls||''}"><div class="panel-tab">${esc(name)}<span class="square"> ┐</span></div>${meta?`<div class="meta-top">${meta}</div>`:''}${content}</section>`;
 const kv=(key,value)=>`<div class="tui-kv"><span class="key">${esc(key)}</span><span class="value">${value}</span></div>`;
@@ -233,11 +233,17 @@ function editRoute(element,values){
 
 function routeName(id){const r=model.deviceRoutes[id];if(!r)return 'unavailable';if(r.via==='direct')return 'Direct WAN';if(r.via==='tailscale'){const peer=model.tailscale.peers.find(p=>p.ipv4===r.exitNode);return peer?'TS / '+peer.name:'Tailscale exit';}const p=model.wireguard.profiles.find(x=>x.id===r.via);return p?'WG / '+p.name:'Profile missing / blocked';}
 function vpnRouteOptions(selected='direct'){return options([['direct','Direct WAN'],...model.wireguard.profiles.map(p=>[p.id,'WG / '+p.name+(p.enabled?'':' / enable profile first'),!p.enabled]),['tailscale','Tailscale exit node']],selected);}
+function wgSubnet(address){
+ const [ip,bits]=address.split('/');
+ const host=ip.split('.').reduce((v,n)=>v*256+Number(n),0);
+ const network=host&(-1<<(32-Number(bits)));
+ return [24,16,8,0].map(n=>(network>>>n)&255).join('.')+'/'+bits;
+}
 function wireguardPage(){if(policyDevice==='camera')policyDevice=model.clients.find(c=>c.current===true)?.id||model.clients[0]?.id||'';const w=model.wireguard;return `<div class="admin-grid">
-${frame('VPN profiles',`${w.profiles.length} imported`,'span-12 medium',`<div class="table-wrap"><table class="data-table"><thead><tr><th>PROFILE</th><th>ENDPOINT</th><th>ALLOWED IPs</th><th>INTERFACE</th><th>CONTROL</th></tr></thead><tbody>${w.profiles.length?w.profiles.map(p=>`<tr><td class="teal">${esc(p.name)}</td><td>${esc(p.endpoint||'not set')}</td><td>${esc(p.allowedIps)}</td><td>${esc(p.address||'automatic')}</td><td>${btn(p.enabled?'Disable':'Enable','wg-profile-toggle',p.id)} ${btn('Remove','wg-profile-remove',p.id,'negative')}</td></tr>`).join(''):'<tr><td colspan="5" class="dim">No profiles imported</td></tr>'}</tbody></table></div><div class="form-actions">${btn('Import .conf','wg-import')}</div>`)}
+${frame('VPN profiles',`${w.profiles.filter(p=>p.enabled).length} active · ${w.profiles.length} / 4 imported`,'span-12 medium',`<div class="table-wrap"><table class="data-table"><thead><tr><th>PROFILE</th><th>ENDPOINT</th><th>ALLOWED IPs</th><th>INTERFACE</th><th>STATE</th><th>CONTROL</th></tr></thead><tbody>${w.profiles.length?w.profiles.map(p=>`<tr><td class="teal">${esc(p.name)}</td><td>${esc(p.endpoint||'not set')}</td><td>${esc(p.allowedIps)}</td><td>${esc(p.id)} · ${esc(p.address||'automatic')}</td><td>${pill(p.enabled?'on':'off',p.enabled?'Enabled':'Disabled')}</td><td>${btn(p.enabled?'Disable':'Enable','wg-profile-toggle',p.id)} ${btn('Remove','wg-profile-remove',p.id,'negative')}</td></tr>`).join(''):'<tr><td colspan="6" class="dim">No profiles imported</td></tr>'}</tbody></table></div><div class="form-actions">${btn('Import .conf','wg-import')}</div>`)}
 ${frame('per-device VPN routing','Policy-based egress','span-8 tall',`${form('vpn-route',sel('device','Device',[...model.clients].sort((a,b)=>Number(b.current===true)-Number(a.current===true)).map(c=>[c.id,c.name+' / '+c.ip+' / '+(c.current===true?'current':c.current===false?'inactive · cached':'no active observation')]),policyDevice)+`<div class="form-row"><label for="via">Egress</label><select id="via" name="via" class="tui-select">${vpnRouteOptions(model.deviceRoutes[policyDevice]?.via||'direct')}</select></div>`+sel('mode','Traffic scope',[['all','All Internet'],['allowed','Profile AllowedIPs only']],model.deviceRoutes[policyDevice]?.mode||'all')+chk('failClosed','Block traffic if VPN is down',model.deviceRoutes[policyDevice]?.failClosed??true),'Review route')}<details class="vpn-route-history" open><summary>Device routes (${model.clients.length})</summary><div class="table-wrap" style="margin-top:10px"><table class="data-table vpn-route-table"><thead><tr><th>DEVICE</th><th>EGRESS</th><th>SCOPE</th><th>FAIL CLOSED</th></tr></thead><tbody>${model.clients.map(c=>{const r=model.deviceRoutes[c.id]||{via:'direct',mode:'all',failClosed:false};return `<tr><td>${esc(c.name)}<small class="dim"> ${esc(c.ip)} · ${c.current===true?'current':c.current===false?'inactive / cached':'unavailable'}</small></td><td>${esc(routeName(c.id))}</td><td>${r.via==='direct'?'default':r.mode==='all'?'all Internet':'AllowedIPs'}</td><td>${r.via==='direct'?'n/a':r.failClosed?pill('on','yes'):pill('warn','no')}</td></tr>`}).join('')}</tbody></table></div></details>`)}
 ${frame('route safety','Isolation first','span-4 tall',`${kv('VLAN isolation','Default deny · explicit client exceptions')}${kv('IoT allowlist','applies before VPN')}${kv('Tunnels / hw offload','CPU path')}${kv('IPv6 / DNS leaks','block or tunnel')}${kv('Fallback','kill switch per device')}${kv('Policy change','90s confirmation')}`)}
-<div class="span-12"><details class="wg-advanced"><summary>Advanced / WireGuard server <span class="dim">${w.enabled?'enabled':'off'}</span></summary><div class="admin-grid" style="padding-top:18px">${frame('WireGuard server',pill(w.enabled?'on':'off',w.enabled?'enabled':'disabled'),'span-6 medium',form('wg',chk('enabled','Enable server',w.enabled)+inp('port','Listen UDP port',w.port,'number','min="1" max="65535" required')+inp('address','Server IPv4 CIDR',w.address,'text','required')))}
+<div class="span-12"><details class="wg-advanced"><summary>WireGuard server / subnet <span class="dim">${w.enabled?'enabled':'off'}</span></summary><div class="admin-grid" style="padding-top:18px">${frame('WireGuard server',pill(w.enabled?'on':'off',w.enabled?'enabled':'disabled'),'span-6 medium',form('wg',chk('enabled','Enable server',w.enabled)+inp('port','Listen UDP port',w.port,'number','min="1" max="65535" required')+(w.address?.includes(',')?inp('address','Server IPv4 CIDRs',w.address,'text','required'):inp('subnet','Server IPv4 subnet',wgSubnet(w.address||'10.30.0.1/24'),'text','required maxlength="18"'))+'<p class="cmd-note">Use a separate network from your VLANs. A new subnet uses its first host as the gateway. Update peer addresses when renumbering. Imported VPN addresses stay unchanged.</p>'))}
 ${frame('server peers',`${w.peers.length} configured`,'span-6 medium',`<div class="table-wrap"><table class="data-table"><thead><tr><th>PEER</th><th>ALLOWED IP</th><th>LAST HANDSHAKE</th><th>CONTROL</th></tr></thead><tbody>${w.peers.map(p=>`<tr><td>${esc(p.name)}</td><td>${esc(p.allowed)}</td><td>${esc(p.handshake)}</td><td>${btn('Delete','wg-peer-delete',p.id,'negative')}</td></tr>`).join('')}</tbody></table></div><div class="form-actions">${btn('Add peer','wg-peer-add')}</div>`)}
 </div></details></div>
 </div>`;}
@@ -593,11 +599,10 @@ ${frame('Running system','Kernel and storage providers','span-6 tall',
  '<p class="cmd-note">Use xpkg firmware status to inspect the installed firmware transaction. Linux usable RAM excludes kernel and reserved memory.</p>')}
 ${frame('Backup & restart','Local administration','span-6 medium',`<p>Export supported public settings or restore a section from a JSON backup. Passwords, VPN profiles and private keys stay on the router.</p><div class="form-actions">${btn('Export settings','backup')}${btn('Restore settings','restore-open')}<input type="file" accept=".json,application/json" id="settingsFile" hidden></div><div class="form-actions">${btn('Reboot router','reboot-open','','negative')}</div>`)}
 ${recoveryPanel()}</div>`;}
-function diagnosticsPage(){return submenu('diagnostics')+({tools:toolsPage,ports:portsPage,logs:logsPage}[sub.diagnostics]());}
+function diagnosticsPage(){return submenu('diagnostics')+({tools:toolsPage,logs:logsPage}[sub.diagnostics]());}
 function toolsPage(){return `<div class="admin-grid">${frame('bounded diagnostics','Bounded','span-6 tall',form('diagnostic',sel('tool','Utility',[['ping','Ping'],['traceroute','Traceroute'],['dns','DNS lookup'],['route','Route lookup']], 'ping')+inp('target','Hostname / IP','1.1.1.1','text','required maxlength="253" pattern="[A-Za-z0-9._:-]+"'),'Run')+`<div class="diagnostic-console" id="diagOutput">${esc(diagnosticOutput)}</div>`)}
 ${frame('diagnostic constraints','Limits','span-6 tall',`${kv('Ping','2 packets')}${kv('Traceroute','5 hops')}${kv('Time bound','1.8 seconds')}${kv('Output cap','4 KiB')}${kv('Expensive jobs','one concurrent')}${kv('Shell interpolation','forbidden')}`)}
 ${frame('policy verification','Isolation tests','span-12 compact',`<p class="section-desc">Verify VLAN, IPv4/IPv6, DNS and offload isolation.</p>${btn('Inspect network rules','goto-rules','camera')} ${btn('Inspect switch ports','goto-ports')}`)}</div>`;}
-function portsPage(){return `<div class="admin-grid">${frame('Ethernet / PHY inspector','Live NIC mapping','span-12 tall',portTable())}${frame('link diagnostics','Read only','span-6 medium',`${kv('Carrier','netdev carrier observation')}${kv('Speed / duplex','standard provider where available')}${kv('Cable diagnostics','Not supported by this adapter')}`)}</div>`;}
 
 const diagnostic = (tool,target='') => window.management.api('/diagnostic','POST',{tool,target});
 let supervision=[], serviceNote='', logQuery='', logLevel='all';
@@ -928,7 +933,7 @@ async function applyConfig() {
   try {
     configTransaction = await window.management.api('/settings/apply','POST',request);
     configSeen = performance.now();
-  } catch (error) { toast('Apply response. ' + error.message); }
+  } catch (error) { toast(({wireguard_subnet_conflict:'Choose a subnet outside Home, IoT and Guest.',wireguard_invalid_subnet:'Enter a network address and prefix, for example 10.30.0.0/24.'})[error.code]||'Apply response. '+error.message); }
   // Password/profile text stays out of browser storage and transaction displays.
   request.params = null;
   pollConfig();
@@ -1099,7 +1104,7 @@ function handleAction(action,id) {
     case 'network-radio': setSub('network','wireless'); break;
     case 'edit-zone': zoneEditor(id); break;
     case 'goto-dashboard': setPage('dashboard'); break;
-    case 'goto-ports': setSub('diagnostics','ports'); break;
+    case 'goto-ports': navigate('Ethernet ports'); break;
     case 'goto-network-hardware': setSub('network','hardware'); break;
     case 'goto-rules': case 'device-policy': policyDevice=id; setSub('network','policies'); break;
     case 'device-vpn': policyDevice=id; setSub('network','wireguard'); break;
@@ -1122,7 +1127,7 @@ function handleAction(action,id) {
       break;
     }
     case 'wg-import':
-      openModal('IMPORT / WIREGUARD',`<label class="field-label" for="wgProfileFile">WireGuard .conf</label><input class="tui-input" id="wgProfileFile" type="file" accept=".conf,.txt,text/plain"><p class="cmd-note">Profile limit 8 KiB. Import stores the profile disabled. Enable it separately after review. Keys are stored privately in router RAM.</p>${btn('Review profile','wg-profile-parse')}`);
+      openModal('IMPORT / WIREGUARD',`<label class="field-label" for="wgProfileFile">WireGuard .conf</label><input class="tui-input" id="wgProfileFile" type="file" accept=".conf,.txt,text/plain"><p class="cmd-note">Profile limit 8 KiB. Import stores the profile disabled. Enable it separately after review. Each profile can run independently.</p>${btn('Review profile','wg-profile-parse')}`);
       break;
     case 'wg-profile-parse': {
       const file=$('wgProfileFile')?.files?.[0];

@@ -62,17 +62,23 @@ fi
 
 /usr/libexec/boot-mark persistent-config-ready
 
+# The restored s6 tree is independent of package activation. Compile it
+# with base tools while XPKG checks the package store, then join both
+# before s6-svscan can start any service.
+mkdir -p /run/s6-rc
+PATH=/usr/local/bin:/bin:/sbin:/usr/bin:/usr/sbin /usr/sbin/service-reload --boot 2>&1 &
+compile_pid=$!
+/usr/libexec/boot-mark package-prepare-start
 # Mount the persistent package store, or a bounded RAM workspace for trials.
 if [ -x /usr/bin/xpkg ]; then
 	/usr/bin/xpkg --prepare-ram || echo "init: XPKG workspace unavailable; base boot continues"
 fi
-mkdir -p /dev/pts /run/service /run/s6-rc /var/log
+/usr/libexec/boot-mark package-prepare-end
+mkdir -p /dev/pts /run/service /var/log
 mount -t devpts   devpts   /dev/pts         2>/dev/null
 
-# Relinquish the kernel boot indicator once /init has reached userspace.
-if [ -w /sys/bus/platform/devices/boot-leds/userspace_ready ]; then
-	echo 1 > /sys/bus/platform/devices/boot-leds/userspace_ready
-fi
+# The kernel continues the power blink until gpio-daemon owns the LEDs.
+# An early handoff here used to leave a solid power lamp throughout replay.
 
 if [ -f /etc/hostname ]; then
  hostname "$(cat /etc/hostname)"
@@ -101,7 +107,7 @@ echo
 
 # --- compile the s6-rc service database (on-target; the tools are MIPS bins) ---
 # Output to tmpfs; rc-bootstrap (in the scandir) loads it once s6-svscan is up.
-if /usr/sbin/service-reload --boot 2>&1; then
+if wait "$compile_pid"; then
  echo "init: persistent s6 definitions validated and compiled"
 else
  echo "init: invalid service overrides; using immutable firmware service defaults"

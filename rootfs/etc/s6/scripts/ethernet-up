@@ -2,11 +2,19 @@
 read -r uptime _ < /proc/uptime
 printf '[boot %ss] ethernet: opening wired ports\n' "$uptime"
 # Only open the wired devices. Independent hostapd services open their radios.
+set --
 for path in /sys/class/net/eth* /sys/class/net/nas*; do
     [ -e "$path" ] || continue
     [ "${path##*/}" = eth0 ] && continue
-    ip link set dev "${path##*/}" up 2>/dev/null
+    dev=${path##*/}
+    case "$dev" in *[!a-zA-Z0-9_.-]*|????????????????*) exit 1 ;; esac
+    set -- "$@" "$dev"
 done
+if [ "$#" -gt 0 ]; then
+    printf 'link set dev %s up\n' "$@" | /usr/sbin/ip-full -batch - 2>/dev/null || {
+        for dev in "$@"; do ip link set dev "$dev" up 2>/dev/null || :; done
+    }
+fi
 
 # Carrier report -- makes it obvious which socket the cable is actually in,
 # so picking the right wan= is a one-look job rather than guesswork.

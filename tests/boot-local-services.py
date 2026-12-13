@@ -3,7 +3,7 @@
 from pathlib import Path
 import os,subprocess,tempfile
 sdk=Path(__file__).resolve().parents[1]
-for phase in ('no_guard','no_uplink','ready','s6_failure','config_failure'):
+for phase in ('no_guard','no_uplink','ready','s6_failure'):
  with tempfile.TemporaryDirectory() as d:
   p=Path(d);(p/'run/router-mgmt/mgmtd').mkdir(parents=True);(p/'bin').mkdir()
   guard=p/'run/router-mgmt/boot-replay';uplink=p/'run/router-mgmt/mgmtd/uplink-restored'
@@ -21,8 +21,9 @@ case "$1:$FAIL" in s6:s6_failure|config:config_failure) exit 1 ;; esac
   lines=events.read_text().splitlines() if events.exists() else []
   if phase in ('no_guard','no_uplink'):assert not lines
   else:
+   assert not any('hostapd' in line or '--start-services' in line for line in lines)
    assert guard.exists() and uplink.exists()
    assert not any('--forwarding-ready' in line for line in lines)
    assert not any('--network-ready' in line for line in lines)
-   assert any(line.startswith('s6 ') and 'hostapd hostapd-2g udhcpd dnsmasq dropbear' in line for line in lines)
+   assert any(line.startswith('s6 ') and 'udhcpd dnsmasq dropbear' in line for line in lines)
 print('PASS LAN SSH recovery starts before optional replay; local startup requires boot guards, starts independent services, preserves forwarding barrier and propagates failures')

@@ -727,17 +727,6 @@ int epon_oam_handle_event(unsigned short dataLen, unsigned char *data)
 				queue_broadcast(MSG_TYPE_EPON_STATE, state, 0, ENABLED);
 		}
 		break;
-		case RTK_EPON_OAM_EVENT:
-		{
-			unsigned int subType = event.eventData[0];
-			if(subType == 0)
-			{	/* tr069 wan vlan config */
-				unsigned int config;
-				memcpy(&config, event.eventData+1, sizeof(config));
-				queue_broadcast(MSG_TYPE_EPON_EVENT, subType, config, ENABLED);
-			}
-		}
-		break;
 	}
 	return 0;
 }

@@ -209,6 +209,7 @@ int main(void) {
   led_test("/transaction");
   key_test();
   service_test("/transaction");
+  test_file("/etc/udhcpd.conf", "option router 198.18.0.1\noption subnet 255.255.255.0\n");
   vpn_test("/transaction");
   puts(root);
   return 0;

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Check the actual uncompressed trial initramfs, without printing secrets."""
 from pathlib import Path
+import lzma
 import hashlib
 import stat
 import re
@@ -36,9 +37,21 @@ if packed:
     image = temp/'system.sqfs'
     image.write_bytes(entries['system.sqfs'][3])
     listing = subprocess.check_output(['unsquashfs','-lln',str(image)],text=True)
+    # Inspect the actual archive modes, not the builder's effective access.
+    for name in ('lib', 'system'):
+        mode = entries[name][0]
+        assert stat.S_ISDIR(mode) and stat.S_IMODE(mode) == 0o755, (
+            'Cannot traverse initramfs directory as a non-root service', name)
+    dirs = {'squashfs-root', 'squashfs-root/bin', 'squashfs-root/lib',
+            'squashfs-root/usr', 'squashfs-root/usr/bin', 'squashfs-root/usr/lib'}
     for line in listing.splitlines():
+        fields = line.split()
+        if fields and fields[-1] in dirs and fields[0].startswith('d'):
+            assert fields[0] == 'drwxr-xr-x', ('Non-root program traversal failed', fields[-1])
+            dirs.remove(fields[-1])
         if re.match(r'^[dlpscb-][rwxStTs-]{9} ',line):
             assert line.split()[1] == '0/0', 'Non-root program image ownership'
+    assert not dirs, ('Missing public program directories', dirs)
     subprocess.run(['unsquashfs','-no-progress','-d',str(temp/'programs'),str(image)],
                    check=True,stdout=subprocess.DEVNULL)
     # Firmware must be resident before the compressed filesystem mounts.
@@ -47,7 +60,14 @@ if packed:
         if child.name == 'firmware':
             for blob in child.rglob('*'):
                 if blob.is_file() and not blob.is_symlink():
-                    assert entries[str(blob.relative_to(root))][3] == blob.read_bytes()
+                    path = str(blob.relative_to(root))
+                    if path + '.xz' in entries:
+                        assert path not in entries and path.endswith('.bin')
+                        decoder = lzma.LZMADecompressor(format=lzma.FORMAT_XZ)
+                        assert decoder.decompress(entries[path + '.xz'][3]) == blob.read_bytes()
+                        assert decoder.check == lzma.CHECK_CRC32 and decoder.eof and not decoder.unused_data
+                    else:
+                        assert entries[path][3] == blob.read_bytes()
         else:
             link=entries['lib/'+child.name]
             assert stat.S_ISLNK(link[0]) and link[3].rstrip(b'\0') == ('../system/lib/'+child.name).encode()
@@ -148,7 +168,7 @@ assert b'demoSessionExpires' not in admin and b'SIMULATION:' not in admin
 assert b'gateControls()' in admin and b'csrf_token' in script
 assets=['usr/share/router-mgmt/'+name for name in ('index.html','app.js','style.css','monitor.js','admin.js','login.css')]
 assert sum(len(entries[name][3]) for name in assets) <= 300*1024
-assert hashlib.sha256(entries['usr/share/router-mgmt/style.css'][3]).hexdigest() == 'e822738b05d91c3f703d6dad4295c40a1d8c992f067bbbc7ee506cd2020610d0', 'Reviewed palette, CPU graph or terminal styling changed'
+assert hashlib.sha256(entries['usr/share/router-mgmt/style.css'][3]).hexdigest() == '6099bfaa30d053b8ef8adb4a7d3bcc71738f81ab08bb8f4da50bfd3a44199c5a', 'Reviewed palette, CPU graph or terminal styling changed'
 for band in ('2','5'):
     name='etc/router-mgmt/radio'+band+'.conf'
     assert entries[name][3] == (root/name).read_bytes()

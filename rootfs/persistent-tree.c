@@ -92,14 +92,16 @@ static void merge(int src,int old,int dst,int baseline,const char *prefix,int in
    char path[PATH_MAX];if(snprintf(path,sizeof path,"%s/%s",prefix,n)>=(int)sizeof path)die("path");
    merge(a,b,c,d,path,initial);close(a);if(b>=0)close(b);close(c);close(d);
   } else {
+   /* Compare each factory entry only once, before touching active files. */
+   int unchanged=had&&same(src,old,n);
    if(!has && (!had||initial))copy(src,dst,n,&s,1);
-   else if(has&&had&&!same(src,old,n)&&same(old,dst,n))copy(src,dst,n,&s,1);
-   else if(!initial&&had&&!same(src,old,n)&&!same(src,dst,n)) {
+   else if(has&&had&&!unchanged&&same(old,dst,n))copy(src,dst,n,&s,1);
+   else if(!initial&&had&&!unchanged&&!same(src,dst,n)) {
     fprintf(stderr,"configuration upgrade conflict: %s/%s\n",prefix,n);conflicts++;
    }
    /* The old factory baseline is private and immutable. Reuse unchanged
     * regular files; never hardlink administrator files into the baseline. */
-   if(old>=0 && S_ISREG(s.st_mode) && same(src,old,n)) {
+   if(S_ISREG(s.st_mode) && unchanged) {
     if(linkat(old,n,baseline,n,0))die("link unchanged baseline");
    } else copy(src,baseline,n,&s,0);
   }
@@ -146,8 +148,13 @@ int main(int argc,char **argv) {
   for(unsigned i=0;i<sizeof bytes;i++)printf("%02x",bytes[i]);
   puts("");return 0;
  }
- if(argc==3&&!strcmp(argv[1],"durable-tree")) {
-  int f=dir(AT_FDCWD,argv[2],0);durable(f);close(f);return 0;
+ if(argc>=3&&!strcmp(argv[1],"durable-tree")) {
+  for(int i=2;i<argc;i++) {
+   int f=dir(AT_FDCWD,argv[i],0);
+   durable(f);
+   close(f);
+  }
+  return 0;
  }
  if(argc==3&&(!strcmp(argv[1],"sync")||!strcmp(argv[1],"syncfs"))) {
   int f=open(argv[2],O_RDONLY|O_NOFOLLOW|O_CLOEXEC);if(f<0 || (!strcmp(argv[1],"syncfs")?syncfs(f):fsync(f)))die("fsync");return close(f)?1:0;

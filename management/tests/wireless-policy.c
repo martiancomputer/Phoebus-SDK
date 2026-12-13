@@ -24,6 +24,20 @@ int platform_run(const char *const argv[], const char *input, size_t size,
                  char *output, size_t capacity, unsigned timeout) {
   (void)timeout;
   commands++;
+  if (strstr(argv[0], "tables-save"))
+    return snprintf(output, capacity, "*filter\n-A FORWARD -j UI_MGMT_G\nCOMMIT\n");
+  if (input && strstr(argv[0], "tables-restore") &&
+      strstr(input, "-I FORWARD 2 -j UI_MGMT_F")) {
+    CHECK(strstr(input, "-I INPUT 1 -j UI_MGMT_I"));
+    return 0;
+  }
+  if (!strcmp(argv[0], "/usr/sbin/ip-full") && input && argv[2] &&
+      !strcmp(argv[2], "-batch")) {
+    size_t used = strlen(route_commands);
+    CHECK(size < sizeof(route_commands) - used);
+    memcpy(route_commands + used, input, size);
+    route_commands[used + size] = 0;
+  }
   if (cold_vap_check && !strcmp(argv[0], "/usr/sbin/iw") &&
       argv[1] && !strcmp(argv[1], "dev") && argv[3] &&
       !strcmp(argv[3], "interface") && argv[4] && !strcmp(argv[4], "add") &&

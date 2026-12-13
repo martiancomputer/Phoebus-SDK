@@ -11,11 +11,11 @@ static struct daemon *fresh(void)
 	static struct daemon d;
 	memset(&d, 0, sizeof(d));
 	d.test = true; d.route = d.ping = d.ep = -1;
-	d.handoff = true; d.probe_next = d.ack_at = NEVER;
+	d.handoff = true; d.ack_at = NEVER;
 	for (unsigned i = 0; i < LEDS; ++i) d.led[i] = -1;
 	for (unsigned i = 0; i < CLIENTS; ++i) d.client[i].fd = -1;
 	for (unsigned r = 0; r < 2; ++r) {
-		d.radio[r].fd = -1; d.radio[r].deadline = d.radio[r].retry = NEVER;
+		d.radio[r].fd = -1; d.radio[r].deadline = NEVER;
 	}
 	config_defaults(&d.config);
 	for (unsigned t = 0; t < TARGETS; ++t) d.anim[t].next = NEVER;
@@ -119,6 +119,66 @@ int main(void)
 	link_event(d, "eth0.8", 8, false, 4000); /* no matching wan yet */
 	strcpy(d->wan, "eth0.8"); link_event(d, "eth0.8", 8, false, 4000);
 	assert(!d->bound && !d->pending && d->state[INTERNET] == R_STOP);
+
+	/* The readiness edge, never a timer, releases an early WAN lease.
+	 * A closed fd makes the single attempt observable without any traffic. */
+	d = fresh();
+	d->booting = d->wan_carrier = true;
+	d->wan_index = 1;
+	d->ping = INT_MAX;
+	trusted_event(d, INTERNET, EV_WAN_BOUND, 100);
+	assert(d->bound && d->ping_seq == 0 && d->state[INTERNET] == R_READY);
+	boot_complete(d, 200);
+	assert(d->ping_seq == 1 && !d->pending && !d->online);
+	boot_complete(d, 201);
+	tick(d, 300000);
+	assert(d->ping_seq == 1);
+	d = fresh();
+	d->booting = true;
+	d->ping = INT_MAX;
+	d->wan_index = 1;
+	boot_complete(d, 100);
+	assert(!d->ping_seq);
+	d->wan_carrier = true;
+	trusted_event(d, INTERNET, EV_WAN_BOUND, 200);
+	assert(d->ping_seq == 1);
+	d->pending = true; /* A pre-route probe is still outstanding. */
+	trusted_event(d, INTERNET, EV_WAN_BOUND, 201);
+	assert(d->ping_seq == 2 && !d->pending);
+	d->online = d->pending = true;
+	trusted_event(d, INTERNET, EV_WAN_BOUND, 202);
+	assert(d->ping_seq == 2 && d->pending);
+
+	/* No background wakeup for a missing AP, an idle WAN or a probe
+	 * timeout. An animation or an outstanding request may arm a deadline. */
+	d = fresh();
+	d->timer = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC);
+	assert(d->timer >= 0);
+	struct itimerspec remaining;
+	uint64_t now = now_ms();
+	d->wan_carrier = d->bound = d->online = true;
+	start_rule(d, INTERNET, R_ONLINE, now);
+	start_rule(d, WIFI_2G, R_STOP, now);
+	start_rule(d, WIFI_5G, R_READY, now);
+	timer_arm(d, now);
+	assert(!timerfd_gettime(d->timer, &remaining));
+	assert(!remaining.it_value.tv_sec && !remaining.it_value.tv_nsec);
+	d->pending = true;
+	d->probe_deadline = now + 1500;
+	timer_arm(d, now);
+	assert(!timerfd_gettime(d->timer, &remaining));
+	assert(remaining.it_value.tv_sec || remaining.it_value.tv_nsec);
+	tick(d, now + 1501);
+	assert(!d->pending);
+	timer_arm(d, now + 1501);
+	assert(!timerfd_gettime(d->timer, &remaining));
+	assert(!remaining.it_value.tv_sec && !remaining.it_value.tv_nsec);
+	start_rule(d, POWER, R_START, now_ms());
+	timer_arm(d, now_ms());
+	assert(!timerfd_gettime(d->timer, &remaining));
+	assert(remaining.it_value.tv_sec || remaining.it_value.tv_nsec);
+	assert(!remaining.it_interval.tv_sec && !remaining.it_interval.tv_nsec);
+	close(d->timer);
 
 	d = fresh();
 	struct client ordinary = {.uid = 1000}, root = {.uid = 0};

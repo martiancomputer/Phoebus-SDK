@@ -48,7 +48,9 @@ if '-C' in a:sys.exit(0 if os.environ.get('EXISTS')=='1' else 1)
  restores=[e for e in events if e[0].endswith('-restore')];assert len(restores)==2
  closed,opened=restores
  assert ':INPUT DROP ' in closed[2] and ':FORWARD DROP ' in closed[2]
- assert '-A INPUT' not in closed[2] and '-A POSTROUTING -o eth-test -j MASQUERADE' in closed[2]
+ assert [l for l in closed[2].splitlines() if l.startswith('-A INPUT')] == [
+  '-A INPUT -i eth-test -p udp --sport 67 --dport 68 -j ACCEPT']
+ assert '-A POSTROUTING -o eth-test -j MASQUERADE' in closed[2]
  assert events.index(closed)<next(i for i,e in enumerate(events) if e[0]=='ssh')<events.index(opened)
  assert '--noflush' in opened[1] and '-A INPUT -i br0 -j ACCEPT' in opened[2]
  assert (root/'sys/net/ipv4/ip_forward').read_text()=='0\n'

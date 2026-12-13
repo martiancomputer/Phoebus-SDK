@@ -27,7 +27,12 @@ with tempfile.TemporaryDirectory() as tmp:
     stub.write_text('#!/bin/sh\necho "$@" >> "$IP_LOG"\nexec '+ip+' "$@"\n')
     stub.chmod(0o700)
     script=script.replace('/usr/sbin/ip-full',str(stub)).replace('/etc/resolv.',str(root/'resolv.'))
-    for name in ('/usr/sbin/gpioctl','/usr/sbin/config-store','logger -t'):
+    script=script.replace('/run/resolver',str(root))
+    hook=root/'config-store'
+    hook.write_text('#!/bin/sh\necho "$@" >> "$IP_LOG"\n')
+    hook.chmod(0o700)
+    script=script.replace('/usr/sbin/config-store',str(hook)).replace('/usr/libexec/boot-mark','/bin/true')
+    for name in ('/usr/sbin/gpioctl','logger -t'):
         script=script.replace(name,':')
     log=root/'log'
     def lease(action,addr='192.0.2.10',gateway='192.0.2.1'):
@@ -35,17 +40,22 @@ with tempfile.TemporaryDirectory() as tmp:
                        env=dict(PATH=tmp+':'+os.environ['PATH'],IP_LOG=str(log),interface='wan-test',
                                 ip=addr,mask='24',router=gateway,dns='192.0.2.53'))
     lease('bound')
+    assert (root/'wan-bound').read_text()=='wan-test'
+    assert log.read_text().count('--wan-bound wan-test') == 1
     log.write_text('')
     lease('renew')
+    assert '--wan-bound' not in log.read_text()
     assert not any('flush' in x or ' del ' in x for x in log.read_text().splitlines()),'disruptive renewal'
     assert '2001:db8::7' in run('-6','addr','show','dev','wan-test')
     assert 'metric 500' in run('route','show','default')
     assert (root/'resolv.conf').read_text()=='nameserver 192.0.2.53\n'
     lease('renew','192.0.2.12','192.0.2.2')
+    assert log.read_text().count('--wan-bound wan-test') == 1
     current=run('-4','addr','show','dev','wan-test')
     assert '192.0.2.12/24' in current and '192.0.2.10/24' not in current
     assert 'via 192.0.2.2' in run('route','show','default')
     lease('deconfig')
+    assert not (root/'wan-bound').exists()
     assert '192.0.2.12/24' not in run('-4','addr','show','dev','wan-test')
     assert '2001:db8::7' in run('-6','addr','show','dev','wan-test')
 print('PASS unchanged renewals, replacement lease, unrelated routes and IPv6')

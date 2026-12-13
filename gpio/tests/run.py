@@ -95,6 +95,8 @@ with tempfile.TemporaryDirectory(prefix="gpio-") as temp:
 
     aps = [AP(root/"var/run/hostapd"/f"wlan{r}") for r in range(2)]
     log = (root/"stderr").open("w+")
+    marker = root/"run/phoebus-booting"
+    marker.touch()
     daemon = subprocess.Popen([str(root/"daemon"), "--test-root", str(root)], stderr=log)
     sockpath = str(root/"run/phoebus/gpio.sock")
 
@@ -114,7 +116,13 @@ with tempfile.TemporaryDirectory(prefix="gpio-") as temp:
         wait_for(lambda: Path(sockpath).exists() or daemon.poll() is not None)
         assert daemon.poll() is None
         wait_for(lambda: brightness("wlan2g") == brightness("wlan5g") == 255)
-        time.sleep(.1)
+        wait_for(lambda: brightness("power") == 255)
+        wait_for(lambda: brightness("power") == 0)
+        wait_for(lambda: brightness("power") == 255)
+        wait_for(lambda: brightness("power") == 0)
+        marker.unlink()
+        wait_for(lambda: brightness("power") == 255)
+        time.sleep(.4)
         assert brightness("power") == 255
         assert brightness("lan") == brightness("internetgreen") == brightness("internetorange") == 0
         assert request()[6] == 0
@@ -214,7 +222,29 @@ with tempfile.TemporaryDirectory(prefix="gpio-") as temp:
         wait_for(lambda: brightness("wlan2g") == brightness("wlan5g") == 255)
         assert daemon.poll() is None
         assert request()[13:15] == (1, 1), "restart must reconstruct real hostapd readiness"
-        print("PASS: IPC framing/auth, fd rejection, atomic reload/symlink safety, hostapd events, idle CPU, restart")
+        # A restart with disabled radios has neither a startup event nor an AP.
+        daemon.terminate()
+        daemon.wait(2)
+        for r, ap in enumerate(aps):
+            ap.close()
+            (root/"var/run/hostapd"/f"wlan{r}").unlink()
+        aps.clear()
+        daemon = subprocess.Popen([str(root/"daemon"), "--test-root", str(root)], stderr=log)
+        wait_for(lambda: Path(sockpath).exists())
+        wait_for(lambda: brightness("wlan2g") == brightness("wlan5g") == 0)
+        for _ in range(15):
+            assert brightness("wlan2g") == brightness("wlan5g") == 0
+            time.sleep(.05)
+        assert request()[13:15] == (2, 2), "no AP means stopped, including after daemon restart"
+        # A late socket still activates the correct LED from hostapd STATUS.
+        aps.append(AP(root/"var/run/hostapd/wlan1"))
+        # ATTACH and the first lit frame also occur in R_START. Wait for
+        # the actual STATUS reply before checking the steady-state frame.
+        wait_for(lambda: aps[0].peer is not None and request()[13:15] == (1, 2)
+                 and brightness("wlan2g") == 255)
+        assert request()[13:15] == (1, 2)
+        assert brightness("wlan2g") == 255 and brightness("wlan5g") == 0
+        print("PASS: IPC, atomic reload, per-band hostapd events, idle CPU and disabled-radio restart")
     finally:
         if daemon.poll() is None:
             daemon.terminate()

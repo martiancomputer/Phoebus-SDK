@@ -15,6 +15,9 @@
 #include <sys/stat.h>
 #include <sys/statfs.h>
 #include <sys/wait.h>
+#include <sys/syscall.h>
+#include <sys/signalfd.h>
+#include <limits.h>
 #include <unistd.h>
 
 /* Every caller supplies its own fixed executable and structured argument list.
@@ -55,8 +58,11 @@ int platform_run(const char *const argv[], const char *input, size_t input_size,
     if (null < 0 || dup2(in[0], 0) < 0 || dup2(out[1], 1) < 0 ||
         dup2(null, 2) < 0)
       _exit(125);
-    for (int fd = 3; fd < 128; fd++)
-      close(fd);
+#ifdef SYS_close_range
+    if (syscall(SYS_close_range, 3u, ~0u, 0u))
+#endif
+      for (int fd = 3; fd < 128; fd++)
+        close(fd);
     (void)fcntl(0, F_SETFL, 0);
     (void)fcntl(1, F_SETFL, 0);
     char *const environment[] = {"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LANG=C",
@@ -71,18 +77,51 @@ int platform_run(const char *const argv[], const char *input, size_t input_size,
     close_fd(&out[0]);
     return -1;
   }
+  /* An output pipe can close just before the child becomes waitable.
+   * Poll the exit too, so that race never adds a 25 ms timer per helper. */
+  int child_fd = -1;
+#ifdef SYS_pidfd_open
+  child_fd = (int)syscall(SYS_pidfd_open, child, 0u);
+#endif
+  /* On older kernels a signalfd supplies an exit event. Check the child
+   * once after subscribing in case it exited before the signal was blocked. */
+  sigset_t saved_mask, exits;
+  bool mask_changed = false;
+  if (child_fd < 0) {
+    sigemptyset(&exits);
+    sigaddset(&exits, SIGCHLD);
+    if (!sigprocmask(SIG_BLOCK, &exits, &saved_mask)) {
+      mask_changed = true;
+      child_fd = signalfd(-1, &exits, SFD_CLOEXEC | SFD_NONBLOCK);
+    }
+  }
   size_t written = 0, received = 0;
   bool overflow = false, exited = false;
   int status = 0;
   uint64_t deadline = boottime_ms() + timeout_ms;
+  if (mask_changed && waitpid(child, &status, WNOHANG) == child) {
+    exited = true;
+    close_fd(&child_fd);
+  }
   while (!exited || out[0] >= 0) {
     if (written == input_size)
       close_fd(&in[1]);
-    if (boottime_ms() >= deadline)
+    uint64_t now = boottime_ms();
+    if (now >= deadline)
       break;
-    struct pollfd waiters[2] = {{.fd = in[1], .events = POLLOUT},
-                                {.fd = out[0], .events = POLLIN}};
-    (void)poll(waiters, 2, 25);
+    struct pollfd waiters[] = {{.fd = in[1], .events = POLLOUT},
+                               {.fd = out[0], .events = POLLIN},
+                               {.fd = child_fd, .events = POLLIN}};
+    if (!exited && child_fd < 0) break;
+    int delay = deadline - now > INT_MAX ? INT_MAX : (int)(deadline - now);
+    int ready = poll(waiters, 3, delay);
+    if (ready < 0 && errno != EINTR) break;
+    if (mask_changed && (waiters[2].revents & POLLIN)) {
+      struct signalfd_siginfo event;
+      (void)read(child_fd, &event, sizeof(event));
+    }
+    if (in[1] >= 0 && (waiters[0].revents & (POLLERR | POLLHUP)))
+      close_fd(&in[1]);
     if (in[1] >= 0 && (waiters[0].revents & POLLOUT)) {
       ssize_t n = write(in[1], input + written, input_size - written);
       if (n > 0)
@@ -103,9 +142,12 @@ int platform_run(const char *const argv[], const char *input, size_t input_size,
       } else if (!n || (errno != EAGAIN && errno != EINTR))
         close_fd(&out[0]);
     }
-    if (!exited && waitpid(child, &status, WNOHANG) == child)
+    if (!exited && waitpid(child, &status, WNOHANG) == child) {
       exited = true;
+      close_fd(&child_fd);
+    }
   }
+  close_fd(&child_fd);
   if (!exited) {
     kill(child, SIGKILL);
     while (waitpid(child, &status, 0) < 0 && errno == EINTR) {
@@ -113,9 +155,10 @@ int platform_run(const char *const argv[], const char *input, size_t input_size,
   }
   close_fd(&in[1]);
   close_fd(&out[0]);
+  if (mask_changed) (void)sigprocmask(SIG_SETMASK, &saved_mask, NULL);
   output[received] = 0;
   bool success =
-      exited && !overflow && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+      exited && written == input_size && !overflow && WIFEXITED(status) && WEXITSTATUS(status) == 0;
   if (!success) {
     const char *name = strrchr(argv[0], '/');
     safe_log("command", name ? name + 1 : argv[0],
@@ -143,16 +186,9 @@ int platform_service(const char *name, bool enabled) {
     return -1;
   if (enabled || mgmt_test)
     return 0;
-  const char *const status[] = {"/bin/s6-svstat", "-o", "up", path, NULL};
-  uint64_t deadline = boottime_ms() + 2000;
-  do {
-    if (platform_run(status, NULL, 0, output, sizeof(output), 500) < 0)
-      return -1;
-    if (!strncmp(output, "false", 5))
-      return 0;
-    usleep(20000);
-  } while (boottime_ms() < deadline);
-  return -1;
+  const char *const wait_down[] = {"/bin/s6-svwait", "-d", "-t", "2000",
+                                   path, NULL};
+  return platform_run(wait_down, NULL, 0, output, sizeof(output), 2500) < 0 ? -1 : 0;
 }
 
 int platform_write(const char *path, const void *data, size_t length,

@@ -71,11 +71,13 @@ start() {
  child=$!
  port=$(/usr/libexec/ssh-config --port /run/ssh/server.conf)
  hex=$(printf '%04X' "$port")
- for attempt in 1 2 3 4 5 6 7 8 9 10; do
-  sleep 0.1
-  kill -0 "$child" 2>/dev/null || { wait "$child" || :; child=; return 1; }
-  if awk -v p=":$hex" '$2 ~ p"$" && $4 == "0A" {ok=1} END {exit !ok}' /proc/net/tcp /proc/net/tcp6; then return 0; fi
- done
+ # Dropbear writes the foreground child PID after bind. Verify the port
+ # once on that event and retain the last-known-good fallback on failure.
+ if /usr/libexec/ssh-config --wait-listener "$child" &&
+    kill -0 "$child" 2>/dev/null &&
+    awk -v p=":$hex" '$2 ~ p"$" && $4 == "0A" {ok=1} END {exit !ok}' /proc/net/tcp /proc/net/tcp6; then
+  return 0
+ fi
  kill "$child" 2>/dev/null || :
  wait "$child" || :
  child=

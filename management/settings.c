@@ -1231,6 +1231,58 @@ out:
   mgmt_boot_restore = false;
   return result;
 }
+static int boot_record(unsigned i, const char *component, const char *target,
+                       bool prepare_only) {
+  char parameters[SETTINGS_FILE_MAX];
+  char record[256], directory[256], full[768];
+  snprintf(record, sizeof(record), RUNTIME "/mgmtd/restore-%s-%s.json",
+           component, target);
+  int length = settings_read_file(record, parameters, sizeof(parameters));
+  if (length < 0 && errno == ENOENT) return 0;
+  struct json json;
+  if (length < 0 || json_parse(&json, parameters, (size_t)length)) return -1;
+  snprintf(directory, sizeof(directory), RUNTIME "/mgmtd/boot-%u", i);
+  path_name(full, sizeof(full), directory);
+  if (mkdir(full, 0700) && errno != EEXIST) return -1;
+  const struct settings_adapter *adapter = find_adapter(component);
+  uint64_t started=boottime_ms();
+  safe_log("boot",component,100,0);
+  if (!adapter || adapter->prepare(&json, 0, target, directory)) return -1;
+  if (!strcmp(component, "wifi") &&
+      settings_put(directory, "wifi-mask", "3", 1, 0600)) return -1;
+  if (!prepare_only && adapter->apply(target, directory, false)) return -1;
+  safe_log("boot",prepare_only ? "radio-prepare" : component,200,boottime_ms()-started);
+  explicit_bzero(parameters, sizeof(parameters));
+  return 0;
+}
+
+static int boot_radios(unsigned first) {
+  const char *record = RUNTIME "/mgmtd/restore-radio-r5.json";
+  char path[768];
+  path_name(path, sizeof(path), record);
+  if (access(path, F_OK) && errno == ENOENT)
+    return boot_record(first, "radio", "r24", false);
+  pid_t parent = getpid(), worker = fork();
+  if (!worker) {
+    if (prctl(PR_SET_PDEATHSIG, SIGKILL) || getppid() != parent) _exit(1);
+    _exit(boot_record(first + 1, "radio", "r5", true) ? 1 : 0);
+  }
+  int result = boot_record(first, "radio", "r24", false);
+  if (worker < 0)
+    return result ? -1 : boot_record(first + 1, "radio", "r5", false);
+  int status;
+  pid_t done;
+  do { done = waitpid(worker, &status, 0); } while (done < 0 && errno == EINTR);
+  if (result || done != worker || !WIFEXITED(status) || WEXITSTATUS(status)) return -1;
+  char directory[256];
+  snprintf(directory, sizeof(directory), RUNTIME "/mgmtd/boot-%u", first + 1);
+  const struct settings_adapter *adapter = find_adapter("radio");
+  uint64_t started = boottime_ms();
+  if (!adapter || adapter->apply("r5", directory, false)) return -1;
+  safe_log("boot", "radio-apply", 200, boottime_ms() - started);
+  return 0;
+}
+
 int settings_boot_restore(void) {
   static const struct { const char *component, *target; } order[] = {
     {"zone", "home"}, {"zone", "iot"}, {"zone", "guest"},
@@ -1282,25 +1334,16 @@ int settings_boot_restore(void) {
       if (ready == 1 && restored[0] == '1') continue;
       if (ready >= 0 || errno != ENOENT) return -1;
     }
-    char record[256], directory[256], full[768];
-    snprintf(record, sizeof(record), RUNTIME "/mgmtd/restore-%s-%s.json",
-             order[i].component, order[i].target);
-    int length = settings_read_file(record, parameters, sizeof(parameters));
-    if (length < 0 && errno == ENOENT) continue;
-    struct json json;
-    if (length < 0 || json_parse(&json, parameters, (size_t)length)) return -1;
-    snprintf(directory, sizeof(directory), RUNTIME "/mgmtd/boot-%u", i);
-    path_name(full, sizeof(full), directory);
-    if (mkdir(full, 0700) && errno != EEXIST) return -1;
-    const struct settings_adapter *adapter = find_adapter(order[i].component);
-    uint64_t started=boottime_ms();
-    safe_log("boot",order[i].component,100,0);
-    if (!adapter || adapter->prepare(&json, 0, order[i].target, directory)) return -1;
-    if (!strcmp(order[i].component, "wifi") &&
-        settings_put(directory, "wifi-mask", "3", 1, 0600)) return -1;
-    if (adapter->apply(order[i].target, directory, false)) return -1;
-    safe_log("boot",order[i].component,200,boottime_ms()-started);
-    explicit_bzero(parameters, sizeof(parameters));
+    /* Read the independent 5 GHz PHY and validate its saved settings while
+     * restoring 2.4 GHz. Keep mutations serialized by the radio lock. */
+    if (!strcmp(order[i].component, "radio") && !strcmp(order[i].target, "r24") &&
+        i + 1 < sizeof(order) / sizeof(order[0]) &&
+        !strcmp(order[i+1].component, "radio") && !strcmp(order[i+1].target, "r5")) {
+      if (boot_radios(i)) return -1;
+      ++i;
+      continue;
+    }
+    if (boot_record(i, order[i].component, order[i].target, false)) return -1;
   }
   mgmt_boot_restore = false;
   uint64_t policy_started = boottime_ms();

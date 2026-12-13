@@ -1,8 +1,10 @@
 #!/bin/sh
 # busybox udhcpc callback: bring the WAN address/route/DNS up or down.
 [ -n "$1" ] || { echo "udhcpc: no action"; exit 1; }
+ready=/run/resolver/wan-bound
 case "$1" in
 	deconfig)
+		rm -f "$ready"
 		/usr/sbin/gpioctl event internet lost || :
 		ip route del default dev "$interface" 2>/dev/null
 		/usr/sbin/ip-full -4 addr flush dev "$interface" 2>/dev/null
@@ -13,26 +15,57 @@ case "$1" in
 		# connected routes and can invalidate masqueraded connections.
 		ip link set "$interface" up || exit 1
 		address="$ip/${mask:-24}"
+		changed=0
+		routed=0
 		if ! /usr/sbin/ip-full -4 -o addr show dev "$interface" |
 			awk -v addr="$address" '$4==addr {found=1} END {exit !found}'; then
+			changed=1
 			/usr/sbin/ip-full -4 addr flush dev "$interface" scope global || exit 1
 			/usr/sbin/ip-full -4 addr add "$address" dev "$interface" || exit 1
 		fi
 		if [ -n "$router" ]; then
 			# DHCP gateways are ordered by preference. Keep the current
 			# route until the replacement is valid, and retain other metrics.
+			current=$(/usr/sbin/ip-full -4 route show table main default dev "$interface")
 			for r in $router; do
-				/usr/sbin/ip-full -4 route replace default via "$r" dev "$interface" && break
+				case "$current " in
+					"default via $r "*) ;;
+					*) changed=1 ;;
+				esac
+				if /usr/sbin/ip-full -4 route replace default via "$r" dev "$interface"; then
+					if [ "$1" = bound ] || [ "$changed" = 1 ] || [ ! -f "$ready" ]; then
+						if /usr/sbin/config-store --wan-bound "$interface"; then
+							routed=1
+						else
+							logger -t wan 'Failed to refresh direct WAN routes'
+						fi
+					else
+						routed=1
+					fi
+					break
+				fi
 			done
 		fi
-		: > /etc/resolv.wan
-		for d in $dns; do echo "nameserver $d" >> /etc/resolv.wan; done
+		# Signal completion only after both resolver writes. Keep
+		# the persistent /etc symlinks. RAM trials keep their old paths.
+		{
+			for d in $dns; do echo "nameserver $d"; done
+		} > /etc/resolv.wan || exit 1
 		if [ -s /etc/resolv.manual ]; then
-			cp /etc/resolv.manual /etc/resolv.conf
+			cp /etc/resolv.manual /etc/resolv.conf || exit 1
 		else
-			: > /etc/resolv.conf
-			[ -n "$domain" ] && echo "search $domain" >> /etc/resolv.conf
-			for d in $dns; do echo "nameserver $d" >> /etc/resolv.conf; done
+			{
+				if [ -n "$domain" ]; then echo "search $domain"; fi
+				for d in $dns; do echo "nameserver $d"; done
+			} > /etc/resolv.conf || exit 1
+		fi
+		if [ -d /run/resolver ]; then
+			if [ "$routed" = 1 ]; then
+				printf '%s' "$interface" > "$ready.new" && mv "$ready.new" "$ready" || exit 1
+				if [ "$1" = bound ]; then /usr/libexec/boot-mark wan-lease-ready || :; fi
+			else
+				rm -f "$ready"
+			fi
 		fi
         logger -t wan "router-event wan-$1 $interface $ip" || :
         read -r uptime _ < /proc/uptime

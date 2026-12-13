@@ -8,6 +8,7 @@ set -eu
 # s6-rc starts independent longruns in parallel, with their normal dependencies.
 # SSH installs its independently validated LAN-only input policy. Keep recovery
 # reachable even if later VPN/policy replay fails; do not release forwarding.
-s6-rc -l /run/s6-rc/live -u change syslogd klogd logging hostapd hostapd-2g udhcpd dnsmasq dropbear
-/usr/sbin/config-store --start-services
+s6-rc -l /run/s6-rc/live -u change syslogd klogd logging udhcpd dnsmasq dropbear
+# ok-all starts both APs after the uplink barrier. The subsequent
+# --start-services also releases the configured IoT and guest BSSes.
 /usr/libexec/boot-mark local-services-launched

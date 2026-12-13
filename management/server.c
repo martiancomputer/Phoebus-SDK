@@ -715,7 +715,8 @@ struct counter {
   const char *id, *name;
   unsigned index;
   uint64_t rx, tx;
-  bool present, carrier, up, previous;
+  bool present, carrier, carrier_valid, up, previous;
+  const char *duplex;
   double rx_rate, tx_rate;
   bool rate_valid;
   long mtu, speed;
@@ -915,15 +916,28 @@ static void sample_read(void) {
       if (end != value && (*end == 0 || *end == '\n') && n >= 68 && n <= 65535)
         c->mtu = n;
     }
-    snprintf(path, sizeof(path), "/sys/class/net/%s/speed", c->name);
-    if (read_small(path, value, sizeof(value)) > 0) {
-      char *end;
-      long n = strtol(value, &end, 10);
-      if (end != value && (*end == 0 || *end == '\n') && n > 0 && n <= 1000000)
-        c->speed = n;
-    }
     snprintf(path, sizeof(path), "/sys/class/net/%s/carrier", c->name);
-    c->carrier = read_small(path, value, sizeof(value)) > 0 && value[0] == '1';
+    c->carrier_valid = read_small(path, value, sizeof(value)) > 0 &&
+                       (value[0] == '0' || value[0] == '1');
+    c->carrier = c->carrier_valid && value[0] == '1';
+    c->duplex = NULL;
+    if (c->carrier) {
+      snprintf(path, sizeof(path), "/sys/class/net/%s/speed", c->name);
+      if (read_small(path, value, sizeof(value)) > 0) {
+        char *end;
+        long n = strtol(value, &end, 10);
+        if (end != value && (*end == 0 || *end == '\n') && n > 0 && n <= 1000000)
+          c->speed = n;
+      }
+      if (c->speed > 0) {
+        snprintf(path, sizeof(path), "/sys/class/net/%s/duplex", c->name);
+        if (read_small(path, value, sizeof(value)) > 0) {
+          value[strcspn(value, "\r\n")] = 0;
+          if (!strcmp(value, "full")) c->duplex = "full";
+          if (!strcmp(value, "half")) c->duplex = "half";
+        }
+      }
+    }
     snprintf(path, sizeof(path), "/sys/class/net/%s/flags", c->name);
     c->up = read_small(path, value, sizeof(value)) > 0 &&
             (strtoul(value, NULL, 0) & IFF_UP);
@@ -1099,7 +1113,7 @@ int sample_json(char *out, size_t cap, unsigned kind) {
                   "s,\"rx_bytes\":%"
                   "llu,\"tx_bytes\":%llu,\"rx_bytes_per_second\":",
                   c->id, c->name, c->up ? "true" : "false",
-                  c->carrier ? "true" : "false", (unsigned long long)c->rx,
+                  !c->carrier_valid ? "null" : c->carrier ? "true" : "false", (unsigned long long)c->rx,
                   (unsigned long long)c->tx);
     if (c->rate_valid)
       buffer_printf(&b, "%.0f", c->rx_rate);
@@ -1124,6 +1138,9 @@ int sample_json(char *out, size_t cap, unsigned kind) {
       buffer_printf(&b, "%ld", c->mtu);
     else
       buffer_printf(&b, "null");
+    buffer_printf(&b, ",\"duplex\":");
+    if (c->duplex) buffer_string(&b, c->duplex);
+    else buffer_printf(&b, "null");
     buffer_printf(&b, ",\"speed_mbps\":");
     if (c->speed > 0)
       buffer_printf(&b, "%ld", c->speed);

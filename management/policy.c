@@ -10,6 +10,11 @@
 #include <fcntl.h>
 #include <net/if.h>
 #include <stdio.h>
+#include <stdarg.h>
+#include <poll.h>
+#include <signal.h>
+#include <sys/prctl.h>
+#include <sys/wait.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
@@ -815,8 +820,9 @@ static int hook(bool ipv6, const char *table, const char *base,
   }
   if (exists)
     return 0;
-  const char *const argv[] = {program, "-w", "3",  "-t",  table, "-I",
-                              base,    "1",  "-j", chain, NULL};
+  const char *position = !strcmp(chain, "UI_MGMT_F") ? "2" : "1";
+  const char *const argv[] = {program, "-w", "3", "-t", table, "-I",
+                              base, position, "-j", chain, NULL};
   return command(argv, NULL, 0);
 }
 static int force_guard(bool enabled) {
@@ -911,217 +917,147 @@ static int preflight_table(bool ipv6, const char *text, size_t size) {
   return command(argv, text, size);
 }
 
-/* Destination rules precede device VPN and Tailscale policy rules, so a
- * more-specific imported VPN route cannot capture an existing VLAN subnet. */
-static int vlan_route_priority(const char *current_rules) {
-  for (unsigned zone = 0; zone < 3; zone++) {
-    char priority[16], needle[24];
-    snprintf(priority, sizeof(priority), "%u", 4800 + zone);
-    snprintf(needle, sizeof(needle), "%s:", priority);
-    for (const char *line = current_rules; *line;) {
-      if (!strncmp(line, needle, strlen(needle))) {
-        const char *const remove[] = {"/usr/sbin/ip-full", "-4", "rule", "del",
-                                     "priority", priority, NULL};
-        if (command(remove, NULL, 0)) return -1;
-      }
+/* iproute2 processes each complete line in order, stopping on the first
+ * failure. Keep the forwarding guard until all batches and hooks succeed.
+ * Only canonical CIDRs, fixed interface tokens and numbers reach a line. */
+struct route_batch {
+  char data[4096];
+  size_t used;
+};
+
+static int route_flush(struct route_batch *batch) {
+  if (!batch->used) return 0;
+  const char *const ip[] = {"/usr/sbin/ip-full", "-4", "-batch", "-", NULL};
+  if (command(ip, batch->data, batch->used)) return -1;
+  batch->used = 0;
+  return 0;
+}
+
+static int route_line(struct route_batch *batch, const char *fmt, ...)
+    __attribute__((format(printf, 2, 3)));
+static int route_line(struct route_batch *batch, const char *fmt, ...) {
+  char line[192];
+  va_list ap;
+  va_start(ap, fmt);
+  int n = vsnprintf(line, sizeof(line), fmt, ap);
+  va_end(ap);
+  if (n <= 0 || (size_t)n >= sizeof(line) ||
+      strspn(line, " abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-/") != (size_t)n)
+    return -1;
+  if (batch->used + (size_t)n + 1 >= sizeof(batch->data) && route_flush(batch))
+    return -1;
+  memcpy(batch->data + batch->used, line, (size_t)n);
+  batch->used += (size_t)n;
+  batch->data[batch->used++] = '\n';
+  batch->data[batch->used] = 0;
+  return 0;
+}
+
+/* Read the kernel's selected gateway, never a value from the DHCP script. */
+static int wan_gateway(const char *wan, char gateway[16]) {
+  char route[2048];
+  gateway[0] = 0;
+  /* PPP may not exist yet. Its ip-up hook will install the device route. */
+  if (!strcmp(wan, "ppp0") && !if_nametoindex(wan)) return 0;
+  const char *const argv[] = {"/usr/sbin/ip-full", "-4", "route", "show",
+                              "table", "main", "default", "dev", wan, NULL};
+  if (platform_run(argv, NULL, 0, route, sizeof(route), 2000) < 0) return -1;
+  route[strcspn(route, "\n")] = 0;
+  if (!*route) return 0;
+  char *via = strstr(route, "via ");
+  if (via && (sscanf(via, "via %15s", gateway) != 1 || !settings_ipv4(gateway)))
+    return -1;
+  return 1;
+}
+
+/* Snapshot the LAN prefixes once. VLAN priority must precede every VPN
+ * policy, even if the tunnel has a more specific route. */
+static int policy_routes(const struct policy_model *model, const char *wan,
+                         const char *routes) {
+  char current[8192], networks[3][32] = {{0}}, gateway[16] = {0};
+  int wan_ready = -1;
+  struct route_batch batch = {0};
+  const char *const show[] = {"/usr/sbin/ip-full", "-4", "rule", "show", NULL};
+  if (platform_run(show, NULL, 0, current, sizeof(current), 2000) < 0)
+    return -1;
+  for (unsigned z = 0; z < 3; z++) {
+    char needle[24], lan[16], text[16];
+    unsigned prefix;
+    snprintf(needle, sizeof(needle), "%u:", 4800 + z);
+    for (const char *line = current; *line;) {
+      if (!strncmp(line, needle, strlen(needle)) &&
+          route_line(&batch, "rule del priority %u", 4800 + z)) return -1;
       const char *end = strchr(line, '\n');
       if (!end) break;
       line = end + 1;
     }
-    char gateway[16], network[32], address_text[16];
-    unsigned prefix;
-    if (wireless_zone_network(zone_names[zone], gateway, sizeof(gateway), &prefix)) {
-      if (!zone) return -1;
+    if (wireless_zone_network(zone_names[z], lan, sizeof(lan), &prefix)) {
+      if (!z) return -1;
       continue;
     }
     struct in_addr address;
-    if (prefix < 1 || prefix > 30 || inet_pton(AF_INET, gateway, &address) != 1)
+    if (!prefix || prefix > 30 || inet_pton(AF_INET, lan, &address) != 1)
       return -1;
     address.s_addr = htonl(ntohl(address.s_addr) & (UINT32_MAX << (32 - prefix)));
-    if (!inet_ntop(AF_INET, &address, address_text, sizeof(address_text))) return -1;
-    snprintf(network, sizeof(network), "%s/%u", address_text, prefix);
-    const char *const add[] = {"/usr/sbin/ip-full", "-4", "rule", "add",
-                              "priority", priority, "to", network, "lookup", "main", NULL};
-    if (command(add, NULL, 0)) return -1;
+    if (!inet_ntop(AF_INET, &address, text, sizeof(text))) return -1;
+    snprintf(networks[z], sizeof(networks[z]), "%s/%u", text, prefix);
+    if (route_line(&batch, "rule add priority %u to %s lookup main",
+                   4800 + z, networks[z])) return -1;
   }
-  return 0;
-}
-
-static int policy_routes(const struct policy_model *model, const char *wan) {
-  char current[8192], routes[POLICY_TEXT];
-  const char *const route_show[] = {
-      "/usr/sbin/ip-full", "-N", "-4", "route", "show", "table", "all", NULL};
-  if (platform_run(route_show, NULL, 0, routes, sizeof(routes), 2000) < 0)
-    return -1;
-  const char *const show[] = {"/usr/sbin/ip-full", "-4", "rule", "show", NULL};
-  if (platform_run(show, NULL, 0, current, sizeof(current), 2000) < 0)
-    return -1;
-  if (vlan_route_priority(current))
-    return -1;
   for (unsigned i = 0; i < DEVICES_MAX; i++) {
-    char priority[16], table[16], needle[24];
-    snprintf(priority, sizeof(priority), "%u", 5000 + i);
-    snprintf(table, sizeof(table), "%u", 200 + i);
-    snprintf(needle, sizeof(needle), "%s:", priority);
-    bool present = false;
-    for (char *line = current; *line;) {
-      if (!strncmp(line, needle, strlen(needle)))
-        present = true;
-      char *end = strchr(line, '\n');
-      if (!end)
-        break;
+    unsigned priority = 5000 + i, table = 200 + i;
+    char needle[24];
+    snprintf(needle, sizeof(needle), "%u:", priority);
+    for (const char *line = current; *line;) {
+      if (!strncmp(line, needle, strlen(needle)) &&
+          route_line(&batch, "rule del priority %u", priority)) return -1;
+      const char *end = strchr(line, '\n');
+      if (!end) break;
       line = end + 1;
     }
-    if (present) {
-      const char *const del[] = {"/usr/sbin/ip-full", "-4",     "rule", "del",
-                                 "priority",          priority, NULL};
-      if (command(del, NULL, 0))
+    if (routes_use_table(routes, table) &&
+        route_line(&batch, "route flush table %u", table)) return -1;
+    if (i >= model->count) continue;
+    for (unsigned z = 0; z < 3; z++)
+      if (*networks[z] && route_line(&batch,
+          "route replace throw %s table %u metric 1", networks[z], table))
         return -1;
-    }
-    const char *const flush[] = {
-        "/usr/sbin/ip-full", "-4", "route", "flush", "table", table, NULL};
-    /* Empty/nonexistent FIB tables return ENOENT (ip exit 2), not success. */
-    if (routes_use_table(routes, 200 + i) && command(flush, NULL, 0))
-      return -1;
-    if (i >= model->count)
-      continue;
-    /* All-Internet routing must preserve access to directly connected zones,
-     * including while a fail-closed tunnel is down. Throw falls through to
-     * the normal routing table and the zone firewall still enforces access. */
-    for (unsigned zone = 0; zone < 3; zone++) {
-      char gateway[16], network_text[16], network[32];
-      unsigned prefix;
-      if (wireless_zone_network(zone_names[zone], gateway, sizeof(gateway),
-                                &prefix)) {
-        if (!zone)
-          return -1;
-        continue;
-      }
-      struct in_addr address;
-      if (prefix < 1 || prefix > 30 ||
-          inet_pton(AF_INET, gateway, &address) != 1)
-        return -1;
-      address.s_addr =
-          htonl(ntohl(address.s_addr) & (UINT32_MAX << (32 - prefix)));
-      if (!inet_ntop(AF_INET, &address, network_text, sizeof(network_text)))
-        return -1;
-      snprintf(network, sizeof(network), "%s/%u", network_text, prefix);
-      const char *const local[] = {"/usr/sbin/ip-full",
-                                   "-4",
-                                   "route",
-                                   "replace",
-                                   "throw",
-                                   network,
-                                   "table",
-                                   table,
-                                   "metric",
-                                   "1",
-                                   NULL};
-      if (command(local, NULL, 0))
-        return -1;
-    }
     const struct device_policy *device = &model->devices[i];
-    char mark[24];
-    snprintf(mark, sizeof(mark), "0x%x/0xff00", (0x70 + i) << 8);
-    bool direct = !strcmp(device->via, "direct"),
-         ts = !strcmp(device->via, "tailscale");
+    bool direct = !strcmp(device->via, "direct");
+    bool ts = !strcmp(device->via, "tailscale");
     const char *iface = direct ? wan : ts ? "tailscale0" : device->via;
+    if (!interface_valid(iface)) return -1;
     bool available = direct || ((mgmt_test || if_nametoindex(iface)) &&
                                 (ts ? tailscale_exit_matches(device->exit_node)
                                     : wg_profile_enabled(iface)));
-    char prefixes[1024];
-    if (direct || !strcmp(device->mode, "all"))
-      strcpy(prefixes, "default");
-    else if (wg_allowed_prefixes(iface, prefixes, sizeof(prefixes)) < 0)
-      return -1;
-    char *save;
+    if (direct) {
+      if (wan_ready < 0) wan_ready = wan_gateway(wan, gateway);
+      if (wan_ready < 0) return -1;
+      available = wan_ready != 0;
+    }
+    char prefixes[1024], *save;
+    if (direct || !strcmp(device->mode, "all")) strcpy(prefixes, "default");
+    else if (wg_allowed_prefixes(iface, prefixes, sizeof(prefixes)) < 0) return -1;
     for (char *prefix = strtok_r(prefixes, ",", &save); prefix;
          prefix = strtok_r(NULL, ",", &save)) {
-      while (*prefix == ' ')
-        prefix++;
+      while (*prefix == ' ') prefix++;
       size_t n = strlen(prefix);
-      while (n && prefix[n - 1] == ' ')
-        prefix[--n] = 0;
-      if (strchr(prefix, ':'))
-        continue;
-      if (strcmp(prefix, "default") && !settings_cidr(prefix, AF_INET))
+      while (n && prefix[n-1] == ' ') prefix[--n] = 0;
+      if (strchr(prefix, ':')) continue;
+      if (strcmp(prefix, "default") && !settings_cidr(prefix, AF_INET)) return -1;
+      if (available && route_line(&batch, "route add %s%s%s dev %s table %u metric 10",
+           prefix, direct && *gateway ? " via " : "", direct ? gateway : "", iface, table))
         return -1;
-      if (available) {
-        char gateway[16] = {0};
-        if (direct) {
-          char route[2048];
-          const char *const argv[] = {
-              "/usr/sbin/ip-full", "-4",  "route", "show", "table", "main",
-              "default",           "dev", wan,     NULL};
-          if (platform_run(argv, NULL, 0, route, sizeof(route), 2000) < 0)
-            return -1;
-          char *via = strstr(route, "via ");
-          if (via && sscanf(via, "via %15s", gateway) != 1)
-            return -1;
-          if (*gateway && !settings_ipv4(gateway))
-            return -1;
-        }
-        const char *with_gateway[] = {"/usr/sbin/ip-full",
-                                      "-4",
-                                      "route",
-                                      "add",
-                                      prefix,
-                                      "via",
-                                      gateway,
-                                      "dev",
-                                      iface,
-                                      "table",
-                                      table,
-                                      "metric",
-                                      "10",
-                                      NULL};
-        const char *without_gateway[] = {"/usr/sbin/ip-full",
-                                         "-4",
-                                         "route",
-                                         "add",
-                                         prefix,
-                                         "dev",
-                                         iface,
-                                         "table",
-                                         table,
-                                         "metric",
-                                         "10",
-                                         NULL};
-        if (command(*gateway ? with_gateway : without_gateway, NULL, 0))
-          return -1;
-      }
-      if (device->fail_closed && !direct) {
-        const char *const blackhole[] = {"/usr/sbin/ip-full",
-                                         "-4",
-                                         "route",
-                                         "add",
-                                         "blackhole",
-                                         prefix,
-                                         "table",
-                                         table,
-                                         "metric",
-                                         "32760",
-                                         NULL};
-        if (command(blackhole, NULL, 0))
-          return -1;
-      }
+      if (((direct && !available) || (!direct && device->fail_closed)) &&
+          route_line(&batch, "route add blackhole %s table %u metric 32760",
+                     prefix, table)) return -1;
     }
-    const char *const rule[] = {"/usr/sbin/ip-full",
-                                "-4",
-                                "rule",
-                                "add",
-                                "priority",
-                                priority,
-                                "fwmark",
-                                mark,
-                                "lookup",
-                                table,
-                                NULL};
-    if (command(rule, NULL, 0))
-      return -1;
+    if (route_line(&batch, "rule add priority %u fwmark 0x%x/0xff00 lookup %u",
+                   priority, (0x70 + i) << 8, table)) return -1;
   }
-  return 0;
+  return route_flush(&batch);
 }
+
 static int check_bridge_controls(void) {
 #ifdef MGMT_TEST
   if (mgmt_test)
@@ -1138,7 +1074,98 @@ static int check_bridge_controls(void) {
   return 0;
 }
 
-static int reconcile_locked(const struct policy_model *model) {
+/* One snapshot and at most one no-flush transaction per family. Never
+ * replay text from iptables-save. Only emit the fixed jumps below. */
+static int policy_hooks(bool ipv6, bool nat, char *snapshot, size_t capacity) {
+  static const struct {
+    const char *table, *base, *target;
+  } hooks[] = {
+    {"filter", "INPUT", "UI_MGMT_I"},
+    {"filter", "FORWARD", "UI_MGMT_F"},
+    {"nat", "PREROUTING", "UI_MGMT_N"},
+    {"nat", "POSTROUTING", "UI_MGMT_S"},
+    {"mangle", "PREROUTING", "UI_MGMT_M"},
+  };
+  const char *const save[] = {ipv6 ? "/sbin/ip6tables-save" : "/sbin/iptables-save", NULL};
+  enum { COUNT = sizeof(hooks) / sizeof(hooks[0]) };
+  bool installed[COUNT] = {0};
+  if (platform_run(save, NULL, 0, snapshot, capacity, 3000) < 0) {
+    /* Large administrator rulesets may exceed the snapshot budget. */
+    for (unsigned i = 0; i < COUNT; ++i) {
+      if (!strcmp(hooks[i].table, "nat") && (!nat || (ipv6 && !strcmp(hooks[i].target, "UI_MGMT_N")))) continue;
+      if (hook(ipv6, hooks[i].table, hooks[i].base, hooks[i].target, false))
+        return -1;
+    }
+    return 0;
+  }
+  char *state;
+  const char *table = NULL;
+  bool guarded = false;
+  for (char *line = strtok_r(snapshot, "\n", &state); line;
+       line = strtok_r(NULL, "\n", &state)) {
+    if (*line == '*') { table = line + 1; continue; }
+    if (!strcmp(line, "COMMIT")) { table = NULL; continue; }
+    if (!table || strncmp(line, "-A ", 3)) continue;
+    if (!strcmp(table, "filter") && !strncmp(line, "-A FORWARD ", 11) && !guarded) {
+      if (strcmp(line, "-A FORWARD -j UI_MGMT_G")) return -1;
+      guarded = true;
+    }
+    for (unsigned i = 0; i < COUNT; ++i) {
+      if (installed[i] || strcmp(table, hooks[i].table)) continue;
+      char expected[64];
+      snprintf(expected, sizeof(expected), "-A %s -j %s", hooks[i].base, hooks[i].target);
+      if (!strcmp(line, expected)) installed[i] = true;
+    }
+  }
+  if (!guarded) return -1;
+  struct buffer b;
+  char payload[512];
+  buffer_init(&b, payload, sizeof(payload));
+  table = NULL;
+  for (unsigned i = 0; i < COUNT; ++i) {
+    if (installed[i]) continue;
+    if (!strcmp(hooks[i].table, "nat") && (!nat || (ipv6 && !strcmp(hooks[i].target, "UI_MGMT_N")))) continue;
+    if (!table || strcmp(table, hooks[i].table)) {
+      if (table) buffer_printf(&b, "COMMIT\n");
+      buffer_printf(&b, "*%s\n", hooks[i].table);
+      table = hooks[i].table;
+    }
+    /* Keep the DROP jump first until DNS and SSH policy have succeeded. */
+    buffer_printf(&b, "-I %s %u -j %s\n", hooks[i].base,
+                  !strcmp(hooks[i].base, "FORWARD") ? 2u : 1u, hooks[i].target);
+  }
+  if (!table) return 0;
+  buffer_printf(&b, "COMMIT\n");
+  return b.failed ? -1 : restore_table(ipv6, b.s, b.used);
+}
+
+static void policy_timing(uint64_t *start, const char *name) {
+  if (!*start) return;
+  uint64_t now = boottime_ms();
+  safe_log("boot", name, 200, now - *start);
+  *start = now;
+}
+
+/* dnsmasq is already started by boot-local-services. Reuse an exact,
+ * root-owned policy only on boot without dynamically flushed address sets.
+ * Runtime edits and rollback always retain their existing reload semantics.
+ */
+static bool dns_policy_matches(const char *data, size_t len, char *scratch, size_t cap) {
+  int fd = fixed_open("/etc/dnsmasq-policy.conf", O_RDONLY | O_NONBLOCK, 0);
+  struct stat st;
+  if (fd < 0) return false;
+  bool matches = len < cap && !fstat(fd, &st) && S_ISREG(st.st_mode) &&
+                 st.st_nlink == 1 && (st.st_mode & 07777) == 0600 &&
+                 st.st_uid == (mgmt_test ? geteuid() : 0) &&
+                 st.st_size == (off_t)len &&
+                 read(fd, scratch, len + 1) == (ssize_t)len &&
+                 !memcmp(data, scratch, len);
+  close_fd(&fd);
+  return matches;
+}
+
+static int reconcile_locked(const struct policy_model *model, bool boot) {
+  uint64_t started = boot ? boottime_ms() : 0;
   char wan[IFNAMSIZ];
   if (read_small("/run/wan_iface", wan, sizeof(wan)) <= 0)
     return -1;
@@ -1547,17 +1574,20 @@ static int reconcile_locked(const struct policy_model *model) {
   const char *const ipset[] = {"/usr/sbin/ipset", "restore", "-exist", NULL};
   /* Creating an absent set cannot affect existing rules. Preserve active set
    * contents until the guard is installed, including on preflight failure. */
+  policy_timing(&started, "policy-compile");
   stage = "set-create";
   if (s.used && command(ipset, sets, s.used))
     goto done;
   /* Reject unsupported rule syntax/extensions before a forwarding DROP. */
   stage = "table-preflight";
-  if (preflight_table(false, f.s, f.used) ||
-      preflight_table(true, x.s, x.used) ||
-      preflight_table(false, n.s, n.used) ||
-      preflight_table(false, m.s, m.used) ||
-      preflight_table(true, mangle6, m6.used) ||
-      (nat6_available && preflight_table(true, nat6, n6.used)))
+  /* Each complete table retains its own COMMIT. Validate and load the
+   * same bounded streams under the existing transaction lock. */
+  f.growth_limit = 3 * POLICY_TEXT;
+  x.growth_limit = POLICY_TEXT + sizeof(mangle6) + sizeof(nat6);
+  buffer_printf(&f, "%s%s", n.s, m.s);
+  buffer_printf(&x, "%s%s", mangle6, nat6_available ? nat6 : "");
+  if (f.failed || x.failed || preflight_table(false, f.s, f.used) ||
+      preflight_table(true, x.s, x.used))
     goto done;
   char existing_routes[POLICY_TEXT];
   const char *const route_check[] = {
@@ -1569,6 +1599,7 @@ static int reconcile_locked(const struct policy_model *model) {
   stage = "bridge-preflight";
   if (check_bridge_controls())
     goto done;
+  policy_timing(&started, "policy-preflight");
   stage = "forwarding-guard";
   if (force_guard(true) || command(sysctl, NULL, 0))
     goto done;
@@ -1576,28 +1607,25 @@ static int reconcile_locked(const struct policy_model *model) {
   if (sf.used && command(ipset, set_flushes, sf.used))
     goto done;
   stage = "table-restore";
-  if (restore_table(false, f.s, f.used) || restore_table(true, x.s, x.used) ||
-      restore_table(false, n.s, n.used) ||
-      restore_table(false, m.s, m.used) ||
-      restore_table(true, mangle6, m6.used) ||
-      (nat6_available && restore_table(true, nat6, n6.used)) ||
-      policy_routes(model, wan))
+  if (restore_table(false, f.s, f.used) || restore_table(true, x.s, x.used))
     goto done;
+  policy_timing(&started, "policy-guard-tables");
+  stage = "routes";
+  if (policy_routes(model, wan, existing_routes)) goto done;
+  policy_timing(&started, "policy-routes");
   stage = "table-hooks";
-  if (hook(false, "filter", "INPUT", "UI_MGMT_I", false) ||
-      hook(true, "filter", "INPUT", "UI_MGMT_I", false) ||
-      hook(false, "filter", "FORWARD", "UI_MGMT_F", false) ||
-      hook(true, "filter", "FORWARD", "UI_MGMT_F", false) ||
-      hook(false, "nat", "PREROUTING", "UI_MGMT_N", false) ||
-      hook(false, "nat", "POSTROUTING", "UI_MGMT_S", false) ||
-      hook(false, "mangle", "PREROUTING", "UI_MGMT_M", false) ||
-      hook(true, "mangle", "PREROUTING", "UI_MGMT_M", false) ||
-      (nat6_available && hook(true, "nat", "POSTROUTING", "UI_MGMT_S", false)))
+  if (policy_hooks(false, true, existing_routes, sizeof(existing_routes)) ||
+      policy_hooks(true, nat6_available, existing_routes, sizeof(existing_routes)))
     goto done;
+  policy_timing(&started, "policy-hooks");
   stage = "dns-ssh-finalize";
-  if (platform_write("/etc/dnsmasq-policy.conf", dns, d.used, 0600) ||
-      restart("dnsmasq") || administration_firewall() || force_guard(false))
-    goto done;
+  if (!boot || s.used || sf.used ||
+      !dns_policy_matches(d.s, d.used, existing_routes, sizeof(existing_routes))) {
+    if (platform_write("/etc/dnsmasq-policy.conf", d.s, d.used, 0600) ||
+        restart("dnsmasq")) goto done;
+  }
+  if (administration_firewall() || force_guard(false)) goto done;
+  policy_timing(&started, "policy-dns-ssh");
   result = 0;
 done:
   if (result) {
@@ -1635,19 +1663,93 @@ int policy_interface_used(const char *interface) {
  * boot caller waits; API/event-loop callers retain nonblocking contention.
  */
 static int policy_lock(int fd, unsigned wait_ms) {
-  uint64_t deadline = boottime_ms() + wait_ms;
-  for (;;) {
-    if (!flock(fd, LOCK_EX | LOCK_NB)) return 0;
-    int error = errno;
-    if (!wait_ms || (error != EWOULDBLOCK && error != EAGAIN && error != EINTR)) {
-      errno = error;
-      return -1;
-    }
-    if (boottime_ms() >= deadline) { errno = ETIMEDOUT; return -1; }
-    usleep(20000);
+  if (!flock(fd, LOCK_EX | LOCK_NB)) return 0;
+  if (!wait_ms || (errno != EWOULDBLOCK && errno != EAGAIN)) return -1;
+
+  /* flock locks the shared open file description. In the contended boot
+   * case only, let the kernel wake a blocking waiter. The parent keeps
+   * ownership after reaping it and enforces one absolute deadline. */
+  int channel[2];
+  if (pipe2(channel, O_CLOEXEC)) return -1;
+  pid_t parent = getpid(), waiter = fork();
+  if (waiter == 0) {
+    close(channel[0]);
+    if (prctl(PR_SET_PDEATHSIG, SIGKILL) || getppid() != parent) _exit(1);
+    int rc;
+    do { rc = flock(fd, LOCK_EX); } while (rc && errno == EINTR);
+    int error = rc ? errno : 0;
+    _exit(write(channel[1], &error, sizeof(error)) == sizeof(error) ? 0 : 1);
   }
+  close(channel[1]);
+  if (waiter < 0) { close(channel[0]); return -1; }
+  struct pollfd event = {.fd = channel[0], .events = POLLIN};
+  uint64_t deadline = boottime_ms() + wait_ms;
+  int error = ETIMEDOUT;
+  for (;;) {
+    uint64_t now = boottime_ms();
+    if (now >= deadline) break;
+    int rc = poll(&event, 1, (int)(deadline - now));
+    if (rc < 0 && errno == EINTR) continue;
+    if (rc < 0) error = errno;
+    if (rc > 0 && read(channel[0], &error, sizeof(error)) != sizeof(error))
+      error = EIO;
+    break;
+  }
+  close(channel[0]);
+  if (error) kill(waiter, SIGKILL);
+  int status;
+  pid_t done;
+  do { done = waitpid(waiter, &status, 0); } while (done < 0 && errno == EINTR);
+  if (error || done != waiter || !WIFEXITED(status) || WEXITSTATUS(status)) {
+    /* A waiter can acquire concurrently with its timeout. */
+    (void)flock(fd, LOCK_UN);
+    errno = error ? error : EIO;
+    return -1;
+  }
+  return 0;
 }
+/* A DHCP lease can arrive after policy replay or change at renewal.
+ * Serialize with replay and repair only already-installed direct tables.
+ * Leave tunnel routes, LAN throws, marks, DNS and acceleration untouched.
+ */
+int policy_wan_bound(const char *interface) {
+  char wan[IFNAMSIZ], gateway[16], current[8192];
+  const char *const show[] = {"/usr/sbin/ip-full", "-4", "rule", "show", NULL};
+  struct route_batch batch = {0};
+  struct policy_model *model = NULL;
+  struct stat st;
+  int result = -1;
+  if (!interface_valid(interface)) return -1;
+  int lock = fixed_open("/run/phoebus-firewall.lock", O_CREAT | O_RDWR, 0600);
+  if (lock < 0 || fstat(lock, &st) || !S_ISREG(st.st_mode) ||
+      st.st_uid != (mgmt_test ? geteuid() : 0) || (st.st_mode & 0022) ||
+      policy_lock(lock, 20000)) goto out;
+  if (read_small("/run/wan_iface", wan, sizeof(wan)) <= 0) goto out;
+  wan[strcspn(wan, "\r\n")] = 0;
+  if (strcmp(wan, interface) || !strcmp(wan, "br0") ||
+      !strcmp(wan, "br-iot") || !strcmp(wan, "br-guest")) goto out;
+  if (platform_run(show, NULL, 0, current, sizeof(current), 2000) < 0) goto out;
+  if (strncmp(current, "5000:", 5) && !strstr(current, "\n5000:")) {
+    result = 0; /* First replay will see the new default route. */
+    goto out;
+  }
+  model = calloc(1, sizeof(*model));
+  if (!model || load_model(model) || wan_gateway(wan, gateway) != 1)
+    goto out;
+  for (unsigned i = 0; i < model->count; ++i) {
+    if (strcmp(model->devices[i].via, "direct")) continue;
+    if (route_line(&batch, "route replace default%s%s dev %s table %u metric 10",
+                   *gateway ? " via " : "", gateway, wan, 200 + i)) goto out;
+  }
+  result = route_flush(&batch);
+out:
+  close_fd(&lock);
+  free(model);
+  return result;
+}
+
 static int policy_reconcile_wait(unsigned wait_ms) {
+  uint64_t started = wait_ms ? boottime_ms() : 0;
   if (mgmt_boot_restore) return 0;
   struct policy_model *model = calloc(1, sizeof(*model));
   if (!model)
@@ -1657,9 +1759,12 @@ static int policy_reconcile_wait(unsigned wait_ms) {
   struct stat st;
   if (lock < 0 || fstat(lock, &st) || !S_ISREG(st.st_mode) ||
       st.st_uid != (mgmt_test ? geteuid() : 0) || (st.st_mode & 0022) ||
-      policy_lock(lock, wait_ms) || load_model(model))
+      policy_lock(lock, wait_ms))
     goto done;
-  result = reconcile_locked(model);
+  policy_timing(&started, "policy-lock");
+  if (load_model(model)) goto done;
+  policy_timing(&started, "policy-model");
+  result = reconcile_locked(model, wait_ms != 0);
   goto finished;
 done:
   fprintf(stderr, "policy: lock-or-model failed (errno %d)\n", errno);
@@ -1722,7 +1827,7 @@ int policy_refresh_leases(void) {
   path_name(path, sizeof(path), marker);
   if (length >= 0 &&
       (n == 1 || !settings_put(RUNTIME "/mgmtd", "lease-resume", saved, 1, 0600)) &&
-      !settings_offload_quiesce() && !reconcile_locked(model) &&
+      !settings_offload_quiesce() && !reconcile_locked(model, false) &&
       !settings_put(RUNTIME "/mgmtd", "policy.json", text, (size_t)length, 0600) &&
       !settings_offload_restore(mode) && !unlink(path)) result = 0;
   free(text);

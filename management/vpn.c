@@ -2,6 +2,7 @@
 #include "vpn.h"
 #include "platform.h"
 #include "policy.h"
+#include "wireless.h"
 #include <arpa/inet.h>
 #include <ctype.h>
 #include <errno.h>
@@ -21,6 +22,7 @@
 #define WG_IMPORT_MAX 8192
 #define WG_PEERS_MAX 8
 #define WG_PREFIXES_MAX 16
+#define WG_DEFAULT_ADDRESS "10.30.0.1/24"
 struct wg_peer {
   char key[45], secret[45], allowed[1024], endpoint[320], name[64];
   unsigned keepalive;
@@ -386,8 +388,9 @@ static int read_metadata(const char *target, char *output, size_t capacity) {
   buffer_printf(&b, ",\"name\":");
   buffer_string(&b, interface_name(target));
   buffer_printf(&b,
-                ",\"enabled\":false,\"port\":51820,\"address\":\"\",\"dns\":"
-                "\"\",\"allowedIps\":\"\",\"endpoint\":\"\",\"peers\":[]}");
+                ",\"enabled\":false,\"port\":51820,\"address\":\"%s\",\"dns\":"
+                "\"\",\"allowedIps\":\"\",\"endpoint\":\"\",\"peers\":[]}",
+                !strcmp(target, "server") ? WG_DEFAULT_ADDRESS : "");
   return b.failed ? -1 : (int)b.used;
 }
 static int read_adapter(const char *target, char *output, size_t capacity) {
@@ -423,6 +426,8 @@ static int load_profile(const char *target, struct wg_profile *profile) {
     memset(profile, 0, sizeof(*profile));
     profile->mtu = 1420;
     profile->port = 51820;
+    if (!strcmp(target, "server"))
+      strcpy(profile->address, WG_DEFAULT_ADDRESS);
     return generate_key(profile->key);
   }
   if (parse_profile(config, profile, true)) {
@@ -461,6 +466,73 @@ static int load_profile(const char *target, struct wg_profile *profile) {
   }
   return 0;
 }
+/* Only managed client interfaces can share provider-issued host addresses.
+ * Prefix routes and server addresses must never be treated as client aliases. */
+static bool shared_client_host(const char *interface, unsigned prefix,
+                               unsigned bytes, const struct ifaddrs *entry) {
+  if (prefix != bytes * 8 || strncmp(interface, "wg-ui", 5) ||
+      strncmp(entry->ifa_name, "wg-ui", 5) || !target_valid(entry->ifa_name) ||
+      !wg_profile_enabled(entry->ifa_name))
+    return false;
+  const unsigned char *mask = bytes == 4
+      ? (const unsigned char *)&((struct sockaddr_in *)entry->ifa_netmask)->sin_addr
+      : ((struct sockaddr_in6 *)entry->ifa_netmask)->sin6_addr.s6_addr;
+  for (unsigned i = 0; i < bytes; ++i)
+    if (mask[i] != 255) return false;
+  return true;
+}
+
+static bool server_network(const char *cidr, uint32_t *addr, unsigned *prefix) {
+  char text[32];
+  struct in_addr a;
+  if (!settings_cidr(cidr, AF_INET) || strlen(cidr) >= sizeof(text)) return false;
+  strcpy(text, cidr);
+  char *slash = strchr(text, '/');
+  *slash++ = 0;
+  if (!unsigned_value(slash, 30, prefix) || !*prefix ||
+      inet_pton(AF_INET, text, &a) != 1) return false;
+  *addr = ntohl(a.s_addr);
+  return (*addr >> 24) && (*addr >> 24) != 127 && (*addr >> 24) < 224;
+}
+
+static bool server_address(char address[256], const char *subnet) {
+  uint32_t net, old;
+  unsigned bits, old_bits;
+  if (!server_network(subnet, &net, &bits)) return false;
+  uint32_t mask = UINT32_MAX << (32 - bits);
+  if (net & ~mask) return false;
+  /* A port-only edit must preserve an existing non-.1 server address. */
+  if (server_network(address, &old, &old_bits) && old_bits == bits &&
+      (old & mask) == net && old != net && old != (net | ~mask)) return true;
+  struct in_addr gw = {.s_addr = htonl(net + 1)};
+  char text[INET_ADDRSTRLEN];
+  if (!inet_ntop(AF_INET, &gw, text, sizeof(text))) return false;
+  snprintf(address, 256, "%s/%u", text, bits);
+  return true;
+}
+
+static bool server_conflict(const char *address) {
+  uint32_t addr;
+  unsigned bits;
+  if (!server_network(address, &addr, &bits)) return true;
+  uint32_t host = UINT32_MAX >> bits;
+  if (!(addr & host) || (addr & host) == host) return true;
+  const char *const zones[] = {"home", "iot", "guest"};
+  for (unsigned i = 0; i < 3; i++) {
+    char gateway[INET_ADDRSTRLEN];
+    unsigned prefix;
+    struct in_addr gw;
+    if (wireless_zone_network(zones[i], gateway, sizeof(gateway), &prefix)) {
+      if (!i) return true;
+      continue;
+    }
+    if (!prefix || prefix > 32 || inet_pton(AF_INET, gateway, &gw) != 1) return true;
+    unsigned common = prefix < bits ? prefix : bits;
+    if (!((ntohl(gw.s_addr) ^ addr) >> (32 - common))) return true;
+  }
+  return false;
+}
+
 static bool addresses_available(const char *addresses, const char *interface) {
   if (mgmt_test)
     return true;
@@ -516,7 +588,8 @@ static bool addresses_available(const char *addresses, const char *interface) {
       }
       /* A tunnel prefix may overlap a LAN. The VLAN routing rules take
        * precedence, but the same local IP cannot identify two interfaces. */
-      if (!memcmp(candidate, existing, bytes)) {
+      if (!memcmp(candidate, existing, bytes) &&
+          !shared_client_host(interface, prefix, bytes, entry)) {
         valid = false;
         break;
       }
@@ -556,13 +629,23 @@ static int prepare_adapter(const struct json *json, int params,
         settings_boolean(json, params, "enabled", &profile.enabled))
       goto done;
   } else if (!strcmp(action, "configure") && !strcmp(target, "server")) {
-    const char *const fields[] = {"action", "enabled", "port", "address"};
+    bool network = json_get(json, params, "subnet") >= 0;
+    const char *const fields[] = {"action", "enabled", "port", network ? "subnet" : "address"};
+    char subnet[32];
     if (json_keys(json, params, fields, 4) ||
         settings_boolean(json, params, "enabled", &profile.enabled) ||
-        settings_integer(json, params, "port", 1, 65535, &profile.port) ||
-        settings_string(json, params, "address", profile.address,
-                        sizeof(profile.address), true) < 0 ||
-        !csv_valid(profile.address, true, 4) || strchr(profile.address, ':'))
+        settings_integer(json, params, "port", 1, 65535, &profile.port))
+      goto done;
+    if (network) {
+      if (settings_string(json, params, "subnet", subnet, sizeof(subnet), true) < 0 ||
+          !server_address(profile.address, subnet)) {
+        const char reason[] = "wireguard_invalid_subnet";
+        (void)settings_put(directory, "adapter-failure", reason, sizeof(reason)-1, 0600);
+        goto done;
+      }
+    } else if (settings_string(json, params, "address", profile.address,
+                               sizeof(profile.address), true) < 0 ||
+               !csv_valid(profile.address, true, 4) || strchr(profile.address, ':'))
       goto done;
     strcpy(profile.name, "WireGuard server");
   } else if (!strcmp(action, "toggle")) {
@@ -615,6 +698,16 @@ static int prepare_adapter(const struct json *json, int params,
       goto done;
   } else
     goto done;
+  if (!strcmp(target, "server") && (profile.enabled || !strcmp(action,"configure"))) {
+    char list[256], *save;
+    strcpy(list, profile.address);
+    for (char *p = strtok_r(list, ",", &save); p; p = strtok_r(NULL, ",", &save))
+      if (server_conflict(trim(p))) {
+        const char reason[] = "wireguard_subnet_conflict";
+        (void)settings_put(directory, "adapter-failure", reason, sizeof(reason)-1, 0600);
+        goto done;
+      }
+  }
   if (profile.enabled &&
       !addresses_available(profile.address, interface_name(target))) {
     const char reason[] = "wireguard_address_conflict";
@@ -752,7 +845,7 @@ static int activate(const char *target) {
        address = strtok_r(NULL, ",", &save)) {
     const char *const add[] = {
         "/usr/sbin/ip-full", "address", "add", trim(address), "dev",
-        interface,           NULL};
+        interface, strcmp(target, "server") ? "noprefixroute" : NULL, NULL};
     if (run(add))
       return -1;
   }

@@ -4,15 +4,44 @@
 #include "settings.h"
 #include "wireless.h"
 #include "network.h"
+#include "policy.h"
 #include <stdio.h>
 #include <errno.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/prctl.h>
+#include <sys/inotify.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
 #include "ssh-composite.h"
+/* The service supervisor creates the marker only after policy replay.
+ * Subscribe before checking existence to avoid losing the creation event. */
+static int wait_config(void) {
+  int fd = inotify_init1(IN_CLOEXEC);
+  if (fd < 0) return -1;
+  if (inotify_add_watch(fd, "/run", IN_CREATE | IN_MOVED_TO) < 0) goto fail;
+  for (;;) {
+    /* The directory can be created or replaced after the supervisor
+     * starts. Watch the parent before installing the more specific watch. */
+    if (inotify_add_watch(fd, RUNTIME, IN_CREATE | IN_MOVED_TO |
+                          IN_MOVE_SELF | IN_DELETE_SELF) < 0 && errno != ENOENT)
+      goto fail;
+    if (!access(RUNTIME "/config-restored", F_OK)) {
+      close(fd);
+      return 0;
+    }
+    if (errno != ENOENT) goto fail;
+    char events[4096];
+    ssize_t n;
+    do { n = read(fd, events, sizeof(events)); } while (n < 0 && errno == EINTR);
+    if (n <= 0) goto fail;
+  }
+fail:
+  close(fd);
+  return -1;
+}
+
 int main(int argc, char **argv) {
   if (argc==2 && !strcmp(argv[1],"--verify-composite")) return composite_verify();
 #ifdef MGMT_TEST
@@ -43,6 +72,8 @@ int main(int argc, char **argv) {
     argc--;
     argv++;
   }
+  if (!strcmp(name, "config-store") && argc == 3 && !strcmp(argv[1], "--wan-bound"))
+    return policy_wan_bound(argv[2]) ? 1 : 0;
   if (!strcmp(name, "config-store") && argc == 2 && !strcmp(argv[1], "--sqm-reconcile"))
     return network_sqm_reconcile() ? 1 : 0;
   if (!strcmp(name, "config-store") && argc == 2 && !strcmp(argv[1], "--forwarding-ready"))
@@ -113,6 +144,8 @@ int main(int argc, char **argv) {
         return settings_boot_restore_uplink() ? 1 : 0;
       if (r == SUPERVISOR && argc == 2 && !strcmp(argv[1], "--restore-config"))
         return settings_boot_restore() ? 1 : 0;
+      if (r == SUPERVISOR && argc == 2 && !strcmp(argv[1], "--wait-config"))
+        return wait_config() ? 1 : 0;
       if (r == SUPERVISOR && argc == 2 && !strcmp(argv[1], "--boot-check"))
         return prepare_runtime() ? 1 : 0;
       if (r == SUPERVISOR && argc == 2 && !strcmp(argv[1], "--notify-fd=3")) {

@@ -70,20 +70,19 @@ struct rate {
 };
 struct radio {
 	int fd;
-	unsigned backoff;
-	uint64_t retry, deadline;
+	uint64_t deadline;
 	bool enabled;
 };
 struct lease { unsigned char mac[6]; uint64_t expires; };
 struct daemon {
 	int ep, listener, timer, signal, route, watch, ping, lock;
 	int led[LEDS], last[LEDS];
-	bool test, running, handoff, wan_carrier, bound, online, pending, lease_ack, resync;
+	bool test, running, booting, handoff, wan_carrier, bound, online, pending, lease_ack, resync;
 	unsigned lan_mask, selected, failed_probes, failure_mask, wan_index, dump_seq, dump_type;
 	unsigned state[TARGETS];
 	uint16_t ping_id, ping_seq;
 	uint64_t display_next;
-	uint64_t nonce, handoff_until, handoff_next, probe_next, probe_deadline, ack_at;
+	uint64_t nonce, probe_deadline, ack_at;
 	char prefix[PATH_MAX], wan[IFNAMSIZ];
 	struct gpio_config config;
 	struct animation anim[TARGETS];
@@ -242,10 +241,17 @@ static void publish(struct daemon *d)
 		    send(d->client[i].fd, &m, sizeof(m), MSG_DONTWAIT | MSG_NOSIGNAL) != sizeof(m))
 			close_client(d, i);
 }
+static void probe_send(struct daemon *d, uint64_t now);
+static void probe_finish(struct daemon *d)
+{
+	if (d->pending && d->ping >= 0) epoll_ctl(d->ep, EPOLL_CTL_DEL, d->ping, NULL);
+	d->pending = false;
+}
 static void wan_clear(struct daemon *d)
 {
-	d->bound = d->online = d->pending = false;
-	d->failed_probes = 0; d->probe_next = NEVER;
+	probe_finish(d);
+	d->bound = d->online = false;
+	d->failed_probes = 0;
 }
 static bool allowed_wan(const char *name)
 {
@@ -275,7 +281,7 @@ static void link_event(struct daemon *d, const char *name, unsigned index, bool 
 		bool changed = d->wan_carrier != up;
 		d->wan_index = index; d->wan_carrier = up;
 		if (!up) wan_clear(d);
-		else if (changed && d->bound) d->probe_next = now;
+		else if (changed && d->bound) probe_send(d, now);
 		update_internet(d, now);
 		if (changed) {
 			if (!d->test) syslog(LOG_INFO, "router-event wan-%s %s", up ? "up" : "down", name);
@@ -357,10 +363,28 @@ static void route_read(struct daemon *d, uint64_t now)
 				if (h->nlmsg_len < NLMSG_LENGTH(sizeof(struct ifaddrmsg))) continue;
 				struct ifaddrmsg *ifa = NLMSG_DATA(h);
 				if (ifa->ifa_index != d->wan_index || ifa->ifa_family != AF_INET || ifa->ifa_scope != RT_SCOPE_UNIVERSE) continue;
+				bool gained = !d->bound && h->nlmsg_type == RTM_NEWADDR;
 				d->bound = h->nlmsg_type == RTM_NEWADDR;
-				if (d->bound && d->wan_carrier) d->probe_next = now;
-				else if (!d->bound) wan_clear(d);
+				if (!d->bound) wan_clear(d);
+				else if (gained) probe_send(d, now);
 				update_internet(d, now); publish(d);
+			} else if (h->nlmsg_type == RTM_NEWROUTE || h->nlmsg_type == RTM_DELROUTE) {
+				if (h->nlmsg_len < NLMSG_LENGTH(sizeof(struct rtmsg))) continue;
+				struct rtmsg *route = NLMSG_DATA(h);
+				if (route->rtm_family != AF_INET || route->rtm_dst_len ||
+				    route->rtm_table != RT_TABLE_MAIN || route->rtm_type != RTN_UNICAST) continue;
+				int len_attr = RTM_PAYLOAD(h);
+				unsigned out = 0;
+				for (struct rtattr *a = RTM_RTA(route); RTA_OK(a, len_attr); a = RTA_NEXT(a, len_attr))
+					if (a->rta_type == RTA_OIF && RTA_PAYLOAD(a) == sizeof(out))
+						memcpy(&out, RTA_DATA(a), sizeof(out));
+				if (!out || out != d->wan_index || !d->bound) continue;
+				if (h->nlmsg_type == RTM_NEWROUTE) probe_send(d, now);
+				else {
+					probe_finish(d);
+					d->online = false;
+					update_internet(d, now); publish(d);
+				}
 			}
 		}
 	}
@@ -371,15 +395,13 @@ static void radio_close(struct daemon *d, unsigned r, uint64_t now)
 	d->radio[r].enabled = false;
 	d->radio[r].deadline = NEVER;
 	if (d->state[WIFI_5G-r] != R_STOP) {
-		start_rule(d, WIFI_5G-r, R_START, now);
-		d->radio[r].retry = now + d->radio[r].backoff;
-		if (d->radio[r].backoff < 30000) d->radio[r].backoff *= 2;
+		start_rule(d, WIFI_5G-r, R_FAIL, now);
+		publish(d);
 	}
 }
 static void radio_attach(struct daemon *d, unsigned r, uint64_t now)
 {
 	struct radio *radio = &d->radio[r];
-	radio->retry = NEVER;
 	if (radio->fd >= 0) return;
 	int fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
 	if (fd < 0) return;
@@ -394,8 +416,15 @@ static void radio_attach(struct daemon *d, unsigned r, uint64_t now)
 	    chmod(local.sun_path, 0600) || connect(fd, (struct sockaddr *)&remote, sizeof(remote)) ||
 	    send(fd, "ATTACH", 6, MSG_DONTWAIT | MSG_NOSIGNAL) != 6) {
 		close(fd); unlink(local.sun_path);
-		radio_close(d, r, now);
+		/* A starting service may not have bound its socket yet. Wait for
+		 * the socket event without turning a normal startup into a failure. */
 		return;
+	}
+	/* A real control socket can predate the daemon. Show startup while
+	 * waiting for hostapd to report the AP state, never on absence alone. */
+	if (d->state[WIFI_5G-r] == R_STOP || d->state[WIFI_5G-r] == R_FAIL) {
+		start_rule(d, WIFI_5G-r, R_START, now);
+		publish(d);
 	}
 	radio->fd = fd; radio->deadline = now + 2000;
 	add_fd(d, fd, HOST0_FD+r);
@@ -419,7 +448,7 @@ static void radio_read(struct daemon *d, unsigned r, uint64_t now)
 		bool disabled = strstr(buf, ">AP-DISABLED") || strstr(buf, ">INTERFACE-DISABLED");
 		if (!strncmp(buf, "state=", 6) || strstr(buf, "\nstate=")) radio->deadline = NEVER;
 		if (enabled || disabled) {
-			radio->enabled = enabled; radio->deadline = NEVER; radio->backoff = 250;
+			radio->enabled = enabled; radio->deadline = NEVER;
 			unsigned rule = enabled ? R_READY : R_FAIL;
 			if (d->state[WIFI_5G-r] != rule) { start_rule(d, WIFI_5G-r, rule, now); publish(d); }
 		}
@@ -434,7 +463,26 @@ static void watch_refresh(struct daemon *d)
 	path_of(d, path, sizeof(path), "/var/run");
 	(void)inotify_add_watch(d->watch, path, IN_CREATE | IN_MOVED_TO);
 	path_of(d, path, sizeof(path), "/var/run/hostapd");
-	(void)inotify_add_watch(d->watch, path, IN_CREATE | IN_DELETE | IN_MOVED_TO | IN_DELETE_SELF);
+	(void)inotify_add_watch(d->watch, path, IN_CREATE | IN_DELETE | IN_MOVED_TO | IN_MOVED_FROM | IN_ATTRIB | IN_DELETE_SELF);
+}
+static bool boot_pending(struct daemon *d)
+{
+	int fd = open_fixed(d, "/run/phoebus-booting", O_RDONLY | O_NONBLOCK);
+	if (fd < 0) return errno != ENOENT;
+	close(fd);
+	return true;
+}
+
+/* The first lease can arrive while boot policy still blocks the WAN.
+ * The existing ready marker removal is a one-shot post-forwarding event.
+ * If carrier or lease arrives later, its own notification starts the check. */
+static void boot_complete(struct daemon *d, uint64_t now)
+{
+	if (!d->booting) return;
+	d->booting = false;
+	start_rule(d, POWER, R_READY, now);
+	probe_send(d, now);
+	publish(d);
 }
 static void watch_read(struct daemon *d, uint64_t now)
 {
@@ -444,16 +492,24 @@ static void watch_read(struct daemon *d, uint64_t now)
 		for (size_t p = 0; p + sizeof(struct inotify_event) <= (size_t)n;) {
 			struct inotify_event *e = (void *)(buf+p);
 			if (e->len > (size_t)n-p-sizeof(*e)) break;
+			if (d->booting && ((e->mask & IN_Q_OVERFLOW) ||
+			    ((e->mask & IN_DELETE) && e->len && memchr(e->name, 0, e->len) &&
+			     !strcmp(e->name, "phoebus-booting"))) && !boot_pending(d))
+				boot_complete(d, now);
 			if ((e->mask & IN_CLOSE_WRITE) || (e->len && memchr(e->name, 0, e->len) && !strcmp(e->name, "wan_iface"))) {
 				if (select_wan(d)) { update_internet(d, now); route_dump(d, RTM_GETLINK); }
 			}
 			if (e->len && memchr(e->name, 0, e->len)) {
-				if (!strcmp(e->name, "hostapd")) watch_refresh(d);
+				if (!strcmp(e->name, "hostapd") && (e->mask & (IN_CREATE | IN_MOVED_TO))) {
+					watch_refresh(d);
+					for (unsigned r = 0; r < 2; ++r)
+						radio_attach(d, r, now);
+				}
 				for (unsigned r = 0; r < 2; ++r) {
 					const char *name = r ? "wlan1" : "wlan0";
 					if (strcmp(e->name, name)) continue;
-					if (e->mask & IN_DELETE) radio_close(d, r, now);
-					if (e->mask & (IN_CREATE | IN_MOVED_TO)) d->radio[r].retry = now;
+					if (e->mask & (IN_DELETE | IN_MOVED_FROM)) radio_close(d, r, now);
+					if (e->mask & (IN_CREATE | IN_MOVED_TO | IN_ATTRIB)) radio_attach(d, r, now);
 				}
 			}
 			p += sizeof(*e)+e->len;
@@ -527,16 +583,15 @@ static uint16_t checksum(const unsigned char *p, size_t n)
 }
 static void probe_failed(struct daemon *d, uint64_t now)
 {
-	d->pending = false;
+	probe_finish(d);
 	if (d->failed_probes < 3) ++d->failed_probes;
 	if (d->failed_probes >= 3) d->online = false;
-	d->probe_next = now + 30000;
 	update_internet(d, now); publish(d);
 }
 static void probe_send(struct daemon *d, uint64_t now)
 {
-	d->probe_next = NEVER;
-	if (d->ping < 0 || !d->bound || !d->wan_carrier || !d->wan_index) return;
+	/* Exactly one asynchronous check per WAN transition, never a timer retry. */
+	if (d->booting || d->pending || d->ping < 0 || !d->bound || !d->wan_carrier || !d->wan_index) return;
 	unsigned char packet[16] = { ICMP_ECHO, 0, 0, 0 };
 	++d->ping_seq;
 	packet[4] = d->ping_id >> 8; packet[5] = d->ping_id & 255;
@@ -554,6 +609,7 @@ static void probe_send(struct daemon *d, uint64_t now)
 	struct in_pktinfo *info = (void *)CMSG_DATA(c);
 	memset(info, 0, sizeof(*info)); info->ipi_ifindex = (int)d->wan_index;
 	if (sendmsg(d->ping, &m, MSG_DONTWAIT | MSG_NOSIGNAL) != sizeof(packet)) { probe_failed(d, now); return; }
+	add_fd(d, d->ping, PING_FD);
 	d->pending = true; d->probe_deadline = now+1500;
 }
 static void probe_read(struct daemon *d, uint64_t now)
@@ -571,7 +627,7 @@ static void probe_read(struct daemon *d, uint64_t now)
 		unsigned char *p = buf+off;
 		if (p[0] || p[1] || ((unsigned)p[4] << 8 | p[5]) != d->ping_id ||
 		    ((unsigned)p[6] << 8 | p[7]) != d->ping_seq || memcmp(p+8, &d->nonce, 8)) continue;
-		d->online = true; d->pending = false; d->failed_probes = 0; d->probe_next = now+30000;
+		probe_finish(d); d->online = true; d->failed_probes = 0;
 		update_internet(d, now); publish(d);
 	}
 }
@@ -581,19 +637,7 @@ static void tick(struct daemon *d, uint64_t now)
 		d->display_next = now + (d->config.display_mode == DISPLAY_BREATHING ? 40 : 200);
 		for (unsigned target = 0; target < TARGETS; target++) render(d, target, now);
 	}
-	if (!d->handoff && now >= d->handoff_next) {
-		char buf[24];
-		if (read_fixed(d, "/sys/bus/platform/devices/boot-leds/phase", buf, sizeof(buf)) < 0 ||
-		    buf[0] == '3' || now >= d->handoff_until) {
-			d->handoff = true;
-			for (unsigned i = 0; i < LEDS; ++i) {
-				char path[96]; snprintf(path, sizeof(path), "/sys/class/leds/%s/trigger", led_names[i]);
-				int fd = open_fixed(d, path, O_WRONLY);
-				if (fd >= 0) { (void)write(fd, "none\n", 5); close(fd); }
-			}
-			for (unsigned t = 0; t < TARGETS; ++t) render(d, t, now);
-		} else d->handoff_next = now+50; /* bounded, one-time kernel handoff only */
-	}
+
 	for (unsigned t = 0; t < TARGETS; ++t) {
 		struct animation *a = &d->anim[t];
 		if (a->identify_until && now >= a->identify_until) { a->identify_until = 0; render(d, t, now); }
@@ -613,10 +657,8 @@ static void tick(struct daemon *d, uint64_t now)
 	if (now >= d->ack_at) { d->ack_at = NEVER; start_rule(d, LAN, R_ACK, now); }
 	for (unsigned r = 0; r < 2; ++r) {
 		if (now >= d->radio[r].deadline) radio_close(d, r, now);
-		if (now >= d->radio[r].retry) radio_attach(d, r, now);
 	}
 	if (d->pending && now >= d->probe_deadline) probe_failed(d, now);
-	if (now >= d->probe_next) probe_send(d, now);
 	for (unsigned i = 0; i < CLIENTS; ++i)
 		if (d->client[i].fd >= 0 && !d->client[i].subscribed && now >= d->client[i].expires) close_client(d, i);
 }
@@ -624,15 +666,14 @@ static void timer_arm(struct daemon *d, uint64_t now)
 {
 	uint64_t next = NEVER;
 #define SOON(x) do { if ((x) < next) next = (x); } while (0)
-	if (!d->handoff) SOON(d->handoff_next);
 	if (d->config.display_mode >= DISPLAY_IDENTIFY) SOON(d->display_next);
 	for (unsigned t = 0; t < TARGETS; ++t) {
 		SOON(d->anim[t].next);
 		if (d->anim[t].identify_until) SOON(d->anim[t].identify_until);
 	}
-	SOON(d->ack_at); SOON(d->probe_next);
+	SOON(d->ack_at);
 	if (d->pending) SOON(d->probe_deadline);
-	for (unsigned r = 0; r < 2; ++r) { SOON(d->radio[r].retry); SOON(d->radio[r].deadline); }
+	for (unsigned r = 0; r < 2; ++r) SOON(d->radio[r].deadline);
 	for (unsigned i = 0; i < CLIENTS; ++i)
 		if (d->client[i].fd >= 0 && !d->client[i].subscribed) SOON(d->client[i].expires);
 	struct itimerspec ts = {0};
@@ -667,10 +708,22 @@ static bool valid_event(unsigned target, unsigned event)
 static void trusted_event(struct daemon *d, unsigned t, unsigned event, uint64_t now)
 {
 	if (event == EV_LEASES) { leases_read(d, false, now); return; }
-	if (event == EV_RESYNC) { (void)select_wan(d); update_internet(d, now); route_dump(d, RTM_GETLINK); watch_refresh(d); return; }
+	if (event == EV_RESYNC) {
+		(void)select_wan(d);
+		update_internet(d, now);
+		route_dump(d, RTM_GETLINK);
+		watch_refresh(d);
+		for (unsigned r = 0; r < 2; ++r) radio_attach(d, r, now);
+		probe_send(d, now);
+		return;
+	}
 	if (event == EV_WAN_BOUND) {
+		/* RTM_NEWADDR can precede the gateway. A pending echo sent
+		 * before route installation must not consume the DHCP hook. */
+		if (d->pending && !d->online)
+			probe_finish(d);
 		d->bound = true;
-		if (d->wan_carrier && !d->pending) d->probe_next = now;
+		probe_send(d, now);
 		update_internet(d, now); return;
 	}
 	if (event == EV_WAN_LOST) { wan_clear(d); update_internet(d, now); return; }
@@ -678,10 +731,12 @@ static void trusted_event(struct daemon *d, unsigned t, unsigned event, uint64_t
 	if (t == WIFI_2G || t == WIFI_5G) {
 		unsigned r = WIFI_5G-t;
 		/* A service starting is not proof of AP readiness: only hostapd confirms ready. */
-		if (rule == R_READY) { d->radio[r].retry = now; return; }
+		if (rule == R_READY) { radio_attach(d, r, now); return; }
 		if (rule == R_STOP || rule == R_FAIL) {
-			del_fd(d, &d->radio[r].fd); d->radio[r].retry = d->radio[r].deadline = NEVER;
-		} else d->radio[r].retry = now;
+			del_fd(d, &d->radio[r].fd);
+			d->radio[r].enabled = false;
+			d->radio[r].deadline = NEVER;
+		} else radio_attach(d, r, now);
 	}
 	if (d->state[t] != rule) start_rule(d, t, rule, now);
 }
@@ -890,20 +945,21 @@ static int initialize(struct daemon *d)
 	if (d->watch < 0) return -1;
 	add_fd(d, d->watch, WATCH_FD);
 	path_of(d, path, sizeof(path), "/run");
-	if (inotify_add_watch(d->watch, path, IN_CREATE | IN_MOVED_TO) < 0) return -1;
+	if (inotify_add_watch(d->watch, path, IN_CREATE | IN_MOVED_TO | IN_DELETE) < 0) return -1;
+	/* Subscribe before reading the marker, including on a daemon restart. */
+	d->booting = boot_pending(d);
 	watch_refresh(d);
 	strcpy(d->wan, "eth0.8");
 	(void)select_wan(d);
 	if (!d->test) {
 		d->route = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC | SOCK_NONBLOCK, NETLINK_ROUTE);
-		struct sockaddr_nl nl = { .nl_family = AF_NETLINK, .nl_groups = RTMGRP_LINK | RTMGRP_IPV4_IFADDR };
+		struct sockaddr_nl nl = { .nl_family = AF_NETLINK, .nl_groups = RTMGRP_LINK | RTMGRP_IPV4_IFADDR | RTMGRP_IPV4_ROUTE };
 		if (d->route < 0 || bind(d->route, (struct sockaddr *)&nl, sizeof(nl))) return -1;
 		add_fd(d, d->route, ROUTE_FD); route_dump(d, RTM_GETLINK);
 		d->ping = socket(AF_INET, SOCK_RAW | SOCK_NONBLOCK | SOCK_CLOEXEC, IPPROTO_ICMP);
 		if (d->ping >= 0) {
 			struct icmp_filter filter = { .data = ~(1u << ICMP_ECHOREPLY) };
 			(void)setsockopt(d->ping, SOL_RAW, ICMP_FILTER, &filter, sizeof(filter));
-			add_fd(d, d->ping, PING_FD);
 		}
 		else fprintf(stderr, "gpio-daemon: connectivity probe unavailable; will not claim WAN online\n");
 	}
@@ -915,12 +971,23 @@ static int initialize(struct daemon *d)
 		if (d->led[i] < 0) d->failure_mask |= 1u << i;
 		d->last[i] = -1;
 	}
-	uint64_t now = now_ms();
-	d->handoff_until = now+2000; d->handoff_next = now;
 	int ready = open_fixed(d, "/sys/bus/platform/devices/boot-leds/userspace_ready", O_WRONLY);
-	if (ready >= 0) { (void)write(ready, "1\n", 2); close(ready); }
+	if (ready >= 0) {
+		ssize_t result = write(ready, "1\n", 2);
+		close(ready);
+		if (result != 2) return -1;
+	} else if (errno != ENOENT) return -1;
+	/* The kernel has completed its final write before acknowledging. */
+	d->handoff = true;
+	for (unsigned i = 0; i < LEDS; ++i) {
+		char fixed[96]; snprintf(fixed, sizeof(fixed), "/sys/class/leds/%s/trigger", led_names[i]);
+		int fd = open_fixed(d, fixed, O_WRONLY);
+		if (fd >= 0) { (void)write(fd, "none\n", 5); close(fd); }
+	}
+	uint64_t now = now_ms();
 	for (unsigned t = 0; t < TARGETS; ++t)
-		start_rule(d, t, t == POWER ? R_READY : (t == WIFI_2G || t == WIFI_5G) ? R_START : t == LAN ? R_FAIL : R_STOP, now);
+		start_rule(d, t, t == POWER ? (d->booting ? R_START : R_READY) :
+			t == LAN ? R_FAIL : R_STOP, now);
 	leases_read(d, true, now);
 	char vpn_state[3];
 	if (read_fixed(d, "/run/phoebus/vpn.state", vpn_state, sizeof(vpn_state)) == 1 &&
@@ -934,9 +1001,9 @@ int main(int argc, char **argv)
 {
 	static struct daemon d;
 	d.ep = d.listener = d.timer = d.signal = d.route = d.watch = d.ping = d.lock = -1;
-	d.running = true; d.probe_next = d.ack_at = NEVER;
+	d.running = true; d.ack_at = NEVER;
 	for (unsigned i = 0; i < CLIENTS; ++i) d.client[i].fd = -1;
-	for (unsigned i = 0; i < 2; ++i) { d.radio[i].fd = -1; d.radio[i].backoff = 250; d.radio[i].retry = d.radio[i].deadline = NEVER; }
+	for (unsigned i = 0; i < 2; ++i) { d.radio[i].fd = -1; d.radio[i].deadline = NEVER; }
 #ifdef GPIO_TEST
 	if (argc == 3 && !strcmp(argv[1], "--test-root") && strlen(argv[2]) < sizeof(d.prefix)) {
 		strcpy(d.prefix, argv[2]); d.test = true;
