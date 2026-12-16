@@ -11,6 +11,7 @@ static char filter4[32768], filter6[32768], nat4[32768], mangle4[32768],
     mangle6[2048], route_commands[16384];
 static unsigned fail_restore;
 static bool fail_channels;
+static unsigned dns_restarts;
 static bool cold_vap_check, cold_vap_created;
 #define CHECK(x)                                                               \
   do {                                                                         \
@@ -24,6 +25,8 @@ int platform_run(const char *const argv[], const char *input, size_t size,
                  char *output, size_t capacity, unsigned timeout) {
   (void)timeout;
   commands++;
+  if (!strcmp(argv[0], "/bin/s6-svc") && argv[1] && argv[2] &&
+      !strcmp(argv[2], "/run/service/dnsmasq")) dns_restarts++;
   if (strstr(argv[0], "tables-save"))
     return snprintf(output, capacity, "*filter\n-A FORWARD -j UI_MGMT_G\nCOMMIT\n");
   if (input && strstr(argv[0], "tables-restore") &&
@@ -639,12 +642,71 @@ static void policy_tests(void) {
              "\"exitNode\":\"203.0.113.10\"}");
   CHECK(device_route_prepare(j, 0, "02:00:00:00:00:01", TX) < 0);
   free(j);
+  const char *owner = "02:00:00:00:00:01";
+  const char *header = "IP address HW type Flags HW address Mask Device\n";
+  file("/proc/net/arp", header);
+  CHECK(reserve_read(owner, output, sizeof(output)) > 0 &&
+        strstr(output, "\"customAddress\":true"));
+  const char *invalid[] = {"198.18.0.0","198.18.0.1","198.18.0.255","198.18.1.1"};
+  for (unsigned i = 0; i < 4; ++i) {
+    snprintf(output,sizeof(output),"{\"reserved\":true,\"ip\":\"%s\"}",invalid[i]);
+    j = parsed(output);
+    CHECK(reserve_prepare(j, 0, owner, TX) < 0);
+    free(j);
+  }
+  j = parsed("{\"reserved\":true,\"ip\":\"198.18.0.172\"}");
+  unsigned char leases[81] = {0};
+  CHECK(settings_read_file("/var/lib/misc/udhcpd.leases",(char *)leases,sizeof(leases)) == 44);
+  memcpy(leases+44,leases+8,36);
+  leases[51]=172; leases[57]=2;
+  CHECK(!platform_write("/var/lib/misc/udhcpd.leases", leases,80,0600));
+  CHECK(reserve_prepare(j,0,owner,TX)<0);
+  memset(leases+44,0,4);
+  CHECK(!platform_write("/var/lib/misc/udhcpd.leases", leases,80,0600));
+  CHECK(!reserve_prepare(j,0,owner,TX));
+  CHECK(!platform_write("/var/lib/misc/udhcpd.leases", leases,44,0600));
+  file("/proc/net/arp","IP address HW type Flags HW address Mask Device\n"
+       "198.18.0.172 0x1 0x2 02:00:00:00:00:02 * br0\n");
+  CHECK(reserve_prepare(j,0,owner,TX)<0);
+  file("/proc/net/arp","IP address HW type Flags HW address Mask Device\n"
+       "198.18.0.172 0x1 0x2 02:00:00:00:00:01 * br0\n");
+  char saved_scope[4096];
+  CHECK(settings_read_file("/etc/udhcpd.conf",saved_scope,sizeof(saved_scope))>0);
+  snprintf(output,sizeof(output),"%s  static_lease 02:00:00:00:00:02 198.18.0.172\n",saved_scope);
+  file("/etc/udhcpd.conf",output);
+  CHECK(reserve_prepare(j,0,owner,TX)<0);
+  snprintf(output,sizeof(output),"%s  static_lease 02:00:00:00:00:01 198.18.0.100\n",saved_scope);
+  file("/etc/udhcpd.conf",output);
+  CHECK(!reserve_prepare(j,0,owner,TX));
+  unsigned before = dns_restarts;
+  CHECK(!policy_apply(owner,TX,false));
+  CHECK(before == dns_restarts);
+  CHECK(settings_read_file("/etc/udhcpd.conf", output, sizeof(output)) > 0 &&
+        strstr(output,"static_lease 02:00:00:00:00:01 198.18.0.172") &&
+        !strstr(output,"static_lease 02:00:00:00:00:01 198.18.0.100"));
+  CHECK(strstr(filter4,"! -s 198.18.0.172 ! -o fixture-wan -j DROP"));
+  CHECK(!strstr(filter4,"! -s 198.18.0.172 -j DROP"));
+  CHECK(!policy_apply(owner,TX,true));
+  CHECK(settings_read_file("/etc/udhcpd.conf",output,sizeof(output))>0 &&
+        strstr(output,"static_lease 02:00:00:00:00:01 198.18.0.100"));
+  file("/etc/udhcpd.conf",saved_scope);
+  file("/proc/net/arp",header);
+  free(j);
   j = parsed("{\"reserved\":true,\"ip\":\"198.18.0.110\"}");
   CHECK(!reserve_prepare(j, 0, "02:00:00:00:00:01", TX));
   CHECK(!policy_apply("02:00:00:00:00:01", TX, false));
   CHECK(settings_read_file("/etc/udhcpd.conf", output, sizeof(output)) > 0 &&
         strstr(output, "static_lease 02:00:00:00:00:01 198.18.0.110"));
-  CHECK(!policy_apply("02:00:00:00:00:01", TX, true));
+  free(j);
+  j = parsed("{\"reserved\":false,\"ip\":\"198.18.0.110\"}");
+  CHECK(!reserve_prepare(j,0,owner,TX));
+  CHECK(!policy_apply(owner,TX,false));
+  CHECK(settings_read_file("/etc/udhcpd.conf",output,sizeof(output))>0 &&
+        !strstr(output,"static_lease 02:00:00:00:00:01"));
+  CHECK(!policy_apply(owner,TX,true));
+  CHECK(settings_read_file("/etc/udhcpd.conf",output,sizeof(output))>0 &&
+        strstr(output,"static_lease 02:00:00:00:00:01 198.18.0.110"));
+  file("/etc/udhcpd.conf",saved_scope);
   free(j);
   file(POLICY_STATE,
        "{\"devices\":[{\"mac\":\"02:00:00:00:00:01\",\"ip\":\"198.18.0.100\","
@@ -680,7 +742,49 @@ static void policy_tests(void) {
   strcpy(lease_model->devices[1].ip, "198.18.0.108");
   strcpy(lease_model->devices[1].mac, "02:00:00:00:00:09");
   CHECK(refresh_lease_addresses(lease_model) < 0);
+  struct device_policy *stale = &lease_model->devices[1];
+  strcpy(stale->zone,"home");
+  strcpy(stale->via,"direct");
+  strcpy(stale->mode,"all");
+  stale->reserved=true;
+  CHECK(refresh_lease_addresses(lease_model)==-2);
+  stale->reserved=false;
+  stale->blocked=true;
+  CHECK(refresh_lease_addresses(lease_model)==-2);
+  stale->blocked=false;
+  stale->count=1;
+  CHECK(refresh_lease_addresses(lease_model)==-2);
+  stale->count=0;
+  CHECK(refresh_lease_addresses(lease_model)==1 && lease_model->count==1);
+  CHECK(!strcmp(lease_model->devices[0].via,"wg-ui0"));
   free(lease_model);
+  /* The expired row is first. Compaction must keep the route on the MAC
+   * that holds the new lease, including when both leases changed at once. */
+  file(POLICY_STATE,
+       "{\"devices\":[{\"mac\":\"02:00:00:00:00:09\",\"ip\":\"198.18.0.108\","
+       "\"zone\":\"home\",\"blocked\":false,\"reserved\":false,\"via\":\"direct\","
+       "\"mode\":\"all\",\"failClosed\":false,\"exitNode\":\"\",\"rules\":[]},"
+       "{\"mac\":\"02:00:00:00:00:01\",\"ip\":\"198.18.0.107\","
+       "\"zone\":\"home\",\"blocked\":false,\"reserved\":false,\"via\":\"direct\","
+       "\"mode\":\"all\",\"failClosed\":false,\"exitNode\":\"\",\"rules\":[]}],\"forwards\":[]}");
+  j=parsed("{\"via\":\"wg-ui0\",\"mode\":\"all\",\"failClosed\":true,\"exitNode\":\"\"}");
+  CHECK(!device_route_prepare(j,0,owner,TX));
+  CHECK(settings_get(TX,"policy-new",output,sizeof(output))>0);
+  CHECK(!strstr(output,"02:00:00:00:00:09") && strstr(output,owner) && strstr(output,"wg-ui0"));
+  memcpy(leases,updated_lease,44);
+  memcpy(leases+44,updated_lease+8,36);
+  leases[57]=9; leases[51]=107;
+  CHECK(!platform_write("/var/lib/misc/udhcpd.leases", leases,80,0600));
+  CHECK(!device_route_prepare(j,0,owner,TX));
+  CHECK(settings_get(TX,"policy-new",output,sizeof(output))>0);
+  CHECK(strstr(output,"02:00:00:00:00:09\",\"ip\":\"198.18.0.107") &&
+        strstr(output,"02:00:00:00:00:01\",\"ip\":\"198.18.0.108"));
+  leases[51]=108;
+  CHECK(!platform_write("/var/lib/misc/udhcpd.leases", leases,80,0600));
+  CHECK(device_route_prepare(j,0,owner,TX)<0);
+  CHECK(settings_get(TX,"adapter-failure",output,sizeof(output))>0 &&
+        !strcmp(output,"device_address_conflict"));
+  free(j);
   updated_lease[8] = updated_lease[9] = updated_lease[10] = updated_lease[11] = 0;
   CHECK(!platform_write("/var/lib/misc/udhcpd.leases", updated_lease, sizeof(updated_lease)-1, 0600));
   char expired_ip[16], expired_zone[6];

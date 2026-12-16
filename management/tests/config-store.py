@@ -35,6 +35,9 @@ with tempfile.TemporaryDirectory() as temporary:
     ssid = write('etc/hostapd.conf', b'ssid=confirmed\n')
     vpn = write('run/router-mgmt/mgmtd/vpn/wg-ui0.conf', b'fixture-private-key\n')
     additions = {
+        'run/router-mgmt/mgmtd/ipsec.json': b'{"enabled":false}',
+        'etc/udhcpd.conf': b'static_lease 02:00:00:00:00:01 192.0.2.72\n',
+        'run/router-mgmt/mgmtd/policy.json': b'{"devices":[{"ip":"192.0.2.72","reserved":true}]}',
         'etc/phoebus/web-access.conf': b'1800 2 0 12 9 3',
         'etc/ssh-policy.conf': b'30 15 15 5 0 0 0',
         'etc/ssh-keys/admin/authorized_keys': b'fixture-account',

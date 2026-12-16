@@ -15,6 +15,7 @@ with tempfile.TemporaryDirectory(prefix='management-inventory-') as directory:
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(data if isinstance(data, bytes) else data.encode())
     put('proc/net/arp', '''IP address HW type Flags HW address Mask Device
+192.0.2.72 0x1 0x2 02:00:00:00:00:01 * br0
 192.0.2.20 0x1 0x2 02:00:00:00:00:01 * br0
 192.0.2.30 0x1 0x2 02:00:00:00:00:02 * br0
 198.51.100.1 0x1 0x2 02:00:00:00:00:03 * eth0.8
@@ -66,6 +67,7 @@ int main(int argc,char **argv){char out[16384];if(argc!=2||strlen(argv[1])>=size
     items = {item['mac']: item for item in result['items']}
     assert len(items) == len(result['items']) == 3
     assert items['02:00:00:00:00:01']['ip'] == '192.0.2.20'
+    assert items['02:00:00:00:00:01']['alternateIp'] == '192.0.2.72'
     assert items['02:00:00:00:00:01']['medium'] == 'wlan0'
     assert items['02:00:00:00:00:02']['medium'] == 'eth0.3'
     assert items['02:00:00:00:00:02']['current'] is True

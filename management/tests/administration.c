@@ -211,6 +211,32 @@ int main(void) {
   service_test("/transaction");
   test_file("/etc/udhcpd.conf", "option router 198.18.0.1\noption subnet 255.255.255.0\n");
   vpn_test("/transaction");
+  test_file("/etc/udhcpd.conf", "start 198.18.0.100\nend 198.18.0.150\noption router 198.18.0.1\noption subnet 255.255.255.0\n");
+  const char *profile="{\"enabled\":true,\"inbound\":false,\"responder\":false,"
+    "\"peer\":\"192.0.2.1\",\"remote\":\"198.18.1.0/24\",\"localId\":\"home.example\","
+    "\"remoteId\":\"peer.example\",\"auth\":\"psk\",\"password\":\"%s\"}";
+  char fixture[65];
+  memset(fixture,'z',64); fixture[64]=0;
+  snprintf(response,sizeof(response),profile,"short");
+  struct json op=parsed(response);
+  assert(ike_prepare(&op,0,"router","/transaction")<0);
+  snprintf(response,sizeof(response),profile,fixture);
+  op=parsed(response);
+  assert(!ike_prepare(&op,0,"router","/transaction"));
+  assert(!ike_apply("router","/transaction",false));
+  assert(ike_read("router",response,sizeof(response))>0);
+  assert(!strstr(response,fixture)&&strstr(response,"\"hasKey\":true"));
+  assert(settings_read_file(IKE_CONF "/swanctl.conf",response,sizeof(response))>0);
+  assert(strstr(response,"if_id_out = 167")&&strstr(response,"local_ts = 198.18.0.0/24"));
+  assert(!strstr(response,fixture));
+  assert(!ike_apply("router","/transaction",true));
+  assert(ike_read("router",response,sizeof(response))>0 && strstr(response,"\"enabled\":false"));
+  snprintf(response,sizeof(response),profile,fixture);
+  char *net=strstr(response,"198.18.1.0");
+  assert(net); net[7]='0';
+  op=parsed(response);
+  assert(ike_prepare(&op,0,"router","/transaction")<0);
+
   puts(root);
   return 0;
 }

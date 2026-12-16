@@ -28,6 +28,19 @@ int main(void) {
   file("/etc/router-mgmt/tailscale-prefs.json",getenv("TEST_ADVERTISE_EXIT") ?
        "{\"WantRunning\":true,\"AdvertiseRoutes\":[\"198.18.0.0/24\",\"0.0.0.0/0\",\"::/0\"]}" :
        "{\"WantRunning\":true,\"AdvertiseRoutes\":[\"198.18.0.0/24\"]}");
+  if (getenv("TEST_IPSEC"))
+    file(RUNTIME "/mgmtd/ipsec.json",
+         "{\"enabled\":true,\"inbound\":false,\"responder\":true,\"peer\":\"192.0.2.1\","
+         "\"remote\":\"198.18.1.0/24\",\"localId\":\"home.example\",\"remoteId\":\"peer.example\","
+         "\"auth\":\"pubkey\",\"password\":\"\"}");
+  if (getenv("TEST_RESERVATION")) {
+    file(RUNTIME "/mgmtd/policy.json",
+         "{\"devices\":[{\"mac\":\"02:00:00:00:00:01\",\"ip\":\"198.18.0.100\","
+         "\"zone\":\"home\",\"blocked\":false,\"reserved\":true,\"via\":\"direct\","
+         "\"mode\":\"all\",\"failClosed\":false,\"exitNode\":\"\",\"rules\":[]}],\"forwards\":[]}");
+    assert(!policy_reconcile());
+    return 0;
+  }
   file(RUNTIME "/mgmtd/policy.json",
        "{\"devices\":[{\"mac\":\"02:00:00:00:00:01\",\"ip\":\"198.18.0.100\","
        "\"zone\":\"home\",\"blocked\":false,\"reserved\":false,\"via\":\"wg-ui0\","

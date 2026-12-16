@@ -32,3 +32,17 @@ assert.equal(address(port,bridge,[peer]),peer.ip);
 assert.equal(address(port,bridge,[peer,{...peer,ip:'192.0.2.42'}]),'2 clients');
 assert.equal(address({...port,id:'wan',ipv4_address:'198.51.100.2'},bridge,[peer]),'198.51.100.2');
 console.log('PASS bridge address excluded, only current clients attributed to live ports');
+
+const board=vm.runInContext('Telemetry.view()',context);
+assert(board.indexOf('id="tl-aux-clock"')>board.indexOf('id="tl-vpes"'));
+assert(board.indexOf('id="tl-aux-load"')<board.indexOf('id="tl-memory-summary"'));
+for(const [enabled,load,expected] of [[true,18.6,18.6],[true,0,0],[false,18,null],[true,-1,null],[true,null,null]]){
+ context.auxiliary={enabled,clockMHz:800,utilizationPct:load};
+ const cpu=vm.runInContext(`Telemetry.reset();
+   Telemetry.push({schema:'phoebus.telemetry.v1',timestamp:new Date().toISOString(),
+    boottime:200,rlx5281:auxiliary,cpu:{vpes:[0,2,4,6]}});
+   Telemetry.read()`,context);
+ assert.equal(cpu.rlx5281.utilizationPct,expected);
+ assert.equal(cpu.cpu.vpes.length,4);
+}
+console.log('PASS Traffic shows auxiliary telemetry above Memory and keeps it separate from VPEs');

@@ -15,6 +15,8 @@ enum APRO_CLKS {
 static struct clk_onecell_data clk_data;
 static struct clk *clks[APRO_CLK_MAX] = { 0 };
 
+extern uint32_t pll_ocp_freq_mhz(void);
+
 uint32_t __attribute__ ((weak))
     pll_ocp_freq_mhz(void)
 {
@@ -46,7 +48,6 @@ static unsigned int pll_sys_LX_freq_mhz(void)
 }
 
 
-extern uint32_t pll_ocp_freq_mhz(void);
 
 /* Runtime CPU rate changes use the invariant LX timer profile. */
 #if IS_ENABLED(CONFIG_REALTEK_OTTO_TIMER)
@@ -62,45 +63,75 @@ static unsigned long ocp_recalc_rate(struct clk_hw *hw, unsigned long parent)
 	return (unsigned long)pll_ocp_freq_mhz() * 1000000UL;
 }
 
+static int ocp_rate_allowed(unsigned long rate)
+{
+	return rate == 900000000 || rate == 1200000000 ||
+	       rate == 1400000000 || rate == 1600000000;
+}
+
 static int ocp_determine_rate(struct clk_hw *hw, struct clk_rate_request *req)
 {
-	unsigned long rate = req->rate;
-
-	if (rate < req->min_rate || rate > req->max_rate)
+	if (req->rate < req->min_rate || req->rate > req->max_rate)
 		return -EINVAL;
-	if (rate == 900000000 || rate == 1200000000 || rate == 1400000000)
-		return 0;
-	return -EINVAL;
+	return ocp_rate_allowed(req->rate) ? 0 : -EINVAL;
+}
+
+/* The PLL control word also contains the independent OCP1 selector. */
+static int ocp_select(u32 selector)
+{
+	unsigned long flags;
+	u32 value;
+	int ret = 0;
+
+	raw_spin_lock_irqsave(&ocp_rate_lock, flags);
+	value = __raw_readl((void *)0xb8000200);
+	value = (value & ~0x003f0000U) | (selector << 16);
+	__raw_writel(value, (void *)0xb8000200);
+	wmb();
+	if (((__raw_readl((void *)0xb8000200) >> 16) & 0x3f) != selector)
+		ret = -EIO;
+	raw_spin_unlock_irqrestore(&ocp_rate_lock, flags);
+	return ret;
 }
 
 static int ocp_set_rate(struct clk_hw *hw, unsigned long rate, unsigned long parent)
 {
-	unsigned long flags;
-	u32 old, value, selector;
-	int ret = 0;
+	u32 start, next, target;
 
 	if (!rtl9607c_lx_timing_ready())
 		return -EBUSY;
-	if (rate != 900000000 && rate != 1200000000 && rate != 1400000000)
+	if (!ocp_rate_allowed(rate))
 		return -EINVAL;
-	/* Validated encoding requires unity CPU and CMU dividers. */
 	if ((__raw_readl((void *)0xb800020c) & BIT(18)) ||
 	    (__raw_readl((void *)0xb8000380) & 3))
 		return -EOPNOTSUPP;
-	selector = (rate / 50000000 - 2) << 16;
-	raw_spin_lock_irqsave(&ocp_rate_lock, flags);
-	old = __raw_readl((void *)0xb8000200);
-	value = (old & ~0x003f0000U) | selector;
-	__raw_writel(value, (void *)0xb8000200);
-	wmb();
-	if ((__raw_readl((void *)0xb8000200) & 0x003f0000U) != selector) {
-		__raw_writel((__raw_readl((void *)0xb8000200) & ~0x003f0000U) |
-			     (old & 0x003f0000U), (void *)0xb8000200);
-		wmb();
-		ret = -EIO;
+
+	start = (__raw_readl((void *)0xb8000200) >> 16) & 0x3f;
+	target = rate / 50000000 - 2;
+	next = start;
+	/* Super Boost was tested in 100 MHz steps. CCF serializes rate
+	 * changes under the prepare mutex. Sleep outside the register lock.
+	 * Intermediate rates are not selectable operating points.
+	 */
+	while (next != target) {
+		if (target == 30 && next < 28)
+			next += 2;
+		else if (start == 30 && next > target + 2)
+			next -= 2;
+		else
+			next = target;
+		if (ocp_select(next)) {
+			ocp_select(start);
+			return -EIO;
+		}
+		if (next != target) {
+			if (target > start)
+				usleep_range(35000, 36000);
+			else
+				usleep_range(5000, 6000);
+		}
 	}
-	raw_spin_unlock_irqrestore(&ocp_rate_lock, flags);
-	return ret;
+	return 0;
 }
 
 static const struct clk_ops ocp_ops = {

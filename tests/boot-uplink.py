@@ -8,7 +8,7 @@ with tempfile.TemporaryDirectory() as directory:
  for d in ['etc/s6/scripts','run/router-mgmt','usr/sbin','bin']:(root/d).mkdir(parents=True,exist_ok=True)
  (root/'etc/persistent-config-required').touch()
  for name in ['mgmtd','config-store']:
-  p=root/'usr/sbin'/name;p.write_text('#!/bin/sh\necho '+name+' "$@" >> "$BOOT_CALLS"\nif [ "${FAIL_RESTORE:-}" = 1 ] && [ "$*" = --restore-config ]; then exit 7; fi\n');p.chmod(0o755)
+  p=root/'usr/sbin'/name;p.write_text('#!/bin/sh\necho '+name+' "$@" >> "$BOOT_CALLS"\nif [ "${FAIL_PREP:-}" = 1 ] && [ "$1" = --prepare-radios ]; then exit 6; fi\nif [ "${FAIL_RESTORE:-}" = 1 ] && [ "$1" = --restore-config ]; then exit 7; fi\n');p.chmod(0o755)
  p=root/'bin/s6-rc';p.write_text('#!/bin/sh\nfor last; do :; done\necho s6 "$*" >> "$BOOT_CALLS"\n');p.chmod(0o755)
  (root/'etc/s6/scripts/wan-boot-guard').write_text('echo guard >> "$BOOT_CALLS"\n')
  marker=root/'marker';marker.write_text('#!/bin/sh\n:\n');marker.chmod(0o755)
@@ -24,7 +24,10 @@ with tempfile.TemporaryDirectory() as directory:
  subprocess.run(['sh',str(path)],env=dict(os.environ,BOOT_CALLS=str(log),PATH=str(root/'bin')+os.pathsep+os.environ['PATH']),check=True)
  calls=log.read_text().splitlines()
  phases=[line.split(' change ',1)[-1] if line.startswith('s6 ') else line for line in calls]
- assert phases==['syslogd klogd','network','mgmtd --restore-uplink','guard','wan ethernet logging','config-store --start-uplink','nat','mgmtd --restore-config','config-store --forwarding-ready','mgmtd --network-ready','config-store --wan-dhcp','wan-exec --wait-ready dhcp','timeout 3 nslookup -type=A example.com 127.0.0.1'],phases
+ assert phases.count('mgmtd --prepare-radios')==1
+ assert phases.index('mgmtd --restore-uplink') < phases.index('mgmtd --prepare-radios') < phases.index('mgmtd --restore-config --radios-prepared')
+ phases.remove('mgmtd --prepare-radios')
+ assert phases==['syslogd klogd','network','mgmtd --restore-uplink','guard','wan ethernet logging','config-store --start-uplink','nat','mgmtd --restore-config --radios-prepared','config-store --forwarding-ready','mgmtd --network-ready','config-store --wan-dhcp','wan-exec --wait-ready dhcp','timeout 3 nslookup -type=A example.com 127.0.0.1'],phases
  assert (root/'run/router-mgmt/config-restored').is_file()
  assert not (root/'run/router-mgmt/boot-replay').exists()
  for failure in ('wan-exec','timeout'):
@@ -32,6 +35,12 @@ with tempfile.TemporaryDirectory() as directory:
   subprocess.run(['sh',str(path)],env=dict(os.environ,BOOT_CALLS=str(log),PATH=str(root/'bin')+os.pathsep+os.environ['PATH'],FAIL_GATE=failure),check=True)
   assert ('timeout 3 nslookup' in log.read_text())==(failure=='timeout')
   assert (root/'run/router-mgmt/config-restored').is_file()
+ # An unsuccessful early probe must revalidate synchronously, never
+ # authorize the use of a partial candidate.
+ log.unlink()
+ subprocess.run(['sh',str(path)],env=dict(os.environ,BOOT_CALLS=str(log),PATH=str(root/'bin')+os.pathsep+os.environ['PATH'],FAIL_PREP='1'),check=True)
+ assert 'mgmtd --restore-config' in log.read_text().splitlines()
+ assert '--radios-prepared' not in log.read_text()
  # Later policy failure must retain the forwarding barrier and report its phase.
  (root/'run/router-mgmt/config-restored').unlink()
  log.unlink()

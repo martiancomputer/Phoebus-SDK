@@ -1,0 +1,25 @@
+#!/bin/sh
+# Private fixed-name XFRM interface. Never replace an administrator's route.
+set -eu
+ip=/usr/sbin/ip-full
+marker=/run/ipsec/link-owned
+case "$1" in
+ down)
+    if test -f "$marker"; then
+        if test -d /sys/class/net/ipsec0; then
+            "$ip" link delete ipsec0 type xfrm
+        fi
+        rm "$marker"
+    fi
+    ;;
+ up)
+    case "$2" in ''|*[!0-9./]*) exit 1;; esac
+    "$ip" link add ipsec0 type xfrm if_id 167
+    trap '"$ip" link delete ipsec0 type xfrm' EXIT
+    : > "$marker"
+    "$ip" link set ipsec0 mtu 1400 up
+    "$ip" route add "$2" dev ipsec0
+    trap - EXIT
+    ;;
+ *) exit 2;;
+esac

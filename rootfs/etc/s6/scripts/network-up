@@ -16,6 +16,30 @@ LAN_MASK=24
 
 ip link set lo up 2>/dev/null
 
+# Both hostapd instances may otherwise race the first country change.
+# Request the common saved country early. Keep hostapd's own regulatory
+# validation, channel refresh, coexistence scan and timeout in all cases.
+boot_country() {
+ set -- /etc/hostapd.conf /etc/hostapd-2g.conf
+ for extra in /etc/hostapd-iot?.conf /etc/hostapd-guest?.conf; do
+  [ ! -e "$extra" ] || set -- "$@" "$extra"
+ done
+ for conf do [ -f "$conf" ] && [ ! -L "$conf" ] || return 1; done
+ country=$(LC_ALL=C awk -F= '
+  /^country_code=/ {
+   if (NF != 2 || $2 !~ /^[A-Z][A-Z]$/ || seen[FILENAME]++ || (cc && cc != $2)) exit 1
+   cc=$2; count++
+  }
+  END { if (count != ARGC-1) exit 1; print cc }
+ ' "$@") || return 1
+ case "$country" in [A-Z][A-Z]) /usr/sbin/iw reg set "$country" ;; *) return 1 ;; esac
+}
+if boot_country; then
+ /usr/libexec/boot-mark country-requested
+else
+ echo 'network: leaving regulatory selection to hostapd' >&2
+fi
+
 # Match the measured stock Linux conntrack capacity and idle timeouts before
 # FC or data interfaces are enabled. Upstream's five-day established timeout
 # retains abandoned TCP sessions much longer than this board's stock policy.

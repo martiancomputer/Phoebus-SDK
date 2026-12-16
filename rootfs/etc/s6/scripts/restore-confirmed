@@ -7,6 +7,11 @@ if [ -e /etc/persistent-config-required ]; then
  s6-rc -l /run/s6-rc/live -u change network
  /usr/libexec/boot-mark network-ready
  /usr/sbin/mgmtd --restore-uplink
+ # Read and validate the two independent PHYs while s6 opens Ethernet
+ # and installs the baseline. The helper writes only private RAM candidates.
+ /usr/sbin/mgmtd --prepare-radios &
+ radios=$!
+ trap 'wait "$radios" || :' EXIT
  # Keep WAN management and all forwarding closed while the rest is replayed.
  /bin/sh /etc/s6/scripts/wan-boot-guard
  # DHCP opens its selected port while the other wired ports open in parallel.
@@ -17,8 +22,15 @@ if [ -e /etc/persistent-config-required ]; then
  /usr/libexec/boot-mark uplink-launched
  : > /run/router-mgmt/boot-replay
  s6-rc -l /run/s6-rc/live -u change nat
+ set --
+ if wait "$radios"; then
+  set -- --radios-prepared
+ else
+  echo 'boot: early radio preparation failed; revalidate after network startup' >&2
+ fi
+ trap - EXIT
  /usr/libexec/boot-mark policy-restore-start
- if /usr/sbin/mgmtd --restore-config; then
+ if /usr/sbin/mgmtd --restore-config "$@"; then
   :
  else
   rc=$?

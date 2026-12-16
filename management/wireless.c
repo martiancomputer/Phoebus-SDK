@@ -15,6 +15,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/ioctl.h>
 #include <sys/file.h>
 #include <sys/socket.h>
@@ -591,8 +592,6 @@ static int ensure_virtual(unsigned zone, unsigned band) {
     if (execute(create))
       return -1;
   }
-  if (link_up(bss_interfaces[zone][band], false))
-    return -1;
   char source[64], path[96];
   snprintf(path, sizeof(path), "/sys/class/net/%s/address",
            root_interfaces[band]);
@@ -610,6 +609,18 @@ static int ensure_virtual(unsigned zone, unsigned band) {
   char mac[18];
   snprintf(mac, sizeof(mac), "%02x:%02x:%02x:%02x:%02x:%02x", octets[0],
            octets[1], octets[2], octets[3], octets[4], octets[5]);
+  /* Wi-Fi replay can revisit a VAP just created during radio replay.
+   * Preserve it only when its address matches the derived BSSID. The
+   * caller still verifies the bridge and client isolation. */
+  if (mgmt_boot_restore) {
+    snprintf(path, sizeof(path), "/sys/class/net/%s/address", bss_interfaces[zone][band]);
+    char actual[64];
+    if (read_small(path, actual, sizeof(actual)) > 0) {
+      actual[strcspn(actual, "\r\n")] = 0;
+      if (!strcasecmp(mac, actual)) return 0;
+    }
+  }
+  if (link_up(bss_interfaces[zone][band], false)) return -1;
   const char *const set[] = {
       "/usr/sbin/ip-full",        "link",    "set", "dev",
       bss_interfaces[zone][band], "address", mac,   NULL};
@@ -1359,9 +1370,22 @@ static int radio_apply_locked(const char *target, const char *directory,
     if (radio_feature((unsigned)band,i,&desired,true)) return -1;
   }
   if (enabled) {
+    /* During cold replay the root is already down. Select AP mode and
+     * attach its bridge before the first open. Otherwise bss_bridge()
+     * immediately closes a just-initialized device. Drivers that need
+     * an open before changing mode retain the original sequence. */
+    unsigned first = 0;
+    if (mgmt_boot_restore) {
+      struct wifi_config home;
+      if (load_wifi(0, &home)) return -1;
+      if (!home.enabled || !home.band[band] ||
+          !bss_bridge(0, (unsigned)band, home.isolate))
+        first = 1;
+      explicit_bzero(&home, sizeof(home));
+    }
     if (link_up(root_interfaces[band], true))
       result = -1;
-    for (unsigned zone = 0; zone < 3; zone++) {
+    for (unsigned zone = first; zone < 3; zone++) {
       struct wifi_config wifi;
       if (load_wifi(zone, &wifi)) {
         result = -1;
@@ -1641,7 +1665,7 @@ static int zone_prepare(const struct json *j, int params, const char *target,
   buffer_printf(
       &b,
       "start %s\nend %s\ninterface %s\nlease_file "
-      "/var/lib/misc/udhcpd%s%s.leases\noption subnet %s\noption router "
+      "/var/lib/misc/udhcpd%s%s.leases\nnotify_file /usr/sbin/gpio-lease-notify\noption subnet %s\noption router "
       "%s\noption dns %s\noption lease 86400\nmax_leases 256\n",
       value.first, value.last, bridges[zone], zone ? "-" : "",
       zone ? target : "", masktext, value.gateway, value.gateway);
@@ -1650,8 +1674,23 @@ static int zone_prepare(const struct json *j, int params, const char *target,
     for (char *line = previous; *line;) {
       char *end = strchr(line, '\n');
       size_t length = end ? (size_t)(end - line) : strlen(line);
-      if (length > 12 && !memcmp(line, "static_lease", 12))
+      if (end) *end = '\0';
+      char keyword[32];
+      if (sscanf(line, "%31s", keyword) == 1 && !strcasecmp(keyword, "static_lease")) {
+        char ip[16];
+        struct in_addr address, gateway;
+        if (sscanf(line, "%*s %*s %15s", ip) != 1 ||
+            inet_pton(AF_INET, ip, &address) != 1 ||
+            inet_pton(AF_INET, value.gateway, &gateway) != 1) return -1;
+        uint32_t net = gateway.s_addr & mask.s_addr;
+        if ((address.s_addr & mask.s_addr) != net || address.s_addr == net ||
+            address.s_addr == (net | ~mask.s_addr) || address.s_addr == gateway.s_addr) {
+          const char reason[] = "reservation_outside_zone";
+          settings_put(directory, "adapter-failure", reason, sizeof(reason)-1, 0600);
+          return -1;
+        }
         buffer_printf(&b, "%.*s\n", (int)length, line);
+      }
       if (!end)
         break;
       line = end + 1;

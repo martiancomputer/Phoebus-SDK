@@ -9,7 +9,7 @@ const sampleNote='Server observation';
 const persistentMode=()=>window.management.state?.persistent_storage===true;
 const ZONE_ORDER=['home','iot','guest'];
 const ZONE_COLOR={home:'teal',iot:'yellow',guest:'cyan'};
-const model={"zones":{"home":{"name":"Home","vlan":"n/a","subnet":"n/a","gateway":"","dhcpStart":"","dhcpEnd":"","enabled":false,"ssid2":"unavailable","ssid5":"unavailable","band2":false,"band5":false,"security":"unknown","passConfigured":false,"clientIsolation":false,"internet":"unavailable","defaultOutbound":"unavailable"},"iot":{"name":"IoT","vlan":"n/a","subnet":"n/a","gateway":"","dhcpStart":"","dhcpEnd":"","enabled":false,"ssid2":"unavailable","ssid5":"unavailable","band2":false,"band5":false,"security":"unknown","passConfigured":false,"clientIsolation":false,"internet":"unavailable","defaultOutbound":"unavailable"},"guest":{"name":"Guest","vlan":"n/a","subnet":"n/a","gateway":"","dhcpStart":"","dhcpEnd":"","enabled":false,"ssid2":"unavailable","ssid5":"unavailable","band2":false,"band5":false,"security":"unknown","passConfigured":false,"clientIsolation":false,"internet":"unavailable","defaultOutbound":"unavailable"}},"clients":[],"rules":[],"forwards":[],"routes":[],"network":{"wanMode":"dhcp","wanVlan":"","wanAddress":"","wanGateway":"","wanMtu":1500,"dns1":"","dns2":"","forceIoTDns":false,"forceGuestDns":false,"ipv6":false,"ipv6Mode":"unknown","ra":false},"radios":{"r24":{"enabled":false,"channel":"unknown","width":"unknown","power":"unknown","bssid":"unavailable","clients":"n/a"},"r5":{"enabled":false,"channel":"unknown","width":"unknown","power":"unknown","bssid":"unavailable","clients":"n/a"}},"wireguard":{"enabled":false,"port":51820,"address":"","peers":[],"profiles":[]},"deviceRoutes":{},"tailscale":{"enabled":false,"connected":false,"node":"unavailable","tailnet":"unavailable","advertiseHome":false,"acceptRoutes":false,"exitNode":"","allowLanAccess":false,"peers":[]},"sqm":{"enabled":false,"algorithm":"cake","interface":"eth0.8","down":"","up":"","natAware":false},"administration":{"hostname":"","sshMode":"unmanaged","webshellEnabled":false,"ledMode":"normal","buttonMode":"disabled","ntp":false,"ntpHost":"","timezone":"unknown","managementLanOnly":true},"services":[],"sshLeases":[]};
+const model={zones:Object.fromEntries(ZONE_ORDER.map((k,i)=>[k,{name:['Home','IoT','Guest'][i],...{"vlan":"n/a","subnet":"n/a","gateway":"","dhcpStart":"","dhcpEnd":"","enabled":false,"ssid2":"unavailable","ssid5":"unavailable","band2":false,"band5":false,"security":"unknown","passConfigured":false,"clientIsolation":false,"internet":"unavailable","defaultOutbound":"unavailable"}}])),radios:Object.fromEntries(['r24','r5'].map(k=>[k,{"enabled":false,"channel":"unknown","width":"unknown","power":"unknown","bssid":"unavailable","clients":"n/a"}])),"clients":[],"rules":[],"forwards":[],"routes":[],"network":{"wanMode":"dhcp","wanVlan":"","wanAddress":"","wanGateway":"","wanMtu":1500,"dns1":"","dns2":"","forceIoTDns":false,"forceGuestDns":false,"ipv6":false,"ipv6Mode":"unknown","ra":false},"wireguard":{"enabled":false,"port":51820,"address":"","peers":[],"profiles":[]},"deviceRoutes":{},"tailscale":{"enabled":false,"connected":false,"node":"unavailable","tailnet":"unavailable","advertiseHome":false,"acceptRoutes":false,"exitNode":"","allowLanAccess":false,"peers":[]},"sqm":{"enabled":false,"algorithm":"cake","interface":"eth0.8","down":"","up":"","natAware":false},"administration":{"hostname":"","sshMode":"unmanaged","webshellEnabled":false,"ledMode":"normal","buttonMode":"disabled","ntp":false,"ntpHost":"","timezone":"unknown","managementLanOnly":true},"services":[],"sshLeases":[]};
 let page='dashboard';
 let inlineDirty=false;
 let sub={network:'zones',administration:'access',diagnostics:'tools'};
@@ -20,7 +20,7 @@ let nextId=600,pending=null,confirming=null,globalModal=false;
 let diagnosticOutput='Select a tool and target. Output appears here after the bounded diagnostic completes.';
 const tabs=[['dashboard','d','Dashboard','System monitor'],['wifi','w','Wi-Fi','Wi-Fi zones'],['devices','c','Devices','Clients and rules'],['network','n','Network','Advanced network'],['administration','a','Administration','SSH, WebShell, services'],['diagnostics','x','Diagnostics','Tools and logs']];
 const subtabs={
- network:[['zones','Zones / VLANs'],['wan','WAN / LAN'],['dns','DHCP / DNS'],['adguard','AdGuard Home'],['firewall','Firewall / NAT'],['policies','Device Rules'],['wireless','Radio Advanced'],['routing','Routes / IPv6'],['wireguard','WireGuard'],['tailscale','Tailscale'],['sqm','Traffic / SQM'],['performance','Performance'],['hardware','Switch / rtk_fc']],
+ network:[['zones','Zones / VLANs'],['wan','WAN / LAN'],['dns','DHCP / DNS'],['adguard','AdGuard Home'],['firewall','Firewall / NAT'],['policies','Device Rules'],['wireless','Radio Advanced'],['routing','Routes / IPv6'],['wireguard','WireGuard'],['ipsec','IPsec'],['tailscale','Tailscale'],['sqm','Traffic / SQM'],['performance','Performance'],['hardware','Switch / rtk_fc']],
  administration:[['access','Access / SSH'],['shell','WebShell'],['services','Services'],['leds','GPIO / LEDs'],['system','System / Backup']],
  diagnostics:[['tools','Tools'],['logs','Logs']]
 };
@@ -33,7 +33,7 @@ const options=(items,selected)=>items.map(x=>`<option value="${esc(x[0])}" ${Str
 const inp=(key,label,value='',type='text',attrs='',id=key)=>`<div class="form-row"><label for="${esc(id)}">${esc(label)}</label><input id="${esc(id)}" class="tui-input" name="${esc(key)}" type="${type}" value="${esc(value)}" ${attrs}></div>`;
 const sel=(key,label,items,value,id=key)=>`<div class="form-row"><label for="${esc(id)}">${esc(label)}</label><select id="${esc(id)}" class="tui-select" name="${esc(key)}">${options(items,value)}</select></div>`;
 const chk=(key,label,value,id=key)=>`<div class="form-row"><label for="${esc(id)}">${esc(label)}</label><input id="${esc(id)}" class="tui-check" name="${esc(key)}" type="checkbox" ${value?'checked':''}></div>`;
-const form=(id,html,label='Review change')=>`<form class="tui-form" data-form="${esc(id)}">${html}<div class="form-actions"><button class="tui-btn primary" type="submit">${esc(label)} →</button></div></form>`;
+const form=(id,html,label='Review change',actions='')=>`<form class="tui-form" data-form="${esc(id)}">${html}<div class="form-actions">${actions}<button class="tui-btn primary" type="submit">${esc(label)} →</button></div></form>`;
 function header(){const nav=document.querySelector('.navline');nav.innerHTML=tabs.map(([id,key,label])=>`<button data-ui-nav="${id}" class="nav-link${id===page?' active':''}" aria-current="${id===page?'page':'false'}"><span class="navkey">${key}</span> ${label}</button>`).join('')+'<span class="nav-status">[ <span id="pageName" class="teal">'+page.toUpperCase()+'</span> ]</span>';}
 function submenu(which){return `<div class="sub-picker"><label for="subSectionPicker">SECTION</label><select id="subSectionPicker" class="tui-select" data-subpicker="${esc(which)}" aria-label="${esc(which)} subsection">${options(subtabs[which],sub[which])}</select></div><div class="section-tabs" role="tablist" aria-label="${esc(which)} subsections">${subtabs[which].map(([id,name])=>`<button type="button" role="tab" aria-selected="${id===sub[which]}" class="section-tab ${id===sub[which]?'active':''}" data-sub="${which}:${id}">${esc(name)}</button>`).join('')}</div>`;}
 function setPage(id){if(!tabs.find(t=>t[0]===id))return;inlineDirty=false;navigationRevision++;page=id;for(const [component,target] of pageConfigs()){const cached=configurations.get(configKey(component,target));if(cached)hydrateConfig(component,target,cached.config);}document.getElementById('dashboardView').hidden=id!=='dashboard';$('adminPage').hidden=id==='dashboard';if(id==='dashboard')window.dispatchEvent(new Event('router:dashboard'));header();if(id!=='dashboard')render();$('adminPage').scrollTop=0;closeModal();loadConfigs();window.dispatchEvent(new CustomEvent('router:navigation',{detail:{page,sub:{...sub}}}));}
@@ -74,12 +74,13 @@ ${frame('Network policy','Configured access','span-8 medium',policyOverview())}
 ${frame('wireless configuration','Radio status','span-4 medium',`${kv('Enabled BSS configurations',String(ZONE_ORDER.reduce((n,z)=>n+(model.zones[z].enabled?Number(model.zones[z].band2)+Number(model.zones[z].band5):0),0)))}${kv('Radios','2.4 GHz + 5 GHz')}${kv('Security','WPA2 / WPA3 only')}${kv('WPS',`<span class="teal">Absent</span>`)}${kv('Isolation','VLAN + firewall, not SSID naming')}<div class="form-actions">${btn('Radio diagnostics','network-radio')}</div>`)}
 </div>`;}
 function wifiEditor(z){const x={...model.zones[z]},edit=window.management.state?.wifi_edit;if(z==='home'&&edit?.available&&!configurations.has(configKey('wifi',z))){x.ssid2=edit.ssid2;x.ssid5=edit.ssid5;}const revision=configurations.get(configKey('wifi',z))?.revision||edit?.revision||'';openModal('EDIT / '+x.name.toUpperCase()+' WI-FI',form('wifi:'+z,chk('enabled','Network enabled',x.enabled)+inp('ssid2','2.4 GHz SSID',x.ssid2,'text','required maxlength="32"')+chk('band2','Enable 2.4 GHz BSS',x.band2)+inp('ssid5','5 GHz SSID',x.ssid5,'text','required maxlength="32"')+chk('band5','Enable 5 GHz BSS',x.band5)+sel('security','Encryption',[['wpa3','WPA3-SAE'],['mixed','WPA2/WPA3 transition'],['wpa2','WPA2-AES']],x.security)+(z==='guest'?'':chk('clientIsolation','Isolate clients within SSID',x.clientIsolation))+inp('newPassword','New passphrase (optional)','','password','minlength="8" maxlength="63" autocomplete="new-password" placeholder="Leave blank to keep existing"')+`<div class="review-warning">VLAN ${x.vlan} / ${esc(x.subnet)} is managed under Network. It cannot be disabled by renaming this SSID.</div>`,'Review Wi-Fi change').replace('<form ', '<form data-revision="'+esc(revision)+'" '));}
-function filteredDevices(){return model.clients.filter(c=>(deviceZone==='history'?c.current===false:c.current!==false&&(deviceZone==='all'||c.zone===deviceZone))&&[c.name,c.ip,c.mac,c.medium].join(' ').toLowerCase().includes(deviceSearch.toLowerCase()));}
-function devicesPage(){if(!model.clients.length)return `<div class="admin-grid">${frame('device inventory','server observation','span-12 tall','<p class="cmd-note">No readable DHCP leases. Devices are not inferred from demonstration data.</p>')}</div>`;const visibleClients=filteredDevices();const rows=visibleClients.map(c=>`<tr class="${currentDevice===c.id?'sel':''}"><td><button class="table-link" data-act="select-device" data-id="${esc(c.id)}">${esc(c.name)}</button><small class="dim"> ${esc(c.mac)}</small></td><td>${zoneBadge(c.zone)}</td><td class="cyan">${esc(c.ip)}</td><td>${esc(c.medium)}</td><td>${pill(c.status==='online'?'on':'off',c.status)}</td><td>${btn('Inspect','select-device',c.id)}</td></tr>`).join('');const c=visibleClients.find(x=>x.id===currentDevice)||visibleClients[0];const rules=model.rules.filter(r=>r.device===c?.id);const inventory=frame('device inventory',`${model.clients.filter(c=>c.current!==false).length} current · ${model.clients.filter(c=>c.current===false).length} cached identities`,'span-12 tall',`<div class="log-controls"><input class="tui-input" id="deviceSearch" placeholder="Search MAC, IP, hostname" value="${esc(deviceSearch)}"><select class="tui-select" id="deviceZone">${options([['all','All active networks'],['home','Home'],['iot','IoT'],['guest','Guest'],['history','Saved / cached identities']],deviceZone)}</select></div><div class="table-wrap"><table class="data-table"><thead><tr><th>DEVICE</th><th>ZONE</th><th>IPv4</th><th>CONNECTION</th><th>STATE</th><th>DETAILS</th></tr></thead><tbody>${rows||'<tr><td colspan="6" class="dim">No matching devices</td></tr>'}</tbody></table></div>`);if(!c)return `<div class="admin-grid">${inventory}</div>`;return `<div class="admin-grid">${inventory}
-${frame('selected / '+c.name,zoneBadge(c.zone),'span-6 tall',`${kv('IPv4',esc(c.ip))}${kv('MAC',esc(c.mac))}${kv('Medium',esc(c.medium))}${kv('Signal',esc(c.signal||'n/a'))}${kv('RX / TX',esc(c.rx)+' / '+esc(c.tx))}${kv('Reservation',configurations.has(configKey('reserve',c.mac))?(c.reserved?'Reserved':'Dynamic address'):'Reading configuration')}${kv('Traffic state',c.current===true?'Connected':c.current===false?'Cached identity':'No active link observation')}<div class="form-actions">${btn(c.blocked?'Unblock':'Block device','client-block',c.id,c.blocked?'':'negative')}${btn(c.reserved?'Remove reservation':'Reserve IP','client-reserve',c.id)}</div>`)}
+function observedIps(c){return [c.ip,c.alternateIp].filter(Boolean).join(' · ')}
+function filteredDevices(){return model.clients.filter(c=>(deviceZone==='history'?c.current===false:c.current!==false&&(deviceZone==='all'||c.zone===deviceZone))&&[c.name,c.ip,c.alternateIp,c.mac,c.medium].join(' ').toLowerCase().includes(deviceSearch.toLowerCase()));}
+function devicesPage(){if(!model.clients.length)return `<div class="admin-grid">${frame('device inventory','server observation','span-12 tall','<p class="cmd-note">No readable DHCP leases. Devices are not inferred from demonstration data.</p>')}</div>`;const visibleClients=filteredDevices();const selected=visibleClients.find(x=>x.id===currentDevice)||visibleClients[0];const rows=visibleClients.map(c=>`<tr class="${c===selected?'selected':''}" data-act="select-device" data-id="${esc(c.id)}"><td><button type="button" class="table-link" aria-pressed="${c===selected}">${esc(c.name)}</button><small class="dim"> ${esc(c.mac)}</small></td><td>${zoneBadge(c.zone)}</td><td class="cyan">${esc(observedIps(c))}</td><td>${esc(c.medium)}</td><td>${pill(c.status==='online'?'on':'off',c.status)}</td></tr>`).join('');const c=selected;const rules=model.rules.filter(r=>r.device===c?.id);const inventory=frame('device inventory',`${model.clients.filter(c=>c.current!==false).length} current · ${model.clients.filter(c=>c.current===false).length} cached identities`,'span-12 tall',`<div class="log-controls"><input class="tui-input" id="deviceSearch" placeholder="Search MAC, IP, hostname" value="${esc(deviceSearch)}"><select class="tui-select" id="deviceZone">${options([['all','All active networks'],['home','Home'],['iot','IoT'],['guest','Guest'],['history','Saved / cached identities']],deviceZone)}</select></div><div class="table-wrap"><table class="data-table"><thead><tr><th>DEVICE</th><th>ZONE</th><th>IPv4</th><th>CONNECTION</th><th>STATE</th></tr></thead><tbody>${rows||'<tr><td colspan="5" class="dim">No matching devices</td></tr>'}</tbody></table></div>`);if(!c)return `<div class="admin-grid">${inventory}</div>`;return `<div class="admin-grid">${inventory}
+${frame('selected / '+c.name,zoneBadge(c.zone),'span-6 tall',`${kv('IPv4',esc(observedIps(c)))}${kv('MAC',esc(c.mac))}${kv('Medium',esc(c.medium))}${kv('Signal',esc(c.signal||'n/a'))}${kv('RX / TX',esc(c.rx)+' / '+esc(c.tx))}${kv('Reservation',configurations.has(configKey('reserve',c.mac))?(c.reserved?esc(c.reservedIp)+([c.ip,c.alternateIp].includes(c.reservedIp)?'':' · differs from observed IP'):'Dynamic address'):'Reading configuration')}${kv('Traffic state',c.current===true?'Connected':c.current===false?'Cached identity':'No active link observation')}<div class="form-actions">${btn(c.blocked?'Unblock':'Block device','client-block',c.id,c.blocked?'':'negative')}${btn(c.reserved?'Edit reservation':'Reserve IP','client-reserve',c.id)}</div>`)}
 ${frame('device policy',`${rules.length} device-specific rules`,'span-6 tall',`${kv('Device block',configurations.has(configKey('deviceblock',c.mac))?(c.blocked?'Blocked':'No device block'):'Reading configuration')}${kv('Zone Internet',esc(zonePolicy(c.zone)))}${kv('Cross-zone access','Explicit client links only')}${kv('Custom rules',String(rules.length))}${kv('Domain matching','DNS-backed IP sets')}${kv('VPN egress',esc(routeName(c.id)))}<div class="form-actions">${btn('Edit inbound / outbound','device-policy',c.id)} ${btn('VPN routing','device-vpn',c.id)} ${btn('Rules engine','goto-rules',c.id)}</div>`)}</div>`;}
 function sectionPanel(content){return `<div class="page-stack">${content}</div>`;}
-function networkPage(){const top=submenu('network');const body={zones:zonesPage,wan:wanPage,dns:dnsPage,adguard:adguardPage,firewall:firewallPage,policies:policiesPage,wireless:radioPage,routing:routingPage,wireguard:wireguardPage,tailscale:tailscalePage,sqm:sqmPage,performance:performancePage,hardware:hardwarePage}[sub.network]();return top+body;}
+function networkPage(){const top=submenu('network');const body={zones:zonesPage,wan:wanPage,dns:dnsPage,adguard:adguardPage,firewall:firewallPage,policies:policiesPage,wireless:radioPage,routing:routingPage,wireguard:wireguardPage,ipsec:ipsecPage,tailscale:tailscalePage,sqm:sqmPage,performance:performancePage,hardware:hardwarePage}[sub.network]();return top+body;}
 function zonesPage(){return `<div class="admin-grid"> ${frame('LAN / physical ports','live netdev observations','span-6 tall',`${kv('Bridge',esc(window.management.snapshot?.interfaces?.find(x=>x.id==='lan')?.name||'unavailable'))}${kv('Home VLAN',esc(model.zones.home.vlan))}${kv('IoT VLAN',esc(model.zones.iot.vlan))}${kv('Guest VLAN',esc(model.zones.guest.vlan))}${portTable()}`)}${frame('segmentation / 802.1Q','native bridge and policy configuration','span-12 medium',`<div class="mini-zone-grid">${ZONE_ORDER.map(z=>{const x=model.zones[z];return `<div class="mini-zone zone-${z}"><div class="zone-heading"><strong>${esc(x.name)}</strong>${zoneBadge(z)}</div>${kv('VLAN',String(x.vlan))}${kv('Subnet',esc(x.subnet))}${kv('Gateway',esc(x.gateway))}${kv('Wi-Fi BSS',[x.enabled&&x.band2?'2.4 GHz':'',x.enabled&&x.band5?'5 GHz':''].filter(Boolean).join(' + ')||'disabled')}${btn('Edit network zone','edit-zone',z)}</div>`}).join('')}</div>`)}
 ${frame('Cross-zone policy','Reviewed exceptions','span-8 medium',policyOverview())}
 ${frame('security invariants','always-on policy','span-4 medium',`${kv('Home LAN server','protected by zone policy')}${kv('Restricted DNS','forced for IoT')}${kv('IoT default outbound',pill('warn','DENY'))}${kv('Guest default inbound',pill('off','DENY'))}${kv('Flow offload','restricted until verified')}${btn('Edit device policies','goto-rules','camera')}`)}</div>`;}
@@ -124,8 +125,20 @@ function wanPage(){
 
  ${frame('networking capabilities','Linux + vendor adapter','span-12 compact',`<div class="two-metrics">${stat('WAN interface',esc(wan),'observed interface')}${stat('Bridge',esc(bridge),'observed LAN bridge')}${stat('NAT','rtk_fc','offload must honor policy')}${stat('Rollback','System','confirmation settings')}</div>`)}</div>`;
 }
+async function editReservation(c){
+ if(!c)return;
+ const {config:r}=await readConfig('reserve',c.mac);
+ const ip=r.reserved?r.ip:c.ip,remove=r.reserved?btn('Remove reservation','unreserve',c.mac,'negative'):'';
+ openModal('DHCP / '+c.name,kv('MAC',esc(c.mac))+kv('Observed IPv4',esc(observedIps(c)))+
+ (r.customAddress?form('reserve:'+c.mac,inp('ip','Reserved IPv4',ip,'text','required maxlength="15" pattern="[0-9.]{7,15}"')+
+ '<p class="section-desc">Choose a free address in this subnet, inside or outside the pool. Renew DHCP on the device after confirming. Remove any manual address there.</p>','Review change',remove):
+ (r.reserved?kv('Reserved IPv4',esc(ip))+remove:btn('Reserve current IP','map-reserve',c.mac))));
+}
 function dnsPage(){const n=model.network;return `<div class="admin-grid">${frame('local resolver / upstreams','DNS resolution service','span-6 tall',form('dns',inp('dns1','Primary upstream',n.dns1,'text','placeholder=Automatic')+inp('dns2','Secondary upstream',n.dns2,'text','placeholder=Automatic')+chk('forceIoTDns','Force IoT DNS through router',n.forceIoTDns)+chk('forceGuestDns','Force Guest DNS through router',n.forceGuestDns))+'')}
 ${frame('per-zone DHCP',pill('on','three separate scopes'),'span-6 tall',ZONE_ORDER.map(z=>{const x=model.zones[z];return `<div class="strip"><div><strong>${esc(x.name)}</strong><small class="dim"> · VLAN ${x.vlan}</small><div class="mono-small">${esc(x.dhcpStart)} - ${esc(x.dhcpEnd)}</div></div>${btn('Edit scope','edit-zone',z)}</div>`}).join(''))}
+${frame('DHCP reservations','By device','span-12 medium',model.clients.length?
+ sel('leaseDevice','Device',model.clients.map(c=>[c.id,[c.name,c.ip,c.mac].join(' · ')]),currentDevice)+
+ '<div class="form-actions">'+btn('Set address','lease-edit')+'</div>':'No clients recorded')}
 ${frame('domain enforcement / limitations','DNS + IP rule enforcement','span-12 medium',`<div class="flow-steps"><div>Client identity + VLAN</div><span>→</span><div>Allowed domain lookup</div><span>→</span><div>TTL-bound address set</div><span>→</span><div>Outbound IP/port filter</div></div><p class="section-desc">Domain rules use DNS and IP sets, not URL paths.</p>${btn('Configure device destinations','goto-rules','camera')}`)}</div>`;}
 function firewallPage(){return `<div class="admin-grid">${frame('forwarding policy','stateful / deny by default','span-6 tall',`${kv('WAN → LAN',pill('off','DROP'))}${kv('IoT → Home',pill('off','DROP'))}${kv('Guest → Home',pill('off','DROP'))}${kv('Guest → IoT',pill('off','DROP'))}${kv('IoT → WAN',pill('warn','per-device allowlist'))}${kv('Established replies',pill('on','only allowed connections'))}`)}
 ${frame('conntrack / flow acceleration','live kernel counters','span-6 tall',`<div class="two-metrics">${stat('Conntrack',esc((window.management.state?.conntrack?.count??'n/a')+' / '+(window.management.state?.conntrack?.maximum??'n/a')),'kernel table')}${stat('Capacity',esc(window.management.state?.conntrack?.maximum??'n/a'),'configured maximum')}${stat('rtk_fc',esc(window.management.state?.offload?.mode??'n/a'),'current acceleration mode')}${stat('Hardware flows',observed(window.management.state?.flow_counters?.hardware_flows),'Driver counter')}</div>`)}
@@ -239,6 +252,16 @@ function wgSubnet(address){
  const network=host&(-1<<(32-Number(bits)));
  return [24,16,8,0].map(n=>(network>>>n)&255).join('.')+'/'+bits;
 }
+function ipsecPage(){
+ const x=configurations.get('ipsec/router')?.config||{};
+ return '<div class="admin-grid">'+frame('Site to site / IKEv2',esc(x.status),'span-8 tall',form('ipsec',
+ chk('enabled','Enable IPsec',x.enabled)+inp('peer','Peer IPv4',x.peer)+inp('remote','Remote subnet / CIDR',x.remote)+
+ inp('localId','Local DNS identity',x.localId)+inp('remoteId','Peer DNS identity',x.remoteId)+
+ sel('auth','Authentication',[['psk','Pre-shared key'],['pubkey','Certificate']],x.auth)+
+ inp('password',x.hasKey?'Replace key (optional)':'Pre-shared key','','password','autocomplete="new-password" maxlength="128"')+
+ chk('responder','Respond only',x.responder)+chk('inbound','Allow peer to initiate Home connections',x.inbound)))+
+ frame('Home network','XFRM / ESP','span-4 tall','<p>Use a unique random key of 32–128 characters or provision ca.pem, local.pem and key.pem in /etc/phoebus/ipsec/. Peer traffic stays blocked while the tunnel is down.</p>')+'</div>';
+}
 function wireguardPage(){if(policyDevice==='camera')policyDevice=model.clients.find(c=>c.current===true)?.id||model.clients[0]?.id||'';const w=model.wireguard;return `<div class="admin-grid">
 ${frame('VPN profiles',`${w.profiles.filter(p=>p.enabled).length} active · ${w.profiles.length} / 4 imported`,'span-12 medium',`<div class="table-wrap"><table class="data-table"><thead><tr><th>PROFILE</th><th>ENDPOINT</th><th>ALLOWED IPs</th><th>INTERFACE</th><th>STATE</th><th>CONTROL</th></tr></thead><tbody>${w.profiles.length?w.profiles.map(p=>`<tr><td class="teal">${esc(p.name)}</td><td>${esc(p.endpoint||'not set')}</td><td>${esc(p.allowedIps)}</td><td>${esc(p.id)} · ${esc(p.address||'automatic')}</td><td>${pill(p.enabled?'on':'off',p.enabled?'Enabled':'Disabled')}</td><td>${btn(p.enabled?'Disable':'Enable','wg-profile-toggle',p.id)} ${btn('Remove','wg-profile-remove',p.id,'negative')}</td></tr>`).join(''):'<tr><td colspan="6" class="dim">No profiles imported</td></tr>'}</tbody></table></div><div class="form-actions">${btn('Import .conf','wg-import')}</div>`)}
 ${frame('per-device VPN routing','Policy-based egress','span-8 tall',`${form('vpn-route',sel('device','Device',[...model.clients].sort((a,b)=>Number(b.current===true)-Number(a.current===true)).map(c=>[c.id,c.name+' / '+c.ip+' / '+(c.current===true?'current':c.current===false?'inactive · cached':'no active observation')]),policyDevice)+`<div class="form-row"><label for="via">Egress</label><select id="via" name="via" class="tui-select">${vpnRouteOptions(model.deviceRoutes[policyDevice]?.via||'direct')}</select></div>`+sel('mode','Traffic scope',[['all','All Internet'],['allowed','Profile AllowedIPs only']],model.deviceRoutes[policyDevice]?.mode||'all')+chk('failClosed','Block traffic if VPN is down',model.deviceRoutes[policyDevice]?.failClosed??true),'Review route')}<details class="vpn-route-history" open><summary>Device routes (${model.clients.length})</summary><div class="table-wrap" style="margin-top:10px"><table class="data-table vpn-route-table"><thead><tr><th>DEVICE</th><th>EGRESS</th><th>SCOPE</th><th>FAIL CLOSED</th></tr></thead><tbody>${model.clients.map(c=>{const r=model.deviceRoutes[c.id]||{via:'direct',mode:'all',failClosed:false};return `<tr><td>${esc(c.name)}<small class="dim"> ${esc(c.ip)} · ${c.current===true?'current':c.current===false?'inactive / cached':'unavailable'}</small></td><td>${esc(routeName(c.id))}</td><td>${r.via==='direct'?'default':r.mode==='all'?'all Internet':'AllowedIPs'}</td><td>${r.via==='direct'?'n/a':r.failClosed?pill('on','yes'):pill('warn','no')}</td></tr>`}).join('')}</tbody></table></div></details>`)}
@@ -306,19 +329,20 @@ function performancePage(){
   kv('SoC temperature','<strong id="perfTemp">—</strong>')+
   kv('CPU utilization','<strong id="perfLoad">—</strong>')+
   (p?.available?kv('Shared policy','VPE '+esc(p.cpus))+kv('Driver',esc(p.driver))+kv('Clocksource',esc(p.clock))+
-   kv('Effective limits',esc(p.minKhz/1000+' – '+p.maxKhz/1000+' MHz'))+kv('Active governor',esc(p.governor))+kv('Boost',p.boost?'On':'Off'):''));
+   kv('Effective limits',esc(p.minKhz/1000+' – '+p.maxKhz/1000+' MHz'))+kv('Active governor',esc(p.governor))+kv('Boost',p.boost?(p.frequencyKhz===1600000?'Super Boost':'Normal Boost'):'Off'):''));
  let controls=p?'No compatible shared CPU policy detected.':'Reading CPU policy…';
  if(p?.available&&!p.lxReady)controls='Frequency selection requires the independent LX clocksource.';
  if(p?.available&&p.lxReady){
   const speeds=p.frequencies.map(n=>[n,n/1000+' MHz'+(n===900000?' · factory':''),n>p.maxKhz||n<p.minKhz]);
-  if(p.turboAvailable)speeds.push([1400000,'1400 MHz · experimental',p.maxKhz<1200000]);
+  if(p.turboAvailable)speeds.push([1400000,'1400 MHz · Normal Boost',p.maxKhz<1200000||p.minKhz>1400000]);
+  if(p.superBoostAvailable)speeds.push([1600000,'1600 MHz · Super Boost',p.maxKhz<1200000||p.minKhz>1600000]);
   controls=form('performance',
    sel('governor','Scaling governor',p.governors.map(g=>[g,g==='userspace'?'userspace · manual':g]),p.governor)+
    chk('timingValidated','Manual transitions and LX timing verified on this build',false)+
    sel('frequencyKhz','Manual frequency',speeds,p.frequencyKhz||900000)+
-   (p.turboAvailable?chk('boost','Allow experimental 1400 MHz for this boot',false):'')+
+   (p.turboAvailable||p.superBoostAvailable?chk('boost','Allow experimental boost for this boot',false):'')+
    '<p class="cmd-note">One clock serves all four VPEs. Automatic governors choose the rate within the kernel limits. Only use automatic scaling after validating manual transitions on this firmware.</p>'+
-   '<p class="cmd-note">1400 MHz may cause resets. Thermal limits remain active. Boost is never restored at boot.</p>');
+   (p.turboAvailable||p.superBoostAvailable?'<p class="cmd-note">Boost may cause resets. Thermal limits stay active. Boost ends at reboot.</p>':''));
  }
  queueMicrotask(performanceTelemetry);
  return '<div class="admin-grid">'+live+frame('Frequency scaling','Linux CPUFreq · policy0','span-6 medium',controls)+'</div>';
@@ -792,7 +816,7 @@ function hydrateConfig(component, target, config) {
     model.deviceRoutes[client?.id || target] = config;
   } else if (component === 'deviceblock' || component === 'reserve') {
     const client = model.clients.find(item => item.mac === target);
-    if (client) Object.assign(client, config);
+    if (client) Object.assign(client,component==='reserve'?{reserved:config.reserved,reservedIp:config.ip}:config);
   }
 }
 async function readConfig(component, target = 'router', revision = navigationRevision) {
@@ -816,7 +840,7 @@ function pageConfigs() {
       adguard:[['adguard','router']],dns:[['dns','router'],...ZONE_ORDER.map(zone => ['zone',zone])],
       firewall:[['forward','router']], policies:model.clients.map(client => ['rules',client.mac]),
       wireless:[['radio','r24'],['radio','r5'],...ZONE_ORDER.flatMap(zone=>[['wifi',zone],['zone',zone]])], routing:[['routes','router'],['ipv6','router'],['wireguard','all']],
-      wireguard:[...['server','wg-ui0','wg-ui1','wg-ui2','wg-ui3'].map(target=>['wireguard',target]),...model.clients.map(client => ['device-route',client.mac])],
+      ipsec:[['ipsec','router']],wireguard:[...['server','wg-ui0','wg-ui1','wg-ui2','wg-ui3'].map(target=>['wireguard',target]),...model.clients.map(client => ['device-route',client.mac])],
       tailscale:[['tailscale','router'],], sqm:[['sqm','router']], performance:[['performance','router']], hardware:[['accelerator','router']]
     };
     return sections[sub.network] || [];
@@ -869,9 +893,11 @@ async function loadConfigs() {
   }
 }
 function formAdapter(type, values) {
+  if(type==='ipsec')return [type,'router',{password:'',...values}];
+  if(type.startsWith('reserve:'))return ['reserve',type.slice(8),{reserved:true,ip:values.ip.trim()}];
   if(type==='performance'){
     const manual=values.governor==='userspace',khz=manual?Number(values.frequencyKhz):0;
-    return [type,'router',{governor:values.governor,frequencyKhz:khz,boost:manual&&khz===1400000&&!!values.boost,timingValidated:!manual&&!!values.timingValidated}];
+    return [type,'router',{governor:values.governor,frequencyKhz:khz,boost:manual&&(khz===1400000||khz===1600000)&&!!values.boost,timingValidated:!manual&&!!values.timingValidated}];
   }
   if(type==='recovery')return ['recovery','router',{seconds:values.timed?+values.seconds:0}];
   if(type==='webaccess')return [type,'router',{...values,minutes:Number(values.minutes),burst:+values.burst,requests:+values.requests,handshakes:+values.handshakes}];
@@ -933,7 +959,7 @@ async function applyConfig() {
   try {
     configTransaction = await window.management.api('/settings/apply','POST',request);
     configSeen = performance.now();
-  } catch (error) { toast(({wireguard_subnet_conflict:'Choose a subnet outside Home, IoT and Guest.',wireguard_invalid_subnet:'Enter a network address and prefix, for example 10.30.0.0/24.'})[error.code]||'Apply response. '+error.message); }
+  } catch (error) { toast(({reservation_conflict:'Another device owns this address.',reservation_outside_zone:'Use a host address in the device subnet, excluding the gateway.',reservation_check_failed:'Cannot verify leases or neighbors. Try again.',wireguard_subnet_conflict:'Choose a subnet outside Home, IoT and Guest.',wireguard_invalid_subnet:'Enter a network address and prefix, for example 192.0.2.0/24.'})[error.code]||'Apply response. '+error.message); }
   // Password/profile text stays out of browser storage and transaction displays.
   request.params = null;
   pollConfig();
@@ -1055,6 +1081,7 @@ function gateControls() {
   }
   for (const element of document.querySelectorAll('form[data-form]')) {
     if(element.dataset.form.startsWith('radio:')){const radio=model.radios[element.dataset.form.split(':')[1]],power=element.querySelector('[name=power]'),custom=element.querySelector('[name=txpowerPercent]');if(power&&radio.powerAvailable===false){power.disabled=true;power.title='The running driver does not expose the TX power percentage MIB. Channel and width remain configurable.';}if(custom)custom.disabled=radio.powerAvailable===false;}
+    if(element.dataset.form==='ipsec')element.elements.password.disabled=element.elements.auth.value==='pubkey';
     if(element.dataset.form==='ipv6')ipv6Fields();
     if(element.dataset.form==='performance'){
       const fields=element.elements,manual=fields.governor.value==='userspace';
@@ -1064,10 +1091,16 @@ function gateControls() {
       fields.timingValidated.required=!manual;
       if(manual)fields.timingValidated.checked=false;
       if(fields.boost){
-        fields.boost.disabled=!manual||fields.frequencyKhz.value!=='1400000';
-        fields.boost.closest('.form-row').hidden=fields.boost.disabled;
-        if(fields.boost.disabled)fields.boost.checked=false;
-        fields.boost.required=!fields.boost.disabled;
+        const khz=fields.frequencyKhz.value,box=fields.boost;
+        const row=box.closest('.form-row');
+        box.disabled=!manual||!['1400000','1600000'].includes(khz);
+        row.hidden=box.disabled;
+        if(box.disabled||box.dataset.rate!==khz)box.checked=false;
+        box.dataset.rate=khz;
+        box.required=!box.disabled;
+        if(!box.disabled)row.querySelector('label').textContent=khz==='1600000'
+          ?'Allow experimental Super Boost at 1600 MHz for this boot'
+          :'Allow Normal Boost at 1400 MHz for this boot';
       }
     }
     if(element.dataset.form==='recovery')element.elements.seconds.disabled=!element.elements.timed.checked;
@@ -1151,9 +1184,11 @@ function handleAction(action,id) {
       if (client) run(reviewConfig('deviceblock',client.mac,{blocked:!client.blocked}));
       break;
     }
-    case 'client-reserve': {
-      const client=clientById(id);
-      if (client) run(reviewConfig('reserve',client.mac,{reserved:!client.reserved,ip:client.ip}));
+    case 'lease-edit': return run(editReservation(clientById($('leaseDevice').value)));
+    case 'client-reserve': return run(editReservation(clientById(id)));
+    case 'unreserve': {
+      const r=configurations.get(configKey('reserve',id));
+      if(r)run(reviewConfig('reserve',id,{reserved:false,ip:r.config.ip},r.revision));
       break;
     }
     case 'rule-add': ruleEditor(id || policyDevice); break;
@@ -1235,11 +1270,12 @@ async function handleForm(element) {
   const values=valForm(element);
   try {
     if(type==='performance'&&values.governor!=='userspace'&&!values.timingValidated)return toast('Verify manual transitions and LX timing first.');
-    if(type==='performance'&&values.governor==='userspace'&&Number(values.frequencyKhz)===1400000&&!values.boost)
-      return toast('Confirm experimental boost before selecting 1400 MHz.');
+    if(type==='performance'&&values.governor==='userspace'&&[1400000,1600000].includes(Number(values.frequencyKhz))&&!values.boost)
+      return toast('Confirm boost for the selected frequency first.');
     if(type==='ssh-key')return reviewConfig('sshkey',values.account,{action:'enroll',publicKey:values.publicKey,label:values.label,deviceIdentity:values.deviceIdentity});
     if(type==='quarantine')return await accessAction('guard-quarantine',values.source.trim());
     if(type==='map-acl')return await topology.submit(element,values);
+    if(type.startsWith('reserve:')&&model.clients.some(c=>c.current&&[c.ip,c.alternateIp].includes(values.ip.trim())&&c.mac!==type.slice(8)))return toast('Another device uses this address.');
     if (type==='diagnostic') return runDiagnostic(values);
     if (type==='rule-add') {
       const {device,...rule}=values;
@@ -1275,7 +1311,7 @@ async function finishWifi(action){if(!wifiTransaction?.transaction_id)return;try
 window.addEventListener('router:logout',()=>{if(wifiTimer)clearTimeout(wifiTimer);wifiTimer=null;wifiTransaction=null;confirming=null;});
 // Delegated handlers keep every rebuilt page and modal interactive.
 document.addEventListener('click',event=>{const subEl=event.target.closest('[data-sub]');if(subEl){const [group,id]=subEl.dataset.sub.split(':');setSub(group,id);return;}const navEl=event.target.closest('[data-ui-nav]');if(navEl){setPage(navEl.dataset.uiNav);return;}const action=event.target.closest('[data-act]');if(action){event.preventDefault();handleAction(action.dataset.act,action.dataset.id);}},true);
-$('adminPage').addEventListener('change',event=>{if(event.target.closest('form[data-form]'))inlineDirty=true;if(event.target.name==='lanDevice'){
+$('adminPage').addEventListener('change',event=>{if(event.target.name==='leaseDevice')currentDevice=event.target.value;if(event.target.closest('form[data-form]'))inlineDirty=true;if(event.target.name==='lanDevice'){
     policyDevice=event.target.value;
     readConfig('device-route',clientTarget(policyDevice)).then(gateControls).catch(err=>toast(err.message));
   }
@@ -1284,7 +1320,7 @@ $('adminPage').addEventListener('change',event=>{if(event.target.closest('form[d
 $('adminPage').addEventListener('keydown',event=>{const r=event.target.closest('.ts-machine-row');if(r&&(event.key==='Enter'||event.key===' ')){event.preventDefault();tsSelected=r.dataset.peer;render();refreshTailSearch();}});
 $('adminPage').addEventListener('submit',event=>{const el=event.target;if(el.id==='terminalForm'){event.preventDefault();const input=$('shellInput');const v=input.value;input.value='';handleShell(v);return;}if(el.matches('form[data-form]')){event.preventDefault();handleForm(el);}});
 $('adminOverlay').addEventListener('submit',event=>{if(event.target.matches('form[data-form]')){event.preventDefault();handleForm(event.target);}});
-$('adminPage').addEventListener('input',event=>{if(event.target.name==='txpowerPercent'&&event.target.closest('form[data-form^="radio:"]'))event.target.closest('form').querySelector('[name=power]').value='custom';if(event.target.closest('form[data-form]'))inlineDirty=true;if(event.target.id==='deviceSearch'){deviceSearch=event.target.value;navigationRevision++;loadConfigs();const start=event.target.selectionStart;render();$('deviceSearch').focus();$('deviceSearch').setSelectionRange(start,start);}else if(event.target.id==='logSearch'){logQuery=event.target.value;refreshLogs();}else if(event.target.id==='tsSearch'){tsSearch=event.target.value;refreshTailSearch();}});
+$('adminPage').addEventListener('input',event=>{if(event.target.name==='txpowerPercent'&&event.target.closest('form[data-form^="radio:"]'))event.target.closest('form').querySelector('[name=power]').value='custom';if(event.target.name==='leaseDevice')currentDevice=event.target.value;if(event.target.closest('form[data-form]'))inlineDirty=true;if(event.target.id==='deviceSearch'){deviceSearch=event.target.value;navigationRevision++;loadConfigs();const start=event.target.selectionStart;render();$('deviceSearch').focus();$('deviceSearch').setSelectionRange(start,start);}else if(event.target.id==='logSearch'){logQuery=event.target.value;refreshLogs();}else if(event.target.id==='tsSearch'){tsSearch=event.target.value;refreshTailSearch();}});
 $('adminPage').addEventListener('change',event=>{if(event.target.name==='power'&&event.target.closest('form[data-form^="radio:"]')){const form=event.target.closest('form'),radio=model.radios[form.dataset.form.split(':')[1]],preset={low:35,medium:70,high:100,unchanged:radio.txpowerPercent};if(preset[event.target.value])form.querySelector('[name=txpowerPercent]').value=preset[event.target.value];gateControls();}if(event.target.id==='device'&&page==='network'&&sub.network==='wireguard'){policyDevice=event.target.value;render();}else if(event.target.id==='deviceZone'){deviceZone=event.target.value;setPage('devices');}else if(event.target.id==='policyDevice'){policyDevice=event.target.value;render();}else if(event.target.id==='logLevel'){logLevel=event.target.value;refreshLogs();}else if(event.target.id==='tsFilter'){tsFilter=event.target.value;refreshTailSearch();}});
 $('adminDialogClose').addEventListener('click',()=>{if(confirming){openConfirm();toast('Confirm or roll back the pending change.');}else closeModal();});
 $('adminOverlay').addEventListener('click',e=>{if(e.target===$('adminOverlay')&&!confirming)closeModal();});
@@ -1307,7 +1343,7 @@ window.addEventListener('router:state',event=>{
      Object.assign(model.radios[band],{enabled:r.carrier===true,channel:r.channel??'unknown',width:r.width_mhz??'unknown'});
  }
  if(!configurations.has(configKey('wifi','home')))home.enabled=home.band2||home.band5;
- model.clients=(v.devices?.items||[]).map(c=>({...c,medium:c.medium||'link unknown',rx:'n/a',tx:'n/a',signal:null,blocked:model.clients.find(old=>old.mac===c.mac)?.blocked??false,reserved:model.clients.find(old=>old.mac===c.mac)?.reserved??false}));
+ model.clients=(v.devices?.items||[]).map(c=>({...c,medium:c.medium||'link unknown',rx:'n/a',tx:'n/a',signal:null,blocked:model.clients.find(old=>old.mac===c.mac)?.blocked??false,reserved:configurations.get(configKey('reserve',c.mac))?.config.reserved,reservedIp:configurations.get(configKey('reserve',c.mac))?.config.ip}));
  model.services=model.services.filter(service=>!service.protected).concat((v.services||[]).map(x=>({...x,purpose:{mgmtd:'Supervisor',authd:'Argon2id and sessions',webd:'HTTPS and API',statsd:'Read-only sampler',configd:'Configuration gate'}[x.name]||'Service',pss:x.pss_kib==null?'n/a':(x.pss_kib/1024).toFixed(2),protected:true})));
  if(onAccess()&&!inlineDirty&&!globalModal&&!configLoading)loadAccess();
  if(current==='Topology')topology.sync();

@@ -57,6 +57,7 @@ const Telemetry = (() => {
     if(x.schema!=='phoebus.telemetry.v1')throw new Error('Expected schema phoebus.telemetry.v1');
     const timestamp=dateString(x.timestamp);if(!timestamp)throw new Error('A measurement timestamp is required');
     const r=object(x.router),w=object(x.wan),c=object(x.cpu),m=object(x.memory),t=object(x.thermal);
+    const aux=object(x.rlx5281);
     const f=object(x.forwarding),ct=object(f.conntrack),sw=object(f.software),hw=object(f.hardware),q=object(f.qos);
     const n=object(x.network),dns=object(n.dns),dhcp=object(n.dhcp),vpn=object(n.vpn),cl=object(x.clients),s=object(x.storage);
     const result={
@@ -64,6 +65,8 @@ const Telemetry = (() => {
       router:{name:string(r.name),model:string(r.model),uptimeSeconds:numeric(r.uptimeSeconds)},
       wan:{state:enumeration(w.state,['up','down','connecting']),carrier:bool(w.carrier),speedMbps:numeric(w.speedMbps),duplex:enumeration(w.duplex,['full','half']),ipv4:string(w.ipv4),gateway:string(w.gateway),ipv6:string(w.ipv6),rxMbps:numeric(w.rxMbps),txMbps:numeric(w.txMbps),rxBytes:numeric(w.rxBytes),txBytes:numeric(w.txBytes),latencyMs:numeric(w.latencyMs),lossPct:numeric(w.lossPct,0,100),probeTarget:string(w.probeTarget),probeWindowSeconds:numeric(w.probeWindowSeconds)},
       cpu:{utilizationPct:numeric(c.utilizationPct,0,100),frequencyMHz:numeric(c.frequencyMHz),policy:string(c.policy),vpes:array(c.vpes,32)?.map(p=>numeric(p,0,100))??null,load:array(c.load,3)?.map(p=>numeric(p))??null,throttled:bool(c.throttled)},
+      rlx5281:{enabled:bool(aux.enabled),clockMHz:numeric(aux.clockMHz,0,1625),
+        utilizationPct:aux.enabled===true?numeric(aux.utilizationPct,0,100):null},
       memory:{totalBytes:numeric(m.totalBytes),availableBytes:numeric(m.availableBytes),usedBytes:numeric(m.usedBytes),cacheBytes:numeric(m.cacheBytes)},
       thermal:{socC:numeric(t.socC,-50,250),tripC:numeric(t.tripC,-50,250)},
       interfaces:array(x.interfaces,64)?.map(value=>{const p=object(value);return {id:string(p.id),label:string(p.label),role:enumeration(p.role,['wan','lan','other']),ipv4:string(p.ipv4),adminUp:bool(p.adminUp),carrier:bool(p.carrier),speedMbps:numeric(p.speedMbps),duplex:enumeration(p.duplex,['full','half']),rxMbps:numeric(p.rxMbps),txMbps:numeric(p.txMbps),rxErrors:numeric(p.rxErrors),txErrors:numeric(p.txErrors),rxDrops:numeric(p.rxDrops),txDrops:numeric(p.txDrops)};})??null,
@@ -148,6 +151,7 @@ const Telemetry = (() => {
       '<div class="tl-primary"><section class="tl-traffic" aria-label="WAN traffic history"><div class="tl-traffic-head"><div><h2 class="tl-title">'+I('activity')+' Throughput / WAN</h2><div class="tl-traffic-sub"><span class="tl-key">Download</span><span class="tl-key upload">Upload</span></div></div>'+ranges()+'</div>'+
       '<div id="tl-chart" class="tl-chart" data-signal-move="Telemetry.chartPointer(event)" data-signal-leave="Telemetry.clearPointer()"></div><div class="tl-traffic-foot"><span id="tl-link-summary">WAN link unreported</span><span id="tl-chart-summary">No samples</span></div></section>'+
       '<section class="tl-compute" aria-label="Compute telemetry">'+panelHead('Compute / memory','cpu','System')+'<div class="tl-cpu-caption"><b id="tl-frequency">— MHz</b><small id="tl-policy">Policy unreported</small></div><div id="tl-vpes" class="tl-vpes"></div><div class="tl-inline-stats"><span>LOAD / 1 · 5 · 15m</span><span id="tl-load">— / — / —</span></div>'+
+      '<div class="tl-aux"><strong>RLX5281</strong><span id="tl-aux-clock">—</span><div class="tl-track"><i id="tl-aux-fill"></i></div><b id="tl-aux-load">—</b></div>'+
       '<div class="tl-memory"><div class="tl-memory-line"><span>MEMORY</span><strong id="tl-memory-summary">— / — MiB</strong></div><div class="tl-track" role="meter" aria-label="Memory used" aria-valuemin="0" aria-valuemax="100" id="tl-memory-meter"><i id="tl-memory-fill"></i></div><div class="tl-memory-foot"><span id="tl-memory-available">Available —</span><span id="tl-memory-cache">Cache —</span></div></div>'+
       '<div class="tl-compute-end"><span>UPTIME <b id="tl-uptime">—</b></span><span id="tl-throttle">Throttling —</span></div></section></div>'+
       '<div class="tl-bottom"><section class="tl-region" aria-label="Physical port telemetry">'+panelHead('Physical links','port','Ethernet ports')+'<div class="tl-ports" id="tl-ports"></div><div class="tl-ports-caption"><span id="tl-port-errors">Errors / drops unreported</span></div></section>'+
@@ -178,7 +182,19 @@ const Telemetry = (() => {
     valText('tl-cpu',fmt(s.cpu.utilizationPct,1));valText('tl-cpu-foot',s.cpu.vpes?s.cpu.vpes.length+' VPE · '+fmt(s.cpu.frequencyMHz)+' MHz':'VPEs / frequency unreported');
     valText('tl-ram',s.memory.usedBytes===null?'—':fmt(s.memory.usedBytes/MB,0));valText('tl-ram-foot',s.memory.totalBytes===null?'Capacity unreported':'of '+fmt(s.memory.totalBytes/MB)+' MiB · '+fmt(percent(s.memory.usedBytes,s.memory.totalBytes))+'%');
     valText('tl-temp',fmt(s.thermal.socC,1));valText('tl-temp-foot',s.thermal.tripC===null?'Thermal trip unreported':'Trip '+fmt(s.thermal.tripC,1)+' °C');
-    valText('tl-frequency',fmt(s.cpu.frequencyMHz)+' MHz');valText('tl-policy',(demo?'Demo target · ':'Observed clock · ')+(s.cpu.policy||'policy unreported'));
+    valText('tl-frequency',fmt(s.cpu.frequencyMHz)+' MHz');
+    const aux=s.rlx5281, busy=status.stale?null:aux.utilizationPct;
+    const off=!status.stale&&aux.enabled===false;
+    const units=s.cpu.vpes?.length;
+    const online=status.stale||units==null?'':off?units+' / 5 online':
+      busy!==null?(units+1)+' / 5 online':units+' online · RLX unknown';
+    valText('tl-policy',[s.cpu.policy,online].filter(Boolean).join(' · ')||'—');
+    valText('tl-aux-clock',status.stale?'Stale':off?'Offline':aux.enabled!==true?'Unknown':
+      aux.clockMHz?fmt(aux.clockMHz)+' MHz':'Enabled');
+    valText('tl-aux-load',busy===null?'—':fmt(busy,1)+'%');
+    const auxFill=document.getElementById('tl-aux-fill');
+    auxFill.parentElement.hidden=busy===null;
+    auxFill.style.width=(busy??0)+'%';
     html('tl-vpes',s.cpu.vpes?.length?s.cpu.vpes.map((v,i)=>'<div class="tl-vpe"><span>VPE '+i+'</span><div class="tl-track"><i style="width:'+(v??0)+'%"></i></div><b>'+fmt(v)+'%</b></div>').join(''):'<div class="tl-empty">VPE load unreported</div>');
     valText('tl-load',s.cpu.load?.length?s.cpu.load.map(v=>fmt(v,2)).join(' / '):'— / — / —');
     valText('tl-memory-summary',(s.memory.usedBytes===null?'—':fmt(s.memory.usedBytes/MB))+' / '+(s.memory.totalBytes===null?'—':fmt(s.memory.totalBytes/MB))+' MiB');
@@ -312,7 +328,7 @@ const Telemetry = (() => {
 /* Shell navigation shares the existing validated configuration adapters. */
 const SignalPages=[
  ['Observe',[['Overview','dashboard'],['Topology','topology'],['Clients','devices'],['Traffic','dashboard'],['Ethernet ports','dashboard'],['Acceleration','network','hardware'],['Events','events'],['Logs','diagnostics','logs']]],
- ['Configure',[['Internet','network','wan'],['Wireless','network','wireless'],['SSIDs','wifi'],['Networks','network','zones'],['Firewall','network','firewall'],['Device rules','network','policies'],['QoS','network','sqm'],['Performance','network','performance'],['DNS & DHCP','network','dns'],['AdGuard Home','network','adguard'],['VPN','network','wireguard'],['Tailscale','network','tailscale'],['Routes','network','routing']]],
+ ['Configure',[['Internet','network','wan'],['Wireless','network','wireless'],['SSIDs','wifi'],['Networks','network','zones'],['Firewall','network','firewall'],['Device rules','network','policies'],['QoS','network','sqm'],['Performance','network','performance'],['DNS & DHCP','network','dns'],['AdGuard Home','network','adguard'],['VPN','network','wireguard'],['IPsec','network','ipsec'],['Tailscale','network','tailscale'],['Routes','network','routing']]],
  ['Maintain',[['System','administration','system'],['Storage','storage'],['Packages','packages'],['Services','administration','services'],['Diagnostics','diagnostics','tools'],['Terminal','administration','shell'],['Settings','administration','access'],['GPIO / LEDs','administration','leds']]]
 ];
 const pageLabels = {
@@ -322,10 +338,21 @@ const pageLabels = {
 };
 const pageLabel = name => pageLabels[name] || name;
 const resourceSamples = [];
+function auxLoad(s) {
+  const r=s.rlx5281, v=r?.usage_percent;
+  return r?.enabled===true && Number.isFinite(v) && v>=0 && v<=100 ? v : null;
+}
 let windowSeconds = 120;
 const resourcePlots = [
-  {title:'CPU utilization',icon:'cpu',labels:['Core 0','Core 1','Core 2','Core 3'],
-   unit:'%', values:s=>(s.cpus||[]).map(c=>c.usage_percent)},
+  {title:'CPU utilization',icon:'cpu',labels:['Core 0','Core 1','Core 2','Core 3','RLX5281'],
+   unit:'%', values:s=>{
+     const values=[null,null,null,null];
+     (s.cpus||[]).forEach((c,i)=>{
+       const id=c.id??i;
+       if(Number.isInteger(id)&&id>=0&&id<4)values[id]=c.usage_percent;
+     });
+     return [...values,auxLoad(s)];
+   }},
   {title:'Memory',icon:'memory',labels:['Used','Available'],unit:' MiB',
    values:s=>[s.memory_available_bytes == null || s.memory_total_bytes == null ? null :
      (s.memory_total_bytes - s.memory_available_bytes)/1048576,
@@ -438,8 +465,10 @@ function drawResources() {
     }
     labels.forEach((label,k)=>{
       const value=latest.plots[i][k];
-      setText(`legend-${i}-${k}`,number(value,i===3?2:1)+unit);
-      if(i===0)byId('arc-'+k).setAttribute('stroke-dasharray',((value||0)*.95).toFixed(1)+' 400');
+      const aux=i===0&&k===4;
+      setText(`legend-${i}-${k}`,aux && value==null
+        ? (s.rlx5281?.enabled===false?'Offline':'—') : number(value,i===3?2:1)+unit);
+      if(i===0&&k<4)byId('arc-'+k).setAttribute('stroke-dasharray',((value||0)*.95).toFixed(1)+' 400');
       let path='',last=-Infinity,x,y;
       for(const row of samples){
         const v=row.plots[i][k],t=row.sample_boottime_ms;
@@ -451,7 +480,7 @@ function drawResources() {
       }
       byId(`line-${i}-${k}`).setAttribute('d',path);
       const point=byId(`point-${i}-${k}`);
-      point.setAttribute('r',path?'1.8':'0');
+      point.setAttribute('r',path&&(!aux||value!=null)?'1.8':'0');
       if(path){point.setAttribute('cx',x);point.setAttribute('cy',y);}
     });
   });
@@ -601,7 +630,7 @@ function signalIngest(s){
    while(resourceSamples.length>480||resourceSamples[0].sample_boottime_ms<t-120000)resourceSamples.shift();
  }
  drawResources();const v=signalState||{},interfaces=s.interfaces||[],wan=interfaces.find(x=>x.id==='wan'),lan=interfaces.find(x=>x.id==='lan'),devices=v.devices?.items||[],active=devices.filter(d=>d.current===true),wireless=active.filter(d=>/wireless|wi-fi|wlan|ghz/i.test(d.medium||'')),wired=active.filter(d=>/wired|ethernet|^lan/i.test(d.medium||'')),classified=wireless.length+wired.length===active.length;const mbps=x=>typeof x==='number'&&Number.isFinite(x)?x*8/1e6:null;const mode=v.offload?.mode;
- const sample={schema:'phoebus.telemetry.v1',boottime:t,events:observations,timestamp:s.sample_time||new Date().toISOString(),router:{model:window.management.summary?.device?.platform,uptimeSeconds:s.uptime_seconds},wan:{state:wan?.carrier?'up':'down',carrier:wan?.carrier,speedMbps:wan?.speed_mbps,ipv4:wan?.ipv4_address,rxMbps:mbps(wan?.rx_bytes_per_second),txMbps:mbps(wan?.tx_bytes_per_second),rxBytes:wan?.rx_bytes,txBytes:wan?.tx_bytes},cpu:{utilizationPct:s.cpu_usage_percent,frequencyMHz:s.cpu_frequency_khz==null?null:s.cpu_frequency_khz/1000,vpes:s.cpus?.map(c=>c.usage_percent),load:s.load_averages},memory:{totalBytes:s.memory_total_bytes,availableBytes:s.memory_available_bytes,usedBytes:s.memory_total_bytes==null||s.memory_available_bytes==null?null:s.memory_total_bytes-s.memory_available_bytes,cacheBytes:s.memory_cached_bytes},thermal:{socC:s.soc_temperature_millicelsius==null?null:s.soc_temperature_millicelsius/1000},interfaces:interfaces.filter(x=>x.id==='wan'||/^lan[1-4]$/.test(x.id)).map(x=>({id:x.id,label:x.id==='wan'?'WAN':'LAN '+x.id.slice(3),role:x.id==='wan'?'wan':'lan',ipv4:linkAddress(x,lan,devices),adminUp:x.admin_up,carrier:x.carrier,speedMbps:x.speed_mbps,duplex:x.duplex,rxMbps:mbps(x.rx_bytes_per_second),txMbps:mbps(x.tx_bytes_per_second),rxErrors:x.rx_errors,txErrors:x.tx_errors,rxDrops:x.rx_drops,txDrops:x.tx_drops})),radios:[['band2','2.4 GHz'],['band5','5 GHz']].map(([key,band])=>{const r=v.wifi?.home?.[key]||{};return{id:key,band,enabled:r.carrier,channel:r.channel,widthMHz:r.width_mhz};}),clients:{online:active.length,wired:classified?wired.length:null,wireless:classified?wireless.length:null,items:devices.map(d=>({id:d.mac,name:d.name||d.hostname,address:d.ipv4||d.ip,link:d.medium,online:d.current}))},forwarding:{conntrack:{count:v.conntrack?.count,limit:v.conntrack?.maximum},software:{enabled:mode==null?null:[1,2].includes(mode)},hardware:{requested:mode==null?null:[1,3].includes(mode),activeFlows:v.flow_counters?.hardware_flows,health:mode==null?'Unavailable':'Mode '+mode+' · '+(v.flow_counters?.cache_entries??'—')+' cached flows'}},network:{lanIPv4:lan?.ipv4_address,dns:{},dhcp:{},vpn:{}},services:(v.services||[]).map(x=>({id:x.name,label:x.name,state:x.pid?'running':'unknown'})),storage:{usedBytes:disk?.used,totalBytes:disk?.rootCapacity,badBlocks:disk?.bad>=0?disk.bad:null,eccUncorrectable:disk?.ecc>=0?disk.ecc:null,rootMode:v.persistent_storage?'SquashFS / persistent configuration':null,dataMount:v.persistent_storage?'UBIFS / rootdata':null}};
+ const sample={schema:'phoebus.telemetry.v1',boottime:t,events:observations,timestamp:s.sample_time||new Date().toISOString(),router:{model:window.management.summary?.device?.platform,uptimeSeconds:s.uptime_seconds},wan:{state:wan?.carrier?'up':'down',carrier:wan?.carrier,speedMbps:wan?.speed_mbps,ipv4:wan?.ipv4_address,rxMbps:mbps(wan?.rx_bytes_per_second),txMbps:mbps(wan?.tx_bytes_per_second),rxBytes:wan?.rx_bytes,txBytes:wan?.tx_bytes},cpu:{utilizationPct:s.cpu_usage_percent,frequencyMHz:s.cpu_frequency_khz==null?null:s.cpu_frequency_khz/1000,vpes:s.cpus?.map(c=>c.usage_percent),load:s.load_averages},rlx5281:{enabled:s.rlx5281?.enabled,clockMHz:s.rlx5281?.clock_khz>0?s.rlx5281.clock_khz/1000:null,utilizationPct:auxLoad(s)},memory:{totalBytes:s.memory_total_bytes,availableBytes:s.memory_available_bytes,usedBytes:s.memory_total_bytes==null||s.memory_available_bytes==null?null:s.memory_total_bytes-s.memory_available_bytes,cacheBytes:s.memory_cached_bytes},thermal:{socC:s.soc_temperature_millicelsius==null?null:s.soc_temperature_millicelsius/1000},interfaces:interfaces.filter(x=>x.id==='wan'||/^lan[1-4]$/.test(x.id)).map(x=>({id:x.id,label:x.id==='wan'?'WAN':'LAN '+x.id.slice(3),role:x.id==='wan'?'wan':'lan',ipv4:linkAddress(x,lan,devices),adminUp:x.admin_up,carrier:x.carrier,speedMbps:x.speed_mbps,duplex:x.duplex,rxMbps:mbps(x.rx_bytes_per_second),txMbps:mbps(x.tx_bytes_per_second),rxErrors:x.rx_errors,txErrors:x.tx_errors,rxDrops:x.rx_drops,txDrops:x.tx_drops})),radios:[['band2','2.4 GHz'],['band5','5 GHz']].map(([key,band])=>{const r=v.wifi?.home?.[key]||{};return{id:key,band,enabled:r.carrier,channel:r.channel,widthMHz:r.width_mhz};}),clients:{online:active.length,wired:classified?wired.length:null,wireless:classified?wireless.length:null,items:devices.map(d=>({id:d.mac,name:d.name||d.hostname,address:d.ipv4||d.ip,link:d.medium,online:d.current}))},forwarding:{conntrack:{count:v.conntrack?.count,limit:v.conntrack?.maximum},software:{enabled:mode==null?null:[1,2].includes(mode)},hardware:{requested:mode==null?null:[1,3].includes(mode),activeFlows:v.flow_counters?.hardware_flows,health:mode==null?'Unavailable':'Mode '+mode+' · '+(v.flow_counters?.cache_entries??'—')+' cached flows'}},network:{lanIPv4:lan?.ipv4_address,dns:{},dhcp:{},vpn:{}},services:(v.services||[]).map(x=>({id:x.name,label:x.name,state:x.pid?'running':'unknown'})),storage:{usedBytes:disk?.used,totalBytes:disk?.rootCapacity,badBlocks:disk?.bad>=0?disk.bad:null,eccUncorrectable:disk?.ecc>=0?disk.ecc:null,rootMode:v.persistent_storage?'SquashFS / persistent configuration':null,dataMount:v.persistent_storage?'UBIFS / rootdata':null}};
  try{Telemetry.push(sample);}catch(error){document.getElementById('liveStatus').textContent='TELEMETRY ERROR';toast('Telemetry: '+error.message);}
 }
 function signalSearch(){const q=document.getElementById('q').value.toLowerCase();document.getElementById('results').innerHTML=SignalPages.flatMap(g=>g[1]).filter(p=>(p[0]+' '+pageLabel(p[0])).toLowerCase().includes(q)).map(p=>'<button class="result" data-signal-page="'+e(p[0])+'">'+e(pageLabel(p[0]))+'</button>').join('');}

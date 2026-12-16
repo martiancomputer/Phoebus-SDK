@@ -11,6 +11,9 @@ case "$1" in
 		ip link set "$interface" up
 		;;
 	renew|bound)
+		if [ "$1" = bound ] && [ -e /run/phoebus-booting ]; then
+			/usr/libexec/boot-mark wan-ack-received || :
+		fi
 		# Dropping the existing address on a routine renewal also removes
 		# connected routes and can invalidate masqueraded connections.
 		ip link set "$interface" up || exit 1

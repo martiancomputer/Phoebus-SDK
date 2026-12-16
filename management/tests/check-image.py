@@ -149,6 +149,21 @@ assert entries['etc/s6/sv/mgmtd/notification-fd'][3] == b'3\n'
 for name in entries:
     assert not name.startswith('run/router-mgmt/'), 'Runtime credentials or keys packaged'
     assert not name.startswith('usr/share/router-mgmt/tests/'), 'Test content packaged'
+# Verify the actual packed control plane, including the ABI links used by
+# the dynamic loader. No live profile or private key belongs in the image.
+for name in ('usr/libexec/charon', 'usr/sbin/swanctl', 'usr/lib/libstrongswan.so.0',
+             'usr/lib/libcharon.so.0', 'usr/lib/libvici.so.0', 'usr/libexec/ipsec-start',
+             'usr/libexec/ipsec-link', 'etc/s6/sv/ipsec/run', 'etc/s6/sv/ipsec/down',
+             'etc/strongswan.conf', 'bin/busybox'):
+    mode,uid,gid,body=entries[name]
+    assert uid==gid==0 and stat.S_ISREG(mode) and body==(root/name).read_bytes(),name
+    if name.endswith(('/run','/ipsec-start','/ipsec-link','/charon','/swanctl')):
+        assert mode & 0o111 and not mode & 0o022,name
+assert 'run/router-mgmt/mgmtd/ipsec.json' not in entries
+assert not any(k.startswith(('run/ipsec/','etc/phoebus/ipsec/')) for k in entries)
+assert b'ipsec/router' in entries['usr/share/router-mgmt/admin.js'][3]
+assert b'ipsec0' in entries['usr/libexec/management-runtime'][3]
+print('PASS packed IKEv2 binaries, libraries, s6 down marker, UI and private-state exclusion')
 page = entries['usr/share/router-mgmt/index.html'][3]
 script = entries['usr/share/router-mgmt/app.js'][3]
 assert b'<title>Phoebus Management</title>' in page and b'data:image/svg+xml,' in page
@@ -168,7 +183,7 @@ assert b'demoSessionExpires' not in admin and b'SIMULATION:' not in admin
 assert b'gateControls()' in admin and b'csrf_token' in script
 assets=['usr/share/router-mgmt/'+name for name in ('index.html','app.js','style.css','monitor.js','admin.js','login.css')]
 assert sum(len(entries[name][3]) for name in assets) <= 300*1024
-assert hashlib.sha256(entries['usr/share/router-mgmt/style.css'][3]).hexdigest() == '6099bfaa30d053b8ef8adb4a7d3bcc71738f81ab08bb8f4da50bfd3a44199c5a', 'Reviewed palette, CPU graph or terminal styling changed'
+assert hashlib.sha256(entries['usr/share/router-mgmt/style.css'][3]).hexdigest() == '9b1aa3458c9d401bf0ad2b36bb38050bb47f329ede198c015f18855f293c5715', 'Reviewed palette, CPU graph or terminal styling changed'
 for band in ('2','5'):
     name='etc/router-mgmt/radio'+band+'.conf'
     assert entries[name][3] == (root/name).read_bytes()

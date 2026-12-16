@@ -98,7 +98,8 @@ static const char *const files[] = {
  "etc/ssh-keys/admin/authorized_keys", "etc/ssh-keys/root/authorized_keys",
  "etc/adguard/enabled", "etc/adguard/memory", "etc/adguard/AdGuardHome.yaml",
  "etc/phoebus/confirmation-seconds",
- "run/router-mgmt/mgmtd/restore-performance-router.json"
+ "run/router-mgmt/mgmtd/restore-performance-router.json",
+ "run/router-mgmt/mgmtd/ipsec.json"
 };
 #define FILE_COUNT (sizeof(files) / sizeof(files[0]))
 static size_t file_limit(unsigned index){

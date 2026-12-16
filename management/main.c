@@ -2,6 +2,7 @@
 #include "common.h"
 #include "config-store.h"
 #include "settings.h"
+#include "administration.h"
 #include "wireless.h"
 #include "network.h"
 #include "policy.h"
@@ -138,12 +139,16 @@ int main(int argc, char **argv) {
       prctl(PR_SET_NAME, role_names[r]);
       if (r == SUPERVISOR && argc == 2 && !strcmp(argv[1], "--network-ready")) {
         extern int tailscale_boot_network_ready(void);
+        if (ipsec_boot_start()) safe_log("boot","ipsec-start",500,0);
         return tailscale_boot_network_ready() ? 1 : 0;
       }
       if (r == SUPERVISOR && argc == 2 && !strcmp(argv[1], "--restore-uplink"))
         return settings_boot_restore_uplink() ? 1 : 0;
-      if (r == SUPERVISOR && argc == 2 && !strcmp(argv[1], "--restore-config"))
-        return settings_boot_restore() ? 1 : 0;
+      if (r == SUPERVISOR && argc == 2 && !strcmp(argv[1], "--prepare-radios"))
+        return settings_boot_prepare_radios() ? 1 : 0;
+      if (r == SUPERVISOR && (argc == 2 || (argc == 3 && !strcmp(argv[2], "--radios-prepared"))) &&
+          !strcmp(argv[1], "--restore-config"))
+        return settings_boot_restore(argc == 3) ? 1 : 0;
       if (r == SUPERVISOR && argc == 2 && !strcmp(argv[1], "--wait-config"))
         return wait_config() ? 1 : 0;
       if (r == SUPERVISOR && argc == 2 && !strcmp(argv[1], "--boot-check"))

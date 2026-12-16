@@ -507,6 +507,15 @@ body:has(#app:not([hidden])) :is(.dialog,.modal,.drawer,.toast) {background:var(
 #app .processor .trace-1 {color:#f4f3e9}
 #app .processor .trace-2 {color:#9ccddd}
 #app .processor .trace-3 {color:#dbbb70}
+#app .processor .trace-4 {color:#7cdbb2}
+#app .tl-compute {gap:11px}
+.tl-aux {display:grid;grid-template-columns:max-content max-content 1fr 44px;align-items:center;gap:12px;padding-top:11px;border-top:1px solid var(--line);font:11px var(--mono)}
+.tl-aux span {color:var(--muted)}
+.tl-aux b {grid-column:4;text-align:right;font-weight:400}
+.tl-aux .tl-track {height:5px}
+#tl-aux-fill {background:#258364}
+body.console-dark #tl-aux-fill {background:#7cdbb2}
+#app .tl-cpu-caption small {font:11px var(--mono);text-transform:uppercase}
 
 /* Use the same paper, ink, rules and accent in both console themes. */
 #app .net-strip {
@@ -525,8 +534,8 @@ body:has(#app:not([hidden])) :is(.dialog,.modal,.drawer,.toast) {background:var(
 #app .logs-view {white-space:pre-wrap;background:#101111;color:#eeefe9;padding:18px;border-radius:0;tab-size:4}
 #app .service-scroll thead,#app .ts-table-scroll thead {position:sticky;top:0;background:var(--bg);z-index:1}
 #app .ts-table small {display:block;font:11px var(--mono);color:var(--muted);margin-top:6px}
-#app .ts-machine-row.selected {box-shadow:inset 3px 0 var(--hot)}
-#app .ts-machine-row {cursor:pointer}
+#app tr[data-act="select-device"].selected,#app .ts-machine-row.selected {box-shadow:inset 3px 0 var(--hot)}
+#app tr[data-act="select-device"],#app .ts-machine-row {cursor:pointer}
 #app .ts-workspace .panel {min-width:0}
 #app .ts-workspace .form-actions {flex-wrap:wrap}
 .record {display:grid;grid-template-columns:155px minmax(160px,1fr) 2fr;gap:16px;align-items:center;border-bottom:1px solid var(--line);padding:14px 6px}

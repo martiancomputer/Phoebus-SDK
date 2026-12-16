@@ -9,6 +9,7 @@
 #define CPU_FACTORY 900000u
 #define CPU_NORMAL_MAX 1200000u
 #define CPU_TURBO 1400000u
+#define CPU_SUPER_BOOST 1600000u
 struct cpu_request {char governor[24]; unsigned khz, maximum, boost;};
 struct cpu_policy {
   struct cpu_request current;
@@ -56,7 +57,7 @@ static int cpu_probe(struct cpu_policy *p) {
      !cpu_word(p->frequencies,"900000"))return -1;
   p->minimum=cpu_number(CPU_POLICY "scaling_min_freq");
   p->current.maximum=cpu_number(CPU_POLICY "scaling_max_freq");
-  if(!p->minimum||p->minimum>p->current.maximum||p->current.maximum>CPU_TURBO)return -1;
+  if(!p->minimum||p->minimum>p->current.maximum||p->current.maximum>CPU_SUPER_BOOST)return -1;
   if(!cpu_text(CPU_BOOST,boost,sizeof(boost))){
     if(strcmp(boost,"0")&&strcmp(boost,"1"))return -1;
     p->current.boost=boost[0]=='1';
@@ -87,10 +88,11 @@ static int performance_read(const char *target,char *out,size_t cap) {
       if(count++)buffer_printf(&b,",");
       buffer_string(&b,cpu_governors[i]);
     }
-  buffer_printf(&b,"],\"frequencies\":[900000%s],\"turboAvailable\":%s,\"boost\":%s,"
+  buffer_printf(&b,"],\"frequencies\":[900000%s],\"turboAvailable\":%s,\"superBoostAvailable\":%s,\"boost\":%s,"
                 "\"frequencyKhz\":%u,\"minKhz\":%u,\"maxKhz\":%u,\"lxReady\":%s}",
                 cpu_word(p.frequencies,"1200000")?",1200000":"",
-                cpu_word(p.turbo,"1400000")?"true":"false",p.current.boost?"true":"false",
+                cpu_word(p.turbo,"1400000")?"true":"false",
+                cpu_word(p.turbo,"1600000")?"true":"false",p.current.boost?"true":"false",
                 p.current.khz,p.minimum,p.current.maximum,
                 !strcmp(p.clock,"realtek_otto_timer")?"true":"false");
   return b.failed?-1:(int)b.used;
@@ -101,8 +103,11 @@ static bool cpu_safe(const struct cpu_policy *p,const struct cpu_request *r) {
   unsigned temp=cpu_number(CPU_TEMP);
   if(!temp||temp>=70000)return false;
   if(strcmp(r->governor,"userspace"))return r->khz==0&&!r->boost;
-  if(r->boost)return r->khz==CPU_TURBO&&cpu_word(p->turbo,"1400000")&&
-                     p->current.maximum>=CPU_NORMAL_MAX;
+  if(r->boost){
+    if(p->current.maximum<CPU_NORMAL_MAX||r->khz<p->minimum)return false;
+    if(r->khz==CPU_TURBO)return cpu_word(p->turbo,"1400000");
+    return r->khz==CPU_SUPER_BOOST&&cpu_word(p->turbo,"1600000")&&temp<67000;
+  }
   return r->khz==CPU_NORMAL_MAX&&cpu_word(p->frequencies,"1200000")&&
          r->khz<=p->current.maximum&&r->khz>=p->minimum;
 }
@@ -113,13 +118,13 @@ static int performance_prepare(const struct json *j,int params,const char *targe
   if(strcmp(target,"router")||json_keys(j,params,fields,has_validation?4:3)||
      (has_validation&&settings_boolean(j,params,"timingValidated",&validated))||
      settings_string(j,params,"governor",r.governor,sizeof(r.governor),true)<0||
-     settings_integer(j,params,"frequencyKhz",0,CPU_TURBO,&r.khz)||
+     settings_integer(j,params,"frequencyKhz",0,CPU_SUPER_BOOST,&r.khz)||
      settings_boolean(j,params,"boost",&turbo)||cpu_probe(&p))return -1;
   /* Automatic selection requires an explicit declaration after the
    * independent manual-transition checks. The default stays userspace. */
   if(strcmp(r.governor,"userspace")&&!validated)return -1;
   r.boost=turbo;
-  r.maximum=turbo?CPU_TURBO:p.current.boost?CPU_NORMAL_MAX:p.current.maximum;
+  r.maximum=turbo?r.khz:p.current.boost?CPU_NORMAL_MAX:p.current.maximum;
   if(!cpu_safe(&p,&r)||p.minimum>r.maximum||
      (r.khz&&r.khz<p.minimum)||(mgmt_boot_restore&&turbo))return -1;
   return settings_put(dir,"cpu-old",&p.current,sizeof(p.current),0600)||
@@ -145,12 +150,13 @@ static int cpu_set(const char *path,unsigned n) {
 static int cpu_transition(const struct cpu_request *r) {
   struct cpu_policy p;
   if(cpu_probe(&p)||!cpu_safe(&p,r)||r->maximum<CPU_FACTORY||
-     r->maximum>(r->boost?CPU_TURBO:CPU_NORMAL_MAX))return -1;
+     (r->boost?r->maximum!=r->khz:r->maximum>CPU_NORMAL_MAX))return -1;
   /* Enter manual control before changing the turbo ceiling. Reduce the
    * requested rate before removing boost so the old rate cannot linger. */
   if(strcmp(p.current.governor,"userspace")&&cpu_write(CPU_POLICY "scaling_governor","userspace"))return -1;
   if(r->boost&&!p.current.boost&&cpu_set(CPU_BOOST,1))return -1;
-  if(p.current.boost&&!r->boost&&cpu_set(CPU_POLICY "scaling_setspeed",CPU_FACTORY))return -1;
+  if(p.current.boost&&(!r->boost||r->khz<p.current.khz)&&
+     cpu_set(CPU_POLICY "scaling_setspeed",r->boost?r->khz:CPU_FACTORY))return -1;
   if((r->maximum!=p.current.maximum||r->boost!=p.current.boost)&&
      cpu_set(CPU_POLICY "scaling_max_freq",r->maximum))return -1;
   if(!r->boost&&p.current.boost&&cpu_set(CPU_BOOST,0))return -1;

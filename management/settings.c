@@ -1256,34 +1256,60 @@ static int boot_record(unsigned i, const char *component, const char *target,
   return 0;
 }
 
-static int boot_radios(unsigned first) {
+/* The uplink transaction has already created and validated the runtime
+ * directories. This process only probes capabilities and prepares candidates
+ * in private RAM. Never bring up an interface before the bridges exist. */
+enum { BOOT_RADIO_FIRST = 5 };
+static int prepare_radios(unsigned first) {
   const char *record = RUNTIME "/mgmtd/restore-radio-r5.json";
   char path[768];
   path_name(path, sizeof(path), record);
   if (access(path, F_OK) && errno == ENOENT)
-    return boot_record(first, "radio", "r24", false);
+    return boot_record(first, "radio", "r24", true);
   pid_t parent = getpid(), worker = fork();
   if (!worker) {
     if (prctl(PR_SET_PDEATHSIG, SIGKILL) || getppid() != parent) _exit(1);
     _exit(boot_record(first + 1, "radio", "r5", true) ? 1 : 0);
   }
-  int result = boot_record(first, "radio", "r24", false);
+  int result = boot_record(first, "radio", "r24", true);
   if (worker < 0)
-    return result ? -1 : boot_record(first + 1, "radio", "r5", false);
+    return result ? -1 : boot_record(first + 1, "radio", "r5", true);
   int status;
   pid_t done;
   do { done = waitpid(worker, &status, 0); } while (done < 0 && errno == EINTR);
-  if (result || done != worker || !WIFEXITED(status) || WEXITSTATUS(status)) return -1;
-  char directory[256];
-  snprintf(directory, sizeof(directory), RUNTIME "/mgmtd/boot-%u", first + 1);
+  return result || done != worker || !WIFEXITED(status) || WEXITSTATUS(status) ? -1 : 0;
+}
+
+int settings_boot_prepare_radios(void) {
+  char ready[2];
+  if (settings_read_file(RUNTIME "/mgmtd/uplink-restored", ready, sizeof(ready)) != 1 ||
+      ready[0] != '1' ||
+      settings_register_adapters(wireless_adapters, wireless_adapter_count))
+    return -1;
+  mgmt_boot_restore = true;
+  int rc = prepare_radios(BOOT_RADIO_FIRST);
+  mgmt_boot_restore = false;
+  return rc;
+}
+
+static int apply_radios(unsigned first) {
   const struct settings_adapter *adapter = find_adapter("radio");
-  uint64_t started = boottime_ms();
-  if (!adapter || adapter->apply("r5", directory, false)) return -1;
-  safe_log("boot", "radio-apply", 200, boottime_ms() - started);
+  if (!adapter) return -1;
+  for (unsigned band = 0; band < 2; band++) {
+    const char *target = band ? "r5" : "r24";
+    char file[256], path[768], directory[256];
+    snprintf(file, sizeof(file), RUNTIME "/mgmtd/restore-radio-%s.json", target);
+    path_name(path, sizeof(path), file);
+    if (access(path, F_OK) && errno == ENOENT) continue;
+    snprintf(directory, sizeof(directory), RUNTIME "/mgmtd/boot-%u", first + band);
+    uint64_t started = boottime_ms();
+    if (adapter->apply(target, directory, false)) return -1;
+    safe_log("boot", band ? "radio-apply-5" : "radio-apply-24", 200, boottime_ms() - started);
+  }
   return 0;
 }
 
-int settings_boot_restore(void) {
+int settings_boot_restore(bool radios_prepared) {
   static const struct { const char *component, *target; } order[] = {
     {"zone", "home"}, {"zone", "iot"}, {"zone", "guest"},
     {"wan", "router"}, {"ipv6", "router"},
@@ -1339,7 +1365,8 @@ int settings_boot_restore(void) {
     if (!strcmp(order[i].component, "radio") && !strcmp(order[i].target, "r24") &&
         i + 1 < sizeof(order) / sizeof(order[0]) &&
         !strcmp(order[i+1].component, "radio") && !strcmp(order[i+1].target, "r5")) {
-      if (boot_radios(i)) return -1;
+      if (i != BOOT_RADIO_FIRST || (!radios_prepared && prepare_radios(i)) ||
+          apply_radios(i)) return -1;
       ++i;
       continue;
     }

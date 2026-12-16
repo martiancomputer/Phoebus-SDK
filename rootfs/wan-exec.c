@@ -135,11 +135,19 @@ static int wait_uplink(bool dhcp)
     struct pollfd events[] = {{netlink,POLLIN,0},{watch,POLLIN,0}};
     char name[IFNAMSIZ];
     interface_name(name);
+    /* No carrier: allow for a slow 100BASE-T negotiation (observed at
+     * 13.3s), but don't spend the DHCP budget on an unplugged jack.
+     * Once carrier arrives, retain the entire original lease deadline.
+     * PPP and static configurations keep their full deadline too. */
+    const long long link_deadline = 18000;
+    bool seen_link = !dhcp;
     for (;;) {
-        if (uplink_ready(ctl, name, dhcp)) return 0;
+        if (!seen_link && carrier(ctl, name)) seen_link = true;
+        if (seen_link && uplink_ready(ctl, name, dhcp)) return 0;
         now = boot_ms();
-        if (now < 0 || now >= deadline) return 1;
-        int n = poll(events, 2, (int)(deadline-now));
+        long long until = !seen_link && link_deadline < deadline ? link_deadline : deadline;
+        if (now < 0 || now >= until) return 1;
+        int n = poll(events, 2, (int)(until-now));
         if (n < 0 && errno == EINTR) continue;
         if (n <= 0) return 1;
         for (unsigned i=0; i<2; i++) {

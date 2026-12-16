@@ -53,10 +53,33 @@ int main(int argc,char **argv) {
     assert int(cur.read_text())==1200000
     test(action='revert')
     assert int(cur.read_text())==900000
+    assert not state['superBoostAvailable']
+    test(1600000,turbo=True,ok=False)
+    (policy/'scaling_boost_frequencies').write_text('1400000 1600000 ')
+    assert test(action='read')['superBoostAvailable']
+    test(1600000,ok=False)
+    test(1600000,turbo=True,action='boot',ok=False)
+    test(1500000,turbo=True,ok=False)
+    test(1650000,turbo=True,ok=False)
+    test(1600000,gov='performance',turbo=True,checked=True,ok=False)
     test(1400000,ok=False)
     test(1400000,turbo=True,action='boot',ok=False)
     test(1400000,turbo=True)
     assert int(boost.read_text())==1 and int(cur.read_text())==1400000
+    assert test(action='read')['maxKhz']==1400000
+    test(1600000,turbo=True)
+    assert int(cur.read_text())==1600000 and test(action='read')['maxKhz']==1600000
+    test(action='revert')
+    assert int(cur.read_text())==1400000 and test(action='read')['maxKhz']==1400000
+    test(1600000,turbo=True)
+    test(1400000,turbo=True)
+    assert int(cur.read_text())==1400000 and test(action='read')['maxKhz']==1400000
+    test(900000)
+    assert test(action='read')['maxKhz']==1200000 and int(boost.read_text())==0
+    temp.write_text('67000\n')
+    test(1600000,turbo=True,ok=False)
+    temp.write_text('58000\n')
+    test(1600000,turbo=True)
     test(action='revert')
     assert int(boost.read_text())==0 and int(cur.read_text())==900000
     test(gov='schedutil',ok=False)

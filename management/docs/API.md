@@ -375,6 +375,7 @@ Returns one telemetry sample:
   "sample_time": "2026-10-23T10:01:00Z",
   "uptime_seconds": 86460,
   "cpu_usage_percent": 9.4,
+  "rlx5281": {"enabled": false, "clock_khz": 0, "usage_percent": null},
   "memory_available_bytes": 144703488,
   "interfaces": [
     {
@@ -715,6 +716,19 @@ The browser export contains supported public settings only. Restore imports
 one reviewed section at a time using its current revision and normal apply
 checks. Private keys, passwords and VPN profile secrets are excluded.
 
+## Auxiliary processor telemetry
+
+The optional snapshot field `rlx5281` stays separate from `cpus` and
+the aggregate Linux CPU utilization. A null object means hardware status
+is unavailable. The board's read-only `rlx5281_clock_khz` attribute
+returns zero while the auxiliary core is disabled. Positive values
+describe the configured clock and do not establish mailbox activity.
+Utilization requires a valid, current `rlx5281_usage_permille` reading
+from an auxiliary workload driver, in the range 0–1000. The base firmware
+does not start an auxiliary workload or supply that optional counter.
+The dashboard leaves gaps for missing observations. Only actual usage
+samples count the auxiliary core as online.
+
 ## Performance and Ethernet telemetry
 
 The settings adapter `performance/router` represents the single CPUFreq
@@ -725,8 +739,11 @@ come from the existing telemetry stream so ordinary activity does not make
 a review stale. Reads with `available=false` expose no controls.
 
 A manual change uses `governor=userspace` and one listed `frequencyKhz`.
-Only an explicit `boost=true` with 1400000 kHz can select experimental
-turbo. Its activation ends at reboot. Automatic governors require a zero
+Normal Boost uses 1400000 kHz and Super Boost uses 1600000 kHz.
+Both require explicit `boost=true` and end at reboot. The adapter reports
+`turboAvailable` and `superBoostAvailable` independently from the kernel's
+boost table. Super Boost requires a valid sensor reading below 67 °C at
+admission. Each selection caps the policy at the chosen rate. Automatic governors require a zero
 manual rate, boost off and `timingValidated=true` after the operator has
 checked timing on this build. This declaration does not run a hardware
 test. Ordinary confirmed policies replay on boot only if the adapter can

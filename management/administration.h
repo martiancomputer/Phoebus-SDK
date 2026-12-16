@@ -5,6 +5,7 @@
 extern const struct settings_adapter administration_adapters[];
 extern const size_t administration_adapters_count;
 uint64_t administration_tick(void);
+int ipsec_boot_start(void);
 int administration_firewall(void);
 int administration_operation(const char *operation, const struct json *json,
                              int params, char *output, size_t capacity);

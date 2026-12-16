@@ -94,4 +94,54 @@ if ip netns exec peer ping -6 -c 1 -W 1 2001:db8:2::1 >/dev/null 2>&1; then exit
 ip netns exec peer ping -c 1 -W 2 198.18.0.100
 printf '%s\n' 'PASS real IPv4/IPv6 exit forwarding, NAT and disable/revocation'
 
+# Model the ordinary Home-to-WAN forwarding rules outside the policy chain.
+ip netns exec client ip addr add 198.18.0.172/32 dev eth0
+ip netns exec internet ip route add 198.18.0.0/24 via 192.0.2.2
+iptables -A FORWARD -i br0 -o wan-test -j ACCEPT
+iptables -A FORWARD -i wan-test -o br0 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+if ip netns exec client ping -I 198.18.0.172 -c1 -W1 192.0.2.1 >/dev/null 2>&1; then
+    echo 'FAIL secondary IP bypassed a fail-closed VPN' >&2
+    exit 1
+fi
+TEST_RESERVATION=1 "$1"
+ip netns exec client ping -I 198.18.0.100 -c1 -W2 192.0.2.1
+ip netns exec client ping -I 198.18.0.172 -c1 -W2 192.0.2.1
+# A direct DNS query should traverse WAN from either address. Use a
+# private responder which returns a matching NOERROR response to each query.
+ip netns exec internet python3 - <<'PYTHON' &
+import socket
+with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as sock:
+    sock.bind(('192.0.2.1',53))
+    sock.settimeout(5)
+    for i in range(2):
+        data,peer=sock.recvfrom(512)
+        sock.sendto(data[:2]+bytes.fromhex('8180')+data[4:],peer)
+PYTHON
+server=$!
+ip netns exec client python3 - <<'PYTHON'
+import socket,time
+time.sleep(0.15)
+for host in (100,172):
+    with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as sock:
+        sock.settimeout(2)
+        sock.bind((f'198.18.0.{host}',0))
+        sock.connect(('192.0.2.1',53))
+        query=bytes.fromhex('01230100000100000000000004746573740000010001')
+        sock.send(query)
+        assert sock.recv(512)==query[:2]+bytes.fromhex('8180')+query[4:]
+PYTHON
+wait "$server"
+echo 'PASS reservation-only Home alias forwarding, UDP DNS and VPN isolation'
+# Protect the site even when WAN is up but the XFRM interface is missing.
+ip netns exec internet ip addr add 198.18.1.1/32 dev lo
+ip netns exec client ping -c1 -W2 198.18.1.1
+TEST_IPSEC=1 TEST_RESERVATION=1 "$1"
+iptables -C UI_MGMT_I -i wan-test -s 192.0.2.1 -p udp --dport 500 -j ACCEPT
+iptables -C UI_MGMT_I -i wan-test -s 192.0.2.1 -p udp --dport 4500 -j ACCEPT
+if ip netns exec client ping -c1 -W1 198.18.1.1 >/dev/null; then
+    echo 'FAIL protected subnet leaked onto WAN' >&2
+    exit 1
+fi
+ip netns exec client ping -c1 -W2 192.0.2.1
+echo 'PASS IPsec peer ingress and fail-closed site routing with ordinary WAN alive'
 NAMESPACE

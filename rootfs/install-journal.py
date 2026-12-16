@@ -23,3 +23,6 @@ insert('networking/udhcp/dhcpd.c','\tadd_lease(packet.chaddr, packet.yiaddr,\n',
 			packet.chaddr[4],packet.chaddr[5],inet_ntoa((struct in_addr){.s_addr=packet.yiaddr}),name);
 	}
 ''')
+# A DISCOVER with option 50 must obey the same reservations as a pool walk.
+insert('networking/udhcp/dhcpd.c','\t\t /* and the IP is in the lease range */',
+       '\t\t && !is_nip_reserved_as_static(requested_nip)\n')

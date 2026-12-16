@@ -122,7 +122,7 @@ static unsigned long long be(const unsigned char *p, unsigned n) {
 #define DEVICE_LIMIT 32
 struct observed_device {
   unsigned char mac[6];
-  char ip[INET_ADDRSTRLEN], name[21], medium[IFNAMSIZ];
+  char ip[INET_ADDRSTRLEN], alternate[INET_ADDRSTRLEN], name[21], medium[IFNAMSIZ];
   unsigned zone;
   bool neighbor;
 };
@@ -178,8 +178,14 @@ static void devices(struct buffer *output) {
           truncated = true;
           continue;
         }
-        strcpy(item->ip, ip);
-        item->neighbor = true;
+        if (item->zone != zone) { truncated = true; continue; }
+        if (!item->neighbor) {
+          strcpy(item->ip, ip);
+          item->neighbor = true;
+        } else if (strcmp(item->ip, ip)) {
+          if (*item->alternate && strcmp(item->alternate, ip)) truncated = true;
+          else strcpy(item->alternate, ip);
+        }
       }
     }
   }
@@ -204,9 +210,16 @@ static void devices(struct buffer *output) {
         truncated = true;
         continue;
       }
-      if (!item->neighbor &&
-          !inet_ntop(AF_INET, lease + 4, item->ip, sizeof(item->ip)))
-        continue;
+      char leased[INET_ADDRSTRLEN];
+      if (item->zone != zone ||
+          !inet_ntop(AF_INET, lease + 4, leased, sizeof(leased))) continue;
+      /* Prefer an observed DHCP address over its alias regardless of ARP
+       * order. A stale lease alone cannot replace a live neighbor. */
+      if (!item->neighbor) strcpy(item->ip, leased);
+      else if (!strcmp(leased, item->alternate)) {
+        strcpy(item->alternate, item->ip);
+        strcpy(item->ip, leased);
+      }
       memcpy(item->name, lease + 14, 20);
       for (unsigned i = 0; i < 20 && item->name[i]; i++)
         if ((unsigned char)item->name[i] < 32 ||
@@ -263,6 +276,10 @@ static void devices(struct buffer *output) {
     buffer_string(output, mac);
     buffer_printf(output, ",\"ip\":");
     buffer_string(output, item->ip);
+    if (*item->alternate) {
+      buffer_printf(output, ",\"alternateIp\":");
+      buffer_string(output, item->alternate);
+    }
     buffer_printf(output, ",\"name\":");
     buffer_string(output, *item->name ? item->name : item->ip);
     buffer_printf(output, ",\"status\":");

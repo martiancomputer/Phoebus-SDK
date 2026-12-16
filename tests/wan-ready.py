@@ -22,7 +22,7 @@ Path('/run/wan_iface').write_text('gate0')
 source=Path(__file__).resolve().parents[1]/'rootfs/wan-exec.c'
 with tempfile.TemporaryDirectory() as tmp:
     # The test host is not freshly booted. Replace only the deadline constants.
-    s=source.read_text().replace('now + 15000','now + 1200').replace('28000','INT64_MAX')
+    s=source.read_text().replace('now + 15000','now + 1200').replace('28000','INT64_MAX').replace('link_deadline = 18000','link_deadline = now + 650')
     program=Path(tmp)/'test'
     subprocess.run(['cc','-O2','-Wall','-Wextra','-Werror','-include','stdint.h',
                     '-x','c','-','-o',program],input=s,text=True,check=True)
@@ -41,6 +41,10 @@ with tempfile.TemporaryDirectory() as tmp:
     blocked(child)
     assert wait('configured').wait(timeout=2)==0
     marker=Path('/run/resolver/wan-bound')
+    # Let the short no-carrier deadline expire. With a link but no
+    # completed DHCP callback, the longer deadline must still apply.
+    time.sleep(.44)
+    assert child.poll() is None
     marker.write_text('other0')
     blocked(child)
     new=marker.with_suffix('.new')
@@ -52,7 +56,7 @@ with tempfile.TemporaryDirectory() as tmp:
     t=time.monotonic()
     child=wait()
     blocked(child)
-    assert child.wait(timeout=3)==1 and 1.1<time.monotonic()-t<2.5
+    assert child.wait(timeout=3)==1 and 0.55<time.monotonic()-t<1.1
     run('ip','link','set','gate0','up')
     if 'default' in subprocess.check_output(['ip','route'],text=True):
         run('ip','route','del','default','dev','gate0')

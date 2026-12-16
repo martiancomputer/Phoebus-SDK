@@ -48,9 +48,11 @@ int main(int argc, char **argv) {
   assert(!settings_put(RUNTIME "/mgmtd", "restore-radio-r24.json", "{}", 2, 0600));
   if (overlap)
     assert(!settings_put(RUNTIME "/mgmtd", "restore-radio-r5.json", "{}", 2, 0600));
-  int rc = boot_radios(5);
+  int rc = prepare_radios(BOOT_RADIO_FIRST);
+  assert(applied == 0);
+  if (!rc) rc = apply_radios(BOOT_RADIO_FIRST);
   assert((rc == 0) == (fail == 0 || fail == 4));
-  assert(applied == (fail == 1 ? 0 : (fail == 2 || fail == 4) ? 1 : 2));
+  assert(applied == (fail == 1 || fail == 2 ? 0 : fail == 4 ? 1 : 2));
   assert(waitpid(-1, NULL, WNOHANG) == -1 && errno == ECHILD);
   return 0;
 }

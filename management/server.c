@@ -741,14 +741,26 @@ static struct {
   struct cpu_sample cpus[17];
   uint64_t memory[9];
   unsigned memory_fields;
-  long temperature, frequency;
+  long temperature, frequency, rlx_khz, rlx_permille;
   struct counter interface[8];
   char wan[16];
 } telemetry;
+/* Use the normal telemetry cadence. Never treat an enabled PLL as load.
+ * An absent attribute or invalid reading stays unknown, including on older BSPs. */
+static long rlx_read(unsigned index, const char *attr, long max) {
+  char path[128], text[32], *end;
+  snprintf(path, sizeof(path), "/sys/class/hwmon/hwmon%u/rlx5281_%s", index, attr);
+  if (read_small(path, text, sizeof(text)) <= 0 || text[0] < '0' || text[0] > '9')
+    return -1;
+  long value = strtol(text, &end, 10);
+  return (*end && strcmp(end, "\n")) || value < 0 || value > max ? -1 : value;
+}
+
 static void sample_read(void) {
   uint64_t now = boottime_ms(), elapsed = now - telemetry.previous_ms;
   char buf[4096];
   telemetry.temperature = telemetry.frequency = -1;
+  telemetry.rlx_khz = telemetry.rlx_permille = -1;
   telemetry.cpu_valid = false;
   telemetry.memory_fields = 0;
   telemetry.loads_valid = false;
@@ -854,6 +866,9 @@ static void sample_read(void) {
     snprintf(path, sizeof(path), "/sys/class/hwmon/hwmon%u/name", i);
     if (read_small(path, name, sizeof(name)) > 0 &&
         !strcmp(name, "rtl9607c\n")) {
+      telemetry.rlx_khz = rlx_read(i, "clock_khz", 1625000);
+      if (telemetry.rlx_khz > 0)
+        telemetry.rlx_permille = rlx_read(i, "usage_permille", 1000);
       snprintf(path, sizeof(path), "/sys/class/hwmon/hwmon%u/temp1_input", i);
       if (read_small(path, value, sizeof(value)) > 0) {
         char *end;
@@ -1063,7 +1078,19 @@ int sample_json(char *out, size_t cap, unsigned kind) {
           buffer_printf(&b, "null");
         buffer_printf(&b, "}");
       }
-    buffer_printf(&b, "],\"load_averages\":[");
+    buffer_printf(&b, "],\"rlx5281\":");
+    if (telemetry.rlx_khz < 0) {
+      buffer_printf(&b, "null");
+    } else {
+      buffer_printf(&b, "{\"enabled\":%s,\"clock_khz\":%ld,\"usage_percent\":",
+                    telemetry.rlx_khz ? "true" : "false", telemetry.rlx_khz);
+      if (telemetry.rlx_permille >= 0)
+        buffer_printf(&b, "%.1f", telemetry.rlx_permille / 10.0);
+      else
+        buffer_printf(&b, "null");
+      buffer_printf(&b, "}");
+    }
+    buffer_printf(&b, ",\"load_averages\":[");
     for (unsigned i = 0; i < 3; i++) {
       if (i)
         buffer_printf(&b, ",");

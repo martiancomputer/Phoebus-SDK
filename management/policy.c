@@ -4,6 +4,7 @@
 #include "platform.h"
 #include "vpn.h"
 #include "wireless.h"
+#include "ipsec-config.h"
 #include <arpa/inet.h>
 #include <ctype.h>
 #include <errno.h>
@@ -102,7 +103,13 @@ static bool in_zone(const char *ip, const char *zone) {
 /* One bounded read per zone per refresh. Reuse the same validated
  * snapshot for every device. Never infer a DHCP binding from ARP. */
 struct lease_binding { unsigned char mac[6]; char ip[16], zone[6]; };
-static int collect_bindings(struct lease_binding *bindings, unsigned count) {
+static int collect_bindings(struct lease_binding *bindings, unsigned count,
+                            const struct device_policy *claim) {
+  struct in_addr address;
+  unsigned owner[6];
+  if (claim && (inet_pton(AF_INET, claim->ip, &address) != 1 ||
+                sscanf(claim->mac, "%x:%x:%x:%x:%x:%x", owner, owner+1, owner+2,
+                       owner+3, owner+4, owner+5) != 6)) return -1;
   time_t now = time(NULL);
   if (now < 0) return -1;
   for (unsigned z = 0; z < 3; z++) {
@@ -121,11 +128,18 @@ static int collect_bindings(struct lease_binding *bindings, unsigned count) {
     if (n < 8 || n != st.st_size || n == sizeof(bytes) || (n-8)%36) return -1;
     uint64_t written = 0;
     for (unsigned i = 0; i < 8; i++) written = (written << 8) | bytes[i];
-    if (written > (uint64_t)now) continue;
+    if (written > (uint64_t)now) {
+      if (claim) return -1;
+      continue;
+    }
     for (size_t at = 8; at < (size_t)n; at += 36) {
       uint32_t remaining;
       memcpy(&remaining, bytes + at, sizeof(remaining));
       if (ntohl(remaining) <= (uint64_t)now - written) continue;
+      if (claim && !memcmp(&address.s_addr, bytes + at + 4, 4)) {
+        for (unsigned i = 0; i < 6; i++)
+          if (bytes[at + 8 + i] != owner[i]) return 1;
+      }
       for (unsigned i = 0; i < count; i++) {
         struct lease_binding *binding = &bindings[i];
         if (*binding->ip || memcmp(binding->mac, bytes + at + 8, 6)) continue;
@@ -137,6 +151,33 @@ static int collect_bindings(struct lease_binding *bindings, unsigned count) {
   }
   return 0;
 }
+/* ARP can veto a claim. It must never authorize a change of identity. */
+static int reservation_conflict(const struct device_policy *claim) {
+  int rc = collect_bindings(NULL, 0, claim);
+  if (rc) return rc;
+  char bridge[IFNAMSIZ];
+  if (wireless_zone_bridge(claim->zone, bridge, sizeof(bridge))) return -1;
+  int fd = fixed_open("/proc/net/arp", O_RDONLY, 0);
+  if (fd < 0) return -1;
+  FILE *arp = fdopen(fd, "r");
+  if (!arp) { close_fd(&fd); return -1; }
+  char line[256];
+  unsigned lines = 0;
+  while (fgets(line, sizeof(line), arp)) {
+    char ip[16], mac[18], iface[IFNAMSIZ];
+    unsigned type, flags;
+    if (++lines > 4096 || !strchr(line, '\n')) { rc = -1; break; }
+    if (sscanf(line, "%15s %x %x %17s %*s %15s", ip, &type, &flags, mac, iface) == 5 &&
+        type == 1 && (flags & 2) && !strcmp(iface, bridge) &&
+        !strcmp(ip, claim->ip) && strcasecmp(mac, claim->mac)) {
+      rc = 1;
+      break;
+    }
+  }
+  if (!lines || ferror(arp)) rc = -1;
+  fclose(arp);
+  return rc;
+}
 static int lease_identity(const char *mac, char ip[16], char zone[6], bool dhcp_only) {
   struct lease_binding binding = {0};
   unsigned requested[6];
@@ -144,7 +185,7 @@ static int lease_identity(const char *mac, char ip[16], char zone[6], bool dhcp_
       sscanf(mac, "%x:%x:%x:%x:%x:%x", requested, requested + 1, requested + 2,
              requested + 3, requested + 4, requested + 5) != 6) return -1;
   for (unsigned i = 0; i < 6; i++) binding.mac[i] = requested[i];
-  if (collect_bindings(&binding, 1)) return -1;
+  if (collect_bindings(&binding, 1, NULL)) return -1;
   if (*binding.ip) {
     strcpy(ip, binding.ip);
     strcpy(zone, binding.zone);
@@ -511,7 +552,7 @@ static int policy_read_component(const char *component, const char *target,
     buffer_printf(&b, "{\"blocked\":%s}", d->blocked ? "true" : "false");
   else if (!strcmp(component, "reserve") && d) {
     buffer_printf(&b,
-                  "{\"reserved\":%s,\"ip\":", d->reserved ? "true" : "false");
+                  "{\"customAddress\":true,\"reserved\":%s,\"ip\":", d->reserved ? "true" : "false");
     buffer_string(&b, d->ip);
     buffer_printf(&b, "}");
   } else if (!strcmp(component, "device-route") && d) {
@@ -607,6 +648,8 @@ static bool home_ipv6_forwarding_active(void) {
   return false;
 }
 
+static int refresh_lease_addresses(struct policy_model *model);
+
 static int policy_prepare_component(const char *component, const struct json *j,
                                     int params, const char *target,
                                     const char *directory) {
@@ -656,11 +699,43 @@ static int policy_prepare_component(const char *component, const struct json *j,
                         d->reserved) < 0)
       goto done;
     if (d->reserved) {
-      if (!in_zone(address, d->zone))
+      if (!in_zone(address, d->zone)) {
+        const char reason[] = "reservation_outside_zone";
+        settings_put(directory, "adapter-failure", reason, sizeof(reason)-1, 0600);
         goto done;
+      }
       strcpy(d->ip, address);
+      if (!mgmt_boot_restore) {
+        int conflict = reservation_conflict(d);
+        if (conflict > 0) goto conflict;
+        if (conflict < 0) {
+          const char reason[] = "reservation_check_failed";
+          settings_put(directory, "adapter-failure", reason, sizeof(reason)-1, 0600);
+          goto done;
+        }
+      }
+    } else {
+      char current[16], zone[6];
+      if (!lease_identity(d->mac, current, zone, true) && !strcmp(zone, d->zone))
+        strcpy(d->ip, current);
     }
   } else if (!strcmp(component, "device-route") && d) {
+    /* A DHCP swap can leave the selected client's new IP on a stale
+     * row. Resolve the whole snapshot before validating the route.
+     * Compaction may move the selected device, so look it up by MAC. */
+    int refreshed = refresh_lease_addresses(model);
+    if (refreshed >= 0) {
+      d = NULL;
+      for (unsigned i = 0; i < model->count; i++)
+        if (!strcasecmp(target, model->devices[i].mac))
+          d = &model->devices[i];
+    }
+    if (refreshed < 0 || !d) {
+      const char *reason = refreshed == -1 ? "lease_snapshot_unavailable"
+                                           : "device_address_conflict";
+      settings_put(directory, "adapter-failure", reason, strlen(reason), 0600);
+      goto done;
+    }
     const char *const keys[] = {"via", "mode", "failClosed", "exitNode"};
     if (json_keys(j, params, keys,
                   json_get(j, params, "exitNode") >= 0 ? 4 : 3) ||
@@ -699,8 +774,10 @@ static int policy_prepare_component(const char *component, const struct json *j,
   for (unsigned i = 0; i < model->count; i++) {
     total += model->devices[i].count;
     for (unsigned k = 0; k < i; k++)
-      if (!strcmp(model->devices[i].ip, model->devices[k].ip))
+      if (!strcmp(model->devices[i].ip, model->devices[k].ip)) {
+        if (!strcmp(component, "reserve")) goto conflict;
         goto done;
+      }
   }
   if (total > RULES_TOTAL)
     goto done;
@@ -734,11 +811,15 @@ static int policy_prepare_component(const char *component, const struct json *j,
       size_t length = end ? (size_t)(end - line) : strlen(line);
       char mac[18], ip[16];
       bool skip = false;
-      if (sscanf(line, "static_lease %17s %15s", mac, ip) == 2) {
+      if (end) *end = '\0';
+      char keyword[32];
+      if (sscanf(line, "%31s", keyword) == 1 && !strcasecmp(keyword, "static_lease")) {
+        if (sscanf(line, "%*s %17s %15s", mac, ip) != 2 ||
+            !mac_address(mac) || !settings_ipv4(ip)) goto done;
         if (!strcasecmp(mac, d->mac))
           skip = true;
         else if (d->reserved && !strcmp(ip, d->ip))
-          goto done;
+          goto conflict;
       }
       if (!skip)
         buffer_printf(&b, "%.*s\n", (int)length, line);
@@ -759,12 +840,17 @@ static int policy_prepare_component(const char *component, const struct json *j,
       goto done;
   }
   result = 0;
+  goto done;
+conflict:
+  settings_put(directory, "adapter-failure", "reservation_conflict",
+               sizeof("reservation_conflict") - 1, 0600);
 done:
   free(text);
   free(model);
   return result;
 }
 
+static int policy_reconcile_wait(unsigned wait_ms, bool reservation);
 static int policy_apply(const char *target, const char *directory,
                         bool rollback) {
   (void)target;
@@ -773,7 +859,8 @@ static int policy_apply(const char *target, const char *directory,
                : settings_install(directory, "policy-new", POLICY_STATE, 0600))
     return -1;
   char path[96], name[64];
-  if (settings_get(directory, "policy-dhcp-path", path, sizeof(path)) > 0) {
+  bool reservation = settings_get(directory, "policy-dhcp-path", path, sizeof(path)) > 0;
+  if (reservation) {
     if (rollback ? settings_restore_file(directory, "policy-dhcp", path)
                  : settings_install(directory, "policy-new-dhcp", path, 0600))
       result = -1;
@@ -785,7 +872,7 @@ static int policy_apply(const char *target, const char *directory,
   if (rollback && settings_restore_file(directory, "policy-dns",
                                         "/etc/dnsmasq-policy.conf"))
     result = -1;
-  if (policy_reconcile())
+  if (policy_reconcile_wait(0, reservation && !rollback))
     result = -1;
   return result;
 }
@@ -1147,8 +1234,8 @@ static void policy_timing(uint64_t *start, const char *name) {
 }
 
 /* dnsmasq is already started by boot-local-services. Reuse an exact,
- * root-owned policy only on boot without dynamically flushed address sets.
- * Runtime edits and rollback always retain their existing reload semantics.
+ * root-owned policy on boot or a reservation edit without flushed sets.
+ * Rollback must reload even when it has already restored the original file.
  */
 static bool dns_policy_matches(const char *data, size_t len, char *scratch, size_t cap) {
   int fd = fixed_open("/etc/dnsmasq-policy.conf", O_RDONLY | O_NONBLOCK, 0);
@@ -1164,7 +1251,7 @@ static bool dns_policy_matches(const char *data, size_t len, char *scratch, size
   return matches;
 }
 
-static int reconcile_locked(const struct policy_model *model, bool boot) {
+static int reconcile_locked(const struct policy_model *model, bool boot, bool reservation) {
   uint64_t started = boot ? boottime_ms() : 0;
   char wan[IFNAMSIZ];
   if (read_small("/run/wan_iface", wan, sizeof(wan)) <= 0)
@@ -1296,6 +1383,22 @@ static int reconcile_locked(const struct policy_model *model, bool boot) {
     buffer_printf(&f,"-A UI_MGMT_I -i tailscale0 -s 100.64.0.0/10 -p tcp --dport %u -j ACCEPT\n",MGMT_HTTPS_PORT);
     buffer_printf(&x,"-A UI_MGMT_I -i tailscale0 -s fd7a:115c:a1e0::/48 -p tcp --dport %u -j ACCEPT\n",MGMT_HTTPS_PORT);
   }
+  struct ike_profile ike={0};
+  if (ike_load(&ike)) goto done;
+  explicit_bzero(ike.secret,sizeof(ike.secret));
+  if (ike.enabled) {
+    /* No address in this site may leave over a plaintext or fallback route. */
+    buffer_printf(&f,
+      "-A UI_MGMT_F -d %s ! -o ipsec0 -j DROP\n"
+      "-A UI_MGMT_F -s %s ! -i ipsec0 -j DROP\n"
+      "-A UI_MGMT_I -i ipsec0 -j DROP\n"
+      "-A UI_MGMT_I -i %s -s %s -p udp --dport 500 -j ACCEPT\n"
+      "-A UI_MGMT_I -i %s -s %s -p udp --dport 4500 -j ACCEPT\n"
+      "-A UI_MGMT_I -i %s -s %s -p esp -j ACCEPT\n",
+      ike.remote,ike.remote,wan,ike.peer,wan,ike.peer,wan,ike.peer);
+    buffer_printf(&n,"-A UI_MGMT_S -o ipsec0 -j ACCEPT\n");
+    buffer_printf(&m,"-A UI_MGMT_M -i br0 -d %s -j RETURN\n",ike.remote);
+  }
   if (client_exceptions(&f, model)) goto done;
   for (unsigned i = 0; i < 3; i++)
     for (unsigned k = 0; k < 3; k++)
@@ -1392,9 +1495,25 @@ static int reconcile_locked(const struct policy_model *model, bool boot) {
           buffer_printf(&f, " -j %s\n", pass ? "ACCEPT" : "DROP");
         }
       }
-    buffer_printf(&f,
-                  "-A UI_MGMT_F -i %s -m mac --mac-source %s ! -s %s -j DROP\n",
-                  bridge, device->mac, device->ip);
+    /* A DHCP preference is not an access policy. During renewal an
+     * unrestricted Home host may still use its previous LAN address on
+     * WAN. Never grant traffic here; normal forwarding rules still apply. */
+    if (!restricted && !strcmp(device->zone, "home")) {
+      char gateway[16];
+      unsigned prefix;
+      if (wireless_zone_network("home", gateway, sizeof(gateway), &prefix))
+        goto done;
+      buffer_printf(&f,
+          "-A UI_MGMT_F -i br0 -m mac --mac-source %s ! -s %s/%u -j DROP\n"
+          "-A UI_MGMT_F -i br0 -m mac --mac-source %s -s %s -j DROP\n"
+          "-A UI_MGMT_F -i br0 -m mac --mac-source %s ! -s %s ! -o %s -j DROP\n",
+          device->mac, gateway, prefix, device->mac, gateway,
+          device->mac, device->ip, wan);
+    } else {
+      buffer_printf(&f,
+          "-A UI_MGMT_F -i %s -m mac --mac-source %s ! -s %s -j DROP\n",
+          bridge, device->mac, device->ip);
+    }
     if (!strcmp(device->zone, "home"))
       buffer_printf(&f,
                     "-A UI_MGMT_F -i br0 -s %s -o tailscale0 -m connmark "
@@ -1417,6 +1536,17 @@ static int reconcile_locked(const struct policy_model *model, bool boot) {
             "conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT\n",
             device->ip, iface, iface, device->ip);
     }
+  }
+  if (ike.enabled) {
+    char gateway[16];
+    unsigned prefix;
+    if (wireless_zone_network("home",gateway,sizeof(gateway),&prefix)) goto done;
+    buffer_printf(&f,
+      "-A UI_MGMT_F -i br0 -o ipsec0 -s %s/%u -d %s -j ACCEPT\n"
+      "-A UI_MGMT_F -i ipsec0 -o br0 -s %s -d %s/%u%s -j ACCEPT\n"
+      "-A UI_MGMT_F -i ipsec0 -j DROP\n-A UI_MGMT_F -o ipsec0 -j DROP\n",
+      gateway,prefix,ike.remote,ike.remote,gateway,prefix,
+      ike.inbound?"":" -m conntrack --ctstate ESTABLISHED,RELATED");
   }
   for (unsigned i = 0; i < model->forward_count; i++)
     if (model->forwards[i].enabled) {
@@ -1619,7 +1749,7 @@ static int reconcile_locked(const struct policy_model *model, bool boot) {
     goto done;
   policy_timing(&started, "policy-hooks");
   stage = "dns-ssh-finalize";
-  if (!boot || s.used || sf.used ||
+  if ((!boot && !reservation) || s.used || sf.used ||
       !dns_policy_matches(d.s, d.used, existing_routes, sizeof(existing_routes))) {
     if (platform_write("/etc/dnsmasq-policy.conf", d.s, d.used, 0600) ||
         restart("dnsmasq")) goto done;
@@ -1660,7 +1790,7 @@ int policy_interface_used(const char *interface) {
 }
 
 /* Startup may overlap the independent LAN SSH firewall transaction. Only the
- * boot caller waits; API/event-loop callers retain nonblocking contention.
+ * boot and dedicated lease workers wait; API callers remain nonblocking.
  */
 static int policy_lock(int fd, unsigned wait_ms) {
   if (!flock(fd, LOCK_EX | LOCK_NB)) return 0;
@@ -1748,7 +1878,7 @@ out:
   return result;
 }
 
-static int policy_reconcile_wait(unsigned wait_ms) {
+static int policy_reconcile_wait(unsigned wait_ms, bool reservation) {
   uint64_t started = wait_ms ? boottime_ms() : 0;
   if (mgmt_boot_restore) return 0;
   struct policy_model *model = calloc(1, sizeof(*model));
@@ -1764,7 +1894,7 @@ static int policy_reconcile_wait(unsigned wait_ms) {
   policy_timing(&started, "policy-lock");
   if (load_model(model)) goto done;
   policy_timing(&started, "policy-model");
-  result = reconcile_locked(model, wait_ms != 0);
+  result = reconcile_locked(model, wait_ms != 0, reservation);
   goto finished;
 done:
   fprintf(stderr, "policy: lock-or-model failed (errno %d)\n", errno);
@@ -1786,7 +1916,7 @@ static int refresh_lease_addresses(struct policy_model *model) {
     if (sscanf(model->devices[i].mac, "%hhx:%hhx:%hhx:%hhx:%hhx:%hhx",
                mac, mac+1, mac+2, mac+3, mac+4, mac+5) != 6) return -1;
   }
-  if (collect_bindings(bindings, model->count)) return -1;
+  if (collect_bindings(bindings, model->count, NULL)) return -1;
   for (unsigned i = 0; i < model->count; i++) {
     struct device_policy *d = &model->devices[i];
     const char *ip = bindings[i].ip, *zone = bindings[i].zone;
@@ -1795,9 +1925,37 @@ static int refresh_lease_addresses(struct policy_model *model) {
       strcpy(d->ip, ip); strcpy(d->zone, zone); changed = true;
     }
   }
-  for (unsigned i = 0; i < model->count; i++)
-    for (unsigned j = 0; j < i; j++)
-      if (!strcmp(model->devices[i].ip, model->devices[j].ip)) return -1;
+  /* Only a current DHCP binding can displace an expired, unrestricted
+   * Home entry. Never resolve competing live leases, reservations, blocks
+   * or VPN rules by deleting the policy. No ARP-based eviction. */
+  bool stale[DEVICES_MAX] = {false};
+  for (unsigned i = 0; i < model->count; i++) {
+    for (unsigned j = 0; j < i; j++) {
+      if (strcmp(model->devices[i].ip, model->devices[j].ip)) continue;
+      if (!!*bindings[i].ip == !!*bindings[j].ip) return -2;
+      unsigned winner = *bindings[i].ip ? i : j;
+      if (strcmp(bindings[winner].ip, model->devices[winner].ip) ||
+          strcmp(bindings[winner].zone, model->devices[winner].zone)) return -2;
+      unsigned loser = winner == i ? j : i;
+      const struct device_policy *old = &model->devices[loser];
+      if (old->reserved || old->blocked || old->count || old->fail_closed ||
+          *old->exit_node || strcmp(old->zone,"home") || strcmp(old->via,"direct") ||
+          strcmp(old->mode,"all") || strcmp(model->devices[i].zone, model->devices[j].zone))
+        return -2;
+      stale[loser] = true;
+    }
+  }
+  unsigned kept = 0;
+  for (unsigned i = 0; i < model->count; i++) {
+    if (stale[i]) continue;
+    if (kept != i) model->devices[kept] = model->devices[i];
+    kept++;
+  }
+  if (kept < model->count) {
+    memset(model->devices + kept, 0, (model->count - kept) * sizeof(model->devices[0]));
+    model->count = kept;
+    changed = true;
+  }
   return changed ? 1 : 0;
 }
 int policy_refresh_leases(void) {
@@ -1807,7 +1965,9 @@ int policy_refresh_leases(void) {
   struct stat st;
   if (lock < 0 || fstat(lock, &st) || !S_ISREG(st.st_mode) ||
       st.st_uid != (mgmt_test ? geteuid() : 0) || (st.st_mode & 0022) ||
-      policy_lock(lock, 0) || load_model(model)) goto out;
+      /* A lease worker runs outside the management event loop. Wait for
+       * the initial SSH transaction instead of failing and retrying. */
+      policy_lock(lock, 3000) || load_model(model)) goto out;
   int changed = refresh_lease_addresses(model);
   if (changed < 0) goto out;
   /* A killed worker or failed readback must not make mode 4 the next
@@ -1827,7 +1987,7 @@ int policy_refresh_leases(void) {
   path_name(path, sizeof(path), marker);
   if (length >= 0 &&
       (n == 1 || !settings_put(RUNTIME "/mgmtd", "lease-resume", saved, 1, 0600)) &&
-      !settings_offload_quiesce() && !reconcile_locked(model, false) &&
+      !settings_offload_quiesce() && !reconcile_locked(model, false, false) &&
       !settings_put(RUNTIME "/mgmtd", "policy.json", text, (size_t)length, 0600) &&
       !settings_offload_restore(mode) && !unlink(path)) result = 0;
   free(text);
@@ -1835,8 +1995,8 @@ out:
   close_fd(&lock); free(model); return result;
 }
 
-int policy_reconcile(void) { return policy_reconcile_wait(0); }
-int policy_reconcile_boot(void) { return policy_reconcile_wait(20000); }
+int policy_reconcile(void) { return policy_reconcile_wait(0, false); }
+int policy_reconcile_boot(void) { return policy_reconcile_wait(20000, false); }
 
 #define ADAPTER(name, label)                                                   \
   static int name##_read(const char *t, char *o, size_t n) {                   \

@@ -908,6 +908,7 @@ static int supervised_services(char *out, size_t cap) {
 #include "access-policy.h"
 #include "ssh-policy.h"
 #include "adguard.h"
+#include "ipsec.h"
 int administration_operation(const char *operation, const struct json *json,
                              int params, char *out, size_t cap) {
   const char *const fields[] = {"tool", "target"};
@@ -982,6 +983,7 @@ const struct settings_adapter administration_adapters[] = {
     {"sshpolicy", false, sshpolicy_read, sshpolicy_prepare, sshpolicy_apply, NULL},
     {"sshkey", false, sshkey_read, sshkey_prepare, sshkey_apply, NULL},
     {"adguard", true, adguard_read, adguard_prepare, adguard_apply, NULL},
+    {"ipsec", true, ike_read, ike_prepare, ike_apply, NULL},
     {"performance", false, performance_read, performance_prepare, performance_apply, NULL},
     {"recovery", false, recovery_read, recovery_prepare, recovery_apply, NULL},
     {"system", false, system_read, system_prepare, system_apply, NULL},
