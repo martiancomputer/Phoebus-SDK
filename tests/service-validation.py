@@ -5,12 +5,17 @@ import subprocess
 import tempfile
 sdk=Path(__file__).resolve().parents[1]
 text=(sdk/'rootfs/usr/sbin/service-reload').read_text()
-loop=text[text.index('for directory in'):text.index('s6-rc-compile')]
+loop=text[text.index('set -o pipefail'):text.index('s6-rc-compile')]
 with tempfile.TemporaryDirectory() as directory:
  root=Path(directory)
  for name in ('scripts','source','sv'):
   (root/name).mkdir()
   loop=loop.replace('/etc/s6/'+name,str(root/name))
+ for service in ('rc-bootstrap','getty-console'):
+  critical=root/'sv'/service/'run'
+  critical.parent.mkdir()
+  critical.write_text('#!/bin/sh\nexit 0\n')
+  critical.chmod(0o755)
  script=root/'validate';script.write_text('set -eu\n'+loop.replace('/usr/libexec/boot-mark','/bin/true'))
  run=root/'source/run';run.write_text('#!/bin/sh\ntouch '+str(root/'executed')+'\n')
  library=root/'scripts/library';library.write_text('value=1\n')
@@ -27,4 +32,14 @@ with tempfile.TemporaryDirectory() as directory:
  (root/'scripts/4').write_text('if then\n');validate(False)
  (root/'scripts/4').write_text('value=1\n');validate(True)
  (root/'scripts/8').write_text('if then\n');validate(False)
+ (root/'scripts/8').write_text('value=1\n')
+ critical.chmod(0o644);validate(False)
+ critical.chmod(0o755);validate(True)
+ critical.write_text('');validate(False)
+ critical.write_text('#!/bin/sh\nexit 0\n');validate(True)
+ (root/'scripts').rename(root/'hidden');validate(False)
+ (root/'hidden').rename(root/'scripts')
+ script.write_text(script.read_text().replace('set -eu','set -eu\nfind() { return 9; }'))
+ validate(False)
+ print('PASS missing service, empty run, mode, missing directory, failed enumeration')
  print('PASS service syntax checks, library checks, missing newline and no script execution')

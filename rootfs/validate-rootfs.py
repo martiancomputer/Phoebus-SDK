@@ -73,6 +73,15 @@ def validate(root):
                 errors.append(f'missing required file: {name}')
         except (OSError, ValueError):
             errors.append(f'invalid required image path: {name}')
+    policy = root/'etc/busybox.conf'
+    if (policy.is_symlink() or not policy.is_file() or
+            policy.stat().st_mode & 0o022 or
+            policy.read_bytes() != Path(__file__).with_name('etc').joinpath('busybox.conf').read_bytes()):
+        errors.append('missing, writable or mismatched BusyBox policy')
+    bb = root/'bin/busybox'
+    if (bb.is_symlink() or not bb.is_file() or bb.stat().st_mode & 0o022 or
+            b'cannot resolve BusyBox executable' not in bb.read_bytes()):
+        errors.append('BusyBox needs installer and privilege policy patch')
     source = root/'etc/s6/source'
     services = {p.name: p for p in source.iterdir() if p.is_dir()} if source.is_dir() else {}
     if not services:

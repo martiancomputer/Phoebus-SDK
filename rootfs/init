@@ -9,12 +9,24 @@
 # Kept intentionally minimal and defensive: if s6-svscan can't start we drop
 # to a rescue shell rather than leaving the board with a dead PID 1.
 # --------------------------------------------------------------------------
-PATH=/run/rpk/bin:/run/rpk/sbin:/usr/local/bin:/bin:/sbin:/usr/bin:/usr/sbin
+PATH=/bin:/sbin:/usr/bin:/usr/sbin:/usr/local/bin:/run/rpk/bin:/run/rpk/sbin
 export PATH
 
+# Keep PID 1 alive after failed exec or logout. Unpacked images use /bin.
+rescue() {
+ trap - EXIT
+ bb=/rescue/busybox
+ [ -x "$bb" ] || bb=/bin/busybox
+ while :; do
+  PATH=/rescue:/bin:/sbin:/usr/bin:/usr/sbin "$bb" setsid -c "$bb" sh -i </dev/console >/dev/console 2>&1
+  "$bb" sleep 1
+ done
+}
+trap 'echo "init: service handoff failed"; rescue' EXIT
+
 # --- essential virtual filesystems ---
-mount -t proc     proc     /proc            2>/dev/null
-mount -t sysfs    sysfs    /sys             2>/dev/null
+mount -t proc proc /proc 2>/dev/null || [ -r /proc/cmdline ] || rescue
+mount -t sysfs sysfs /sys 2>/dev/null || [ -d /sys/class ] || rescue
 mkdir -p /sys/fs/cgroup
 mount -t cgroup2 none /sys/fs/cgroup 2>/dev/null
 if [ -w /sys/fs/cgroup/cgroup.subtree_control ]; then
@@ -23,16 +35,20 @@ fi
 mkdir -p /sys/fs/cgroup/management-config 2>/dev/null
 mkdir -p /sys/fs/cgroup/management-terminal 2>/dev/null
 mount -t devtmpfs devtmpfs /dev             2>/dev/null
-mount -t tmpfs    tmpfs    /run             2>/dev/null
-mount -t tmpfs    tmpfs    /tmp             2>/dev/null
+mount -t tmpfs tmpfs /run || rescue
+mount -t tmpfs tmpfs /tmp || rescue
 
 # Explicit recovery mode: leave NAND and services untouched for manual migration.
-for arg in $(cat /proc/cmdline); do
+# Never assume a normal boot when the maintenance flag cannot be read.
+IFS= read -r bootargs < /proc/cmdline || rescue
+set -f
+for arg in $bootargs; do
  if [ "$arg" = maintenance=1 ]; then
-  echo 'init: maintenance console; storage and services have not been started'
-  exec setsid -c /bin/sh -l 0<>/dev/console 1>&0 2>&0
+  echo 'init: maintenance console; rootdata and normal services skipped'
+  rescue
  fi
 done
+set +f
 
 /usr/libexec/boot-mark runtime-mounts-ready
 
@@ -40,12 +56,11 @@ done
 if [ -e /etc/persistent-config-required ]; then
  if ! /bin/sh /sbin/config-storage-init; then
   echo 'init: confirmed configuration recovery failed; services remain stopped'
-  exec setsid -c /bin/sh -l 0<>/dev/console 1>&0 2>&0
+  rescue
  fi
-fi
-
-# Explicit development RAM boots retain SSH without pretending it is durable.
-if [ ! -e /etc/persistent-config-required ]; then
+# The storage helper has just rebound /etc. Never re-read the image marker
+# from the restored tree to decide whether to initialize temporary SSH.
+else
  mkdir -p /ssh /run/ssh /etc/dropbear
  chmod 0700 /ssh
  for entry in /etc/dropbear/*; do
@@ -65,8 +80,8 @@ fi
 # The restored s6 tree is independent of package activation. Compile it
 # with base tools while XPKG checks the package store, then join both
 # before s6-svscan can start any service.
-mkdir -p /run/s6-rc
-PATH=/usr/local/bin:/bin:/sbin:/usr/bin:/usr/sbin /usr/sbin/service-reload --boot 2>&1 &
+mkdir -p /run/s6-rc || rescue
+PATH=/bin:/sbin:/usr/bin:/usr/sbin:/usr/local/bin /usr/sbin/service-reload --boot 2>&1 &
 compile_pid=$!
 /usr/libexec/boot-mark package-prepare-start
 # Mount the persistent package store, or a bounded RAM workspace for trials.
@@ -74,7 +89,7 @@ if [ -x /usr/bin/xpkg ]; then
 	/usr/bin/xpkg --prepare-ram || echo "init: XPKG workspace unavailable; base boot continues"
 fi
 /usr/libexec/boot-mark package-prepare-end
-mkdir -p /dev/pts /run/service /var/log
+mkdir -p /dev/pts /run/service /var/log || rescue
 mount -t devpts   devpts   /dev/pts         2>/dev/null
 
 # The kernel continues the power blink until gpio-daemon owns the LEDs.
@@ -111,24 +126,23 @@ if wait "$compile_pid"; then
  echo "init: persistent s6 definitions validated and compiled"
 else
  echo "init: invalid service overrides; using immutable firmware service defaults"
- mkdir -p /run/s6-recovery
- cp -a /usr/share/factory/etc/s6/. /run/s6-recovery/
- mount -o bind /run/s6-recovery /etc/s6
- rm -rf /run/s6-rc/candidate /run/s6-rc/compiled
- /usr/sbin/service-reload --boot || exec setsid -c /bin/sh -l 0<>/dev/console 1>&0 2>&0
+ mkdir -p /run/s6-recovery || rescue
+ cp -a /usr/share/factory/etc/s6/. /run/s6-recovery/ || rescue
+ mount -o bind /run/s6-recovery /etc/s6 || rescue
+ rm -rf /run/s6-rc/candidate /run/s6-rc/compiled || rescue
+ /usr/sbin/service-reload --boot || rescue
  : > /run/service-recovery-mode
 fi
 
 # --- assemble the live scandir (tmpfs) from the read-only service repo ---
 # s6-supervise needs to create control fifos, so the scandir must be writable.
 # Contains getty-console (direct, always up) + rc-bootstrap (loads s6-rc).
-cp -a /etc/s6/sv/. /run/service/ 2>/dev/null
+cp -a /etc/s6/sv/. /run/service/ 2>/dev/null || rescue
+
+[ -x /run/service/rc-bootstrap/run ] || rescue
+[ -x /run/service/getty-console/run ] || rescue
 
 # --- hand PID 1 to s6-svscan (supervises /run/service forever) ---
 /usr/libexec/boot-mark supervisor-start
 echo "init: handing off to s6-svscan"
 exec s6-svscan -t0 /run/service
-
-# --- only reached if the exec above failed: never leave PID 1 dead ---
-echo "init: FATAL - s6-svscan exec failed; dropping to rescue shell"
-exec setsid -c /bin/sh -l 0<>/dev/console 1>&0 2>&0

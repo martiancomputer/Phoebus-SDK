@@ -31,6 +31,27 @@ with tempfile.TemporaryDirectory(prefix='rpk-image-') as temp:
         elif file.is_file():body=file.read_bytes()
         else:continue
         entries[str(file.relative_to(root/'programs'))]=(file.lstat().st_mode,0,0,body)
+    # Check the actual early archive and compressed /system contents.
+    for name in ('etc/busybox.conf', 'etc/hosts', 'etc/profile',
+                 'usr/share/factory/etc/busybox.conf', 'usr/share/factory/etc/hosts',
+                 'bin/busybox', 'etc/kernel-release', 'usr/share/firmware-release'):
+        mode,uid,gid,body=entries[name]
+        assert stat.S_ISREG(mode) and (uid,gid)==(0,0) and not mode&0o022,name
+        assert body==(staging/name).read_bytes(),name
+    # Non-root extraction strips setuid. Inspect the filesystem metadata itself.
+    listing=subprocess.check_output(['unsquashfs','-lln',str(image),'bin/busybox'],text=True)
+    assert re.search(r'^-rwsr-xr-x\s+0/0\s+.*\s+squashfs-root/bin/busybox$',listing,re.M),listing
+    assert b'cannot resolve BusyBox executable' in entries['bin/busybox'][3]
+    assert not entries['rescue/busybox'][0]&0o6022
+    assert b'trap ' in entries['init'][3] and b'trap ' in entries['init-stage2'][3]
+    assert entries['init-stage2'][3]==(staging/'init').read_bytes()
+    release=entries['etc/kernel-release'][3].decode().strip()
+    modules=[n for n in entries if n.startswith('lib/modules/') and n.endswith('.ko')]
+    assert modules and all(n.startswith('lib/modules/'+release+'/') for n in modules)
+    fc='lib/modules/'+release+'/kernel/drivers/net/ethernet/realtek/rtk_fc.ko'
+    assert entries[fc][3]==(staging/fc).read_bytes()
+    assert b'vermagic='+release.encode()+b' ' in entries[fc][3]
+    print('PASS packed recovery, BusyBox policy, loopback, release identity and FleetConntrack module')
     alias=entries['usr/bin/rpk']
     assert stat.S_ISLNK(alias[0]) and alias[1:3]==(0,0) and alias[3]==b'xpkg'
     assert (staging/'usr/bin/rpk').readlink()==Path('xpkg')

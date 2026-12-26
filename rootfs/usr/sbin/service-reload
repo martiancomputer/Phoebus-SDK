@@ -9,7 +9,16 @@ rmdir "$candidate"
 /usr/libexec/boot-mark service-validation-start
 # Syntax checks are independent read-only work. Bound concurrency to four
 # children, reap every child, and reject the batch before compiling on failure.
+# BusyBox ash must also propagate a failed find, even on an empty pipe.
+set -o pipefail
+for run in /etc/s6/sv/rc-bootstrap/run /etc/s6/sv/getty-console/run; do
+ if [ ! -f "$run" ] || [ ! -s "$run" ] || [ ! -x "$run" ]; then
+  echo "Missing or unusable boot service: $run" >&2
+  exit 1
+ fi
+done
 for directory in /etc/s6/scripts /etc/s6/source /etc/s6/sv; do
+ [ -d "$directory" ] && [ ! -L "$directory" ] || exit 1
  find "$directory" -type f | (
   children= count=0
   wait_batch() {

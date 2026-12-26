@@ -25,6 +25,7 @@ if [ ! -d "busybox-$BB_VER" ]; then
 	tar xf "busybox-$BB_VER.tar.bz2"
 fi
 
+sh "$HERE/patch-busybox.sh" "$WORK/busybox-$BB_VER"
 python3 "$HERE/install-journal.py" "$WORK/busybox-$BB_VER"
 cp "$HERE/busybox-$BB_VER.config" "busybox-$BB_VER/.config"
 yes '' | make -C "busybox-$BB_VER" ARCH=mips CROSS_COMPILE="$CROSS_COMPILE" oldconfig

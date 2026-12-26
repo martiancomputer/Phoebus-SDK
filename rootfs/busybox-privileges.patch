@@ -1,0 +1,72 @@
+--- a/libbb/appletlib.c
++++ b/libbb/appletlib.c
+@@ -552,6 +552,16 @@
+ }
+ #  endif
+ 
++/* Clear saved IDs as well. No privileged work after a failed drop. */
++static void router_drop_ids(void)
++{
++	uid_t u = getuid();
++	gid_t g = getgid();
++
++	if (setresgid(g, g, g) || setresuid(u, u, u))
++		bb_simple_perror_msg_and_die("drop privileges");
++}
++
+ static void check_suid(int applet_no)
+ {
+ 	gid_t rgid;  /* real gid */
+@@ -559,6 +569,19 @@
+ 	if (ruid == 0) /* set by parse_config_file() */
+ 		return; /* run by root - no need to check more */
+ 	rgid = getgid();
++
++	/* Firmware ceiling even if the optional policy is missing or invalid.
++	 * UID 1000 is the provisioned admin. No setgid elevation is needed.
++	 */
++	if (ruid != 1000 || (strcmp(applet_name, "su") &&
++			strcmp(applet_name, "passwd") && strcmp(applet_name, "ping") &&
++			strcmp(applet_name, "ping6") && strcmp(applet_name, "traceroute") &&
++			strcmp(applet_name, "traceroute6"))) {
++		router_drop_ids();
++		if (APPLET_SUID(applet_no) == BB_SUID_REQUIRE)
++			bb_simple_error_msg_and_die("must be root");
++		return;
++	}
+ 
+ #  if ENABLE_FEATURE_SUID_CONFIG
+ 	if (suid_cfg_readable) {
+@@ -772,6 +795,10 @@
+ #  endif
+ int busybox_main(int argc UNUSED_PARAM, char **argv)
+ {
++# if ENABLE_FEATURE_SUID
++	if (getuid() != 0 && (!argv[1] || argv[1][0] == '-'))
++		router_drop_ids();
++# endif
+ 	if (!argv[1]) {
+ 		/* Called without arguments */
+ 		const char *a;
+@@ -871,17 +898,11 @@
+ 		int use_symbolic_links;
+ 		const char *busybox;
+ 
++		if (getuid() != 0)
++			bb_simple_error_msg_and_die("must be root");
+ 		busybox = xmalloc_readlink(bb_busybox_exec_path);
+-		if (!busybox) {
+-			/* bb_busybox_exec_path is usually "/proc/self/exe".
+-			 * In chroot, readlink("/proc/self/exe") usually fails.
+-			 * In such case, better use argv[0] as symlink target
+-			 * if it is a full path name.
+-			 */
+-			if (argv[0][0] != '/')
+-				bb_error_msg_and_die("'%s' is not an absolute path", argv[0]);
+-			busybox = argv[0];
+-		}
++		if (!busybox || busybox[0] != '/')
++			bb_simple_error_msg_and_die("cannot resolve BusyBox executable");
+ 		/* busybox --install [-s] [DIR]:
+ 		 * -s: make symlinks
+ 		 * DIR: directory to install links to
