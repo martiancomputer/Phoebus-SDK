@@ -17,21 +17,22 @@ fetch() {
 }
 fetch libarchive-3.8.11.tar.xz https://libarchive.org/downloads/libarchive-3.8.11.tar.xz \
     a3dc0872b1b39da34dc18ef1b944f0f11ffd37425d70ae04be679279f1cf43d2
-fetch zstd-1.5.7.tar.gz https://github.com/facebook/zstd/releases/download/v1.5.7/zstd-1.5.7.tar.gz \
-    eb33e51f49a15e023950cd7825ca74a4a2b43db8354825ac24fc1b7ee09e6fa3
-for name in libarchive-3.8.11 zstd-1.5.7; do
+fetch zstd-1.6.0.tar.gz https://github.com/facebook/zstd/releases/download/v1.6.0/zstd-1.6.0.tar.gz \
+    2ba599ae2a257976278e7e71e998433a387bfd18aa7b78678229fd5d84f5e9b8
+for name in libarchive-3.8.11 zstd-1.6.0; do
     if [ ! -d "$WORK/$name" ]; then
         case "$name" in libarchive*) archive="$WORK/$name.tar.xz" ;; *) archive="$WORK/$name.tar.gz" ;; esac
         tar xf "$archive" -C "$WORK"
     fi
 done
-if [ ! -f "$PREFIX/lib/libzstd.a" ]; then
-    make -C "$WORK/zstd-1.5.7/lib" -j4 CC="${CROSS_COMPILE}gcc" AR="${CROSS_COMPILE}ar" \
+if [ ! -f "$PREFIX/lib/libzstd.a" ] || [ ! -f "$PREFIX/.zstd-1.6.0" ]; then
+    make -C "$WORK/zstd-1.6.0/lib" -j4 CC="${CROSS_COMPILE}gcc" AR="${CROSS_COMPILE}ar" \
         CFLAGS='-Os -ffunction-sections -fdata-sections' ZSTD_MULTITHREAD=0 libzstd.a
-    install -Dm0644 "$WORK/zstd-1.5.7/lib/libzstd.a" "$PREFIX/lib/libzstd.a"
-    install -Dm0644 "$WORK/zstd-1.5.7/lib/zstd.h" "$PREFIX/include/zstd.h"
+    install -Dm0644 "$WORK/zstd-1.6.0/lib/libzstd.a" "$PREFIX/lib/libzstd.a"
+    install -Dm0644 "$WORK/zstd-1.6.0/lib/zstd.h" "$PREFIX/include/zstd.h"
+    touch "$PREFIX/.zstd-1.6.0"
 fi
-install -Dm0644 "$WORK/zstd-1.5.7/lib/zstd_errors.h" "$PREFIX/include/zstd_errors.h"
+install -Dm0644 "$WORK/zstd-1.6.0/lib/zstd_errors.h" "$PREFIX/include/zstd_errors.h"
 if [ ! -f "$PREFIX/lib/libarchive.a" ]; then
     (cd "$WORK/libarchive-3.8.11"
         CC="${CROSS_COMPILE}gcc" AR="${CROSS_COMPILE}ar" RANLIB="${CROSS_COMPILE}ranlib" \

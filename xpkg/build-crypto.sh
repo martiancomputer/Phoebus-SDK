@@ -4,9 +4,9 @@ set -eu
 HERE=$(CDPATH= cd -- "$(dirname "$0")" && pwd)
 BSP=$(CDPATH= cd -- "$HERE/../.." && pwd)
 WORK="$BSP/build/rpk-deps"
-VERSION=3.5.8
+VERSION=3.5.10
 # Same immutable upstream release and digest as tools/build-userspace.sh.
-SHA256=a8f84a39918ec6415ce765d9b429d313ba97b8143169c172e734b9514464f5b2
+SHA256=809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03
 ARCHIVE="$BSP/build/userspace/dl/openssl-$VERSION.tar.gz"
 SOURCE="$WORK/crypto-source"
 BUILD="$WORK/crypto-build"

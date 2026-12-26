@@ -63,6 +63,9 @@ static int cpu_probe(struct cpu_policy *p) {
     p->current.boost=boost[0]=='1';
     if(cpu_text(CPU_POLICY "scaling_boost_frequencies",p->turbo,sizeof(p->turbo)))p->turbo[0]=0;
   }
+  /* Performance tracks the ceiling. Save its boosted target for rollback. */
+  if(!strcmp(p->current.governor,"performance") && p->current.boost)
+    p->current.khz=p->current.maximum;
   if(!strcmp(p->current.governor,"userspace")){
     p->current.khz=cpu_number(CPU_POLICY "scaling_setspeed");
     if(!p->current.khz)p->current.khz=cpu_number(CPU_POLICY "scaling_cur_freq");
@@ -88,7 +91,7 @@ static int performance_read(const char *target,char *out,size_t cap) {
       if(count++)buffer_printf(&b,",");
       buffer_string(&b,cpu_governors[i]);
     }
-  buffer_printf(&b,"],\"frequencies\":[900000%s],\"turboAvailable\":%s,\"superBoostAvailable\":%s,\"boost\":%s,"
+  buffer_printf(&b,"],\"frequencies\":[900000%s],\"turboAvailable\":%s,\"performanceBoost\":true,\"superBoostAvailable\":%s,\"boost\":%s,"
                 "\"frequencyKhz\":%u,\"minKhz\":%u,\"maxKhz\":%u,\"lxReady\":%s}",
                 cpu_word(p.frequencies,"1200000")?",1200000":"",
                 cpu_word(p.turbo,"1400000")?"true":"false",
@@ -102,7 +105,9 @@ static bool cpu_safe(const struct cpu_policy *p,const struct cpu_request *r) {
   if(!r->boost&&r->khz==CPU_FACTORY&&!strcmp(r->governor,"userspace"))return true;
   unsigned temp=cpu_number(CPU_TEMP);
   if(!temp||temp>=70000)return false;
-  if(strcmp(r->governor,"userspace"))return r->khz==0&&!r->boost;
+  if(strcmp(r->governor,"userspace") &&
+     (!r->boost || strcmp(r->governor,"performance")))
+    return r->khz==0&&!r->boost;
   if(r->boost){
     if(p->current.maximum<CPU_NORMAL_MAX||r->khz<p->minimum)return false;
     if(r->khz==CPU_TURBO)return cpu_word(p->turbo,"1400000");
@@ -162,7 +167,9 @@ static int cpu_transition(const struct cpu_request *r) {
   if(!r->boost&&p.current.boost&&cpu_set(CPU_BOOST,0))return -1;
   if(r->khz){
     if(cpu_set(CPU_POLICY "scaling_setspeed",r->khz))return -1;
-  }else if(cpu_write(CPU_POLICY "scaling_governor",r->governor))return -1;
+  }
+  if(strcmp(r->governor,"userspace") &&
+     cpu_write(CPU_POLICY "scaling_governor",r->governor))return -1;
   for(int i=0;i<20;i++){
     if(!cpu_probe(&p)&&!strcmp(p.current.governor,r->governor)&&p.current.boost==r->boost&&
        p.current.maximum==r->maximum&&(!r->khz||

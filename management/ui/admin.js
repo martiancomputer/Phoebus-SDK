@@ -333,16 +333,17 @@ function performancePage(){
  let controls=p?'No compatible shared CPU policy detected.':'Reading CPU policy…';
  if(p?.available&&!p.lxReady)controls='Frequency selection requires the independent LX clocksource.';
  if(p?.available&&p.lxReady){
+  const turbo=p.turboAvailable||p.superBoostAvailable;
   const speeds=p.frequencies.map(n=>[n,n/1000+' MHz'+(n===900000?' · factory':''),n>p.maxKhz||n<p.minKhz]);
   if(p.turboAvailable)speeds.push([1400000,'1400 MHz · Normal Boost',p.maxKhz<1200000||p.minKhz>1400000]);
   if(p.superBoostAvailable)speeds.push([1600000,'1600 MHz · Super Boost',p.maxKhz<1200000||p.minKhz>1600000]);
   controls=form('performance',
    sel('governor','Scaling governor',p.governors.map(g=>[g,g==='userspace'?'userspace · manual':g]),p.governor)+
    chk('timingValidated','Manual transitions and LX timing verified on this build',false)+
-   sel('frequencyKhz','Manual frequency',speeds,p.frequencyKhz||900000)+
-   (p.turboAvailable||p.superBoostAvailable?chk('boost','Allow experimental boost for this boot',false):'')+
-   '<p class="cmd-note">One clock serves all four VPEs. Automatic governors choose the rate within the kernel limits. Only use automatic scaling after validating manual transitions on this firmware.</p>'+
-   (p.turboAvailable||p.superBoostAvailable?'<p class="cmd-note">Boost may cause resets. Thermal limits stay active. Boost ends at reboot.</p>':''));
+   sel('frequencyKhz','Frequency',speeds,p.frequencyKhz||900000)+
+   (turbo?chk('boost','Enable boost for this boot',false):'')+
+   '<p class="cmd-note">Performance holds the selected ceiling across all four VPEs.</p>'+
+   (turbo?'<p class="cmd-note">Boost is a supported overclock for this boot. Thermal limits apply.</p>':''));
  }
  queueMicrotask(performanceTelemetry);
  return '<div class="admin-grid">'+live+frame('Frequency scaling','Linux CPUFreq · policy0','span-6 medium',controls)+'</div>';
@@ -896,8 +897,8 @@ function formAdapter(type, values) {
   if(type==='ipsec')return [type,'router',{password:'',...values}];
   if(type.startsWith('reserve:'))return ['reserve',type.slice(8),{reserved:true,ip:values.ip.trim()}];
   if(type==='performance'){
-    const manual=values.governor==='userspace',khz=manual?Number(values.frequencyKhz):0;
-    return [type,'router',{governor:values.governor,frequencyKhz:khz,boost:manual&&(khz===1400000||khz===1600000)&&!!values.boost,timingValidated:!manual&&!!values.timingValidated}];
+    const {governor:g,frequencyKhz:f,boost,timingValidated}=values,m=g==='userspace',t=[1400000,1600000].includes(+f)&&(m||g==='performance');
+    return [type,'router',{governor:g,frequencyKhz:m||t?+f:0,boost:t&&!!boost,timingValidated:!m&&!!timingValidated}];
   }
   if(type==='recovery')return ['recovery','router',{seconds:values.timed?+values.seconds:0}];
   if(type==='webaccess')return [type,'router',{...values,minutes:Number(values.minutes),burst:+values.burst,requests:+values.requests,handshakes:+values.handshakes}];
@@ -942,7 +943,7 @@ async function reviewConfig(component, target, params, displayedRevision) {
     const publicValues = Object.fromEntries(Object.entries(params).map(([key,value]) => [key,/password|private|config|publicKey/i.test(key)||component==='adguard'&&key==='body' ? (value ? '[supplied]' : '[unchanged]') : value]));
     const subject=model.clients.find(c=>c.mac===target);
     const identity=subject?'<p class="section-desc">'+esc([subject.name,subject.ip,subject.mac].join(' · '))+'</p>':'';
-    openModal('REVIEW / ' + component.toUpperCase(), `${identity}<pre class="broker-preview">${esc(JSON.stringify(publicValues,null,2))}</pre><div class="review-warning">${component==='performance'&&params.boost?'Experimental boost ends on reboot.':persistentMode()?'Confirmed changes survive reboot.':'Changes are temporary until reboot.'} The router validates and applies this change. ${seconds?'Confirm within '+seconds+' seconds after apply or the previous settings will be restored.':'Confirmation is disabled. Successful changes are saved immediately.'} Forwarding changes temporarily pause acceleration during apply.</div><div class="form-actions">${btn('Cancel','cancel')}${btn('Apply change','config-apply','','primary')}</div>`);
+    openModal('REVIEW / ' + component.toUpperCase(), `${identity}<pre class="broker-preview">${esc(JSON.stringify(publicValues,null,2))}</pre><div class="review-warning">${component==='performance'&&params.boost?'Boost ends on reboot.':persistentMode()?'Confirmed changes survive reboot.':'Changes are temporary until reboot.'} The router validates and applies this change. ${seconds?'Confirm within '+seconds+' seconds after apply or the previous settings will be restored.':'Confirmation is disabled. Successful changes are saved immediately.'} Forwarding changes temporarily pause acceleration during apply.</div><div class="form-actions">${btn('Cancel','cancel')}${btn('Apply change','config-apply','','primary')}</div>`);
   } catch (error) { toast('Configuration unavailable. ' + error.message); }
 }
 function showConfigTransaction() {
@@ -1084,23 +1085,25 @@ function gateControls() {
     if(element.dataset.form==='ipsec')element.elements.password.disabled=element.elements.auth.value==='pubkey';
     if(element.dataset.form==='ipv6')ipv6Fields();
     if(element.dataset.form==='performance'){
-      const fields=element.elements,manual=fields.governor.value==='userspace';
-      fields.frequencyKhz.disabled=!manual;
+      const fields=element.elements,g=fields.governor.value,manual=g==='userspace',perf=g==='performance'&&configurations.get('performance/router')?.config.performanceBoost,f=fields.frequencyKhz;
+      f.disabled=!manual&&!perf;
+      f.options[0].hidden=perf;
+      if(perf&&f.value==='900000')f.value='1200000';
       fields.timingValidated.closest('.form-row').hidden=manual;
       fields.timingValidated.disabled=manual;
       fields.timingValidated.required=!manual;
       if(manual)fields.timingValidated.checked=false;
       if(fields.boost){
-        const khz=fields.frequencyKhz.value,box=fields.boost;
+        const khz=f.value,box=fields.boost;
         const row=box.closest('.form-row');
-        box.disabled=!manual||!['1400000','1600000'].includes(khz);
+        box.disabled=f.disabled||!['1400000','1600000'].includes(khz);
         row.hidden=box.disabled;
-        if(box.disabled||box.dataset.rate!==khz)box.checked=false;
-        box.dataset.rate=khz;
+        if(box.disabled||box.dataset.rate!==g+khz)box.checked=false;
+        box.dataset.rate=g+khz;
         box.required=!box.disabled;
         if(!box.disabled)row.querySelector('label').textContent=khz==='1600000'
-          ?'Allow experimental Super Boost at 1600 MHz for this boot'
-          :'Allow Normal Boost at 1400 MHz for this boot';
+          ?'Enable Super Boost at 1600 MHz'
+          :'Enable Normal Boost at 1400 MHz';
       }
     }
     if(element.dataset.form==='recovery')element.elements.seconds.disabled=!element.elements.timed.checked;
@@ -1270,7 +1273,7 @@ async function handleForm(element) {
   const values=valForm(element);
   try {
     if(type==='performance'&&values.governor!=='userspace'&&!values.timingValidated)return toast('Verify manual transitions and LX timing first.');
-    if(type==='performance'&&values.governor==='userspace'&&[1400000,1600000].includes(Number(values.frequencyKhz))&&!values.boost)
+    if(type==='performance'&&[1400000,1600000].includes(+values.frequencyKhz)&&!values.boost)
       return toast('Confirm boost for the selected frequency first.');
     if(type==='ssh-key')return reviewConfig('sshkey',values.account,{action:'enroll',publicKey:values.publicKey,label:values.label,deviceIdentity:values.deviceIdentity});
     if(type==='quarantine')return await accessAction('guard-quarantine',values.source.trim());

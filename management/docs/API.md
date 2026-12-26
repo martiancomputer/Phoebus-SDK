@@ -739,12 +739,14 @@ come from the existing telemetry stream so ordinary activity does not make
 a review stale. Reads with `available=false` expose no controls.
 
 A manual change uses `governor=userspace` and one listed `frequencyKhz`.
-Normal Boost uses 1400000 kHz and Super Boost uses 1600000 kHz.
+Supported presets include Normal Boost at 1400000 kHz and Super Boost at 1600000 kHz.
 Both require explicit `boost=true` and end at reboot. The adapter reports
 `turboAvailable` and `superBoostAvailable` independently from the kernel's
 boost table. Super Boost requires a valid sensor reading below 67 °C at
-admission. Each selection caps the policy at the chosen rate. Automatic governors require a zero
-manual rate, boost off and `timingValidated=true` after the operator has
+admission. Each selection caps the policy at the chosen rate. The performance
+governor also accepts either explicit boost target as its ceiling. Without
+boost it uses frequencyKhz=0. Other automatic governors require zero and
+boost off. All non-userspace governors require `timingValidated=true` after the operator has
 checked timing on this build. This declaration does not run a hardware
 test. Ordinary confirmed policies replay on boot only if the adapter can
 validate them. A failed replay does not block network recovery.

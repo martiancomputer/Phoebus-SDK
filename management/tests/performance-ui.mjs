@@ -18,12 +18,14 @@ assert(page.includes('1400 MHz · Normal Boost'));
 assert(!page.includes('Super Boost'));
 config.superBoostAvailable=true;
 assert(mock.performancePage().includes('1600 MHz · Super Boost'));
+assert.match(mock.performancePage(),/supported overclock/);
+assert.doesNotMatch(source,/experimental (boost|1400|1600)/i);
 config.turboAvailable=false;
 assert(!mock.performancePage().includes('1400 MHz'));
 config.superBoostAvailable=false;
 assert(!mock.performancePage().includes('1600 MHz'));
 config.lxReady=false;
-assert(!mock.performancePage().includes('Manual frequency'));
+assert(!mock.performancePage().includes('Super Boost'));
 const adapt=data=>JSON.parse(JSON.stringify(mock.formAdapter('performance',data)[2]));
 assert.deepEqual(adapt({governor:'schedutil',frequencyKhz:1400000,boost:true,timingValidated:true}),
   {governor:'schedutil',frequencyKhz:0,boost:false,timingValidated:true});
@@ -32,4 +34,10 @@ assert.equal(adapt({governor:'userspace',frequencyKhz:'1400000',boost:true}).boo
 assert.equal(adapt({governor:'userspace',frequencyKhz:'1600000',boost:true}).boost,true);
 assert.equal(adapt({governor:'userspace',frequencyKhz:'1600000',boost:false}).boost,false);
 assert.equal(adapt({governor:'userspace',frequencyKhz:'1650000',boost:true}).boost,false);
+for(const frequencyKhz of [1400000,1600000]){
+ const req={governor:'performance',frequencyKhz,boost:true,timingValidated:true};
+ assert.deepEqual(adapt(req),req);
+ assert.equal(adapt({...req,boost:false}).boost,false);
+}
+assert.equal(adapt({governor:'performance',frequencyKhz:1200000,boost:true}).frequencyKhz,0);
 console.log('PASS CPU policy controls, unavailable LX, governor payload and explicit boost');

@@ -24,6 +24,7 @@ with tempfile.TemporaryDirectory() as tmp:
     (root/'test.c').write_text('''
 #include "administration.c"
 int policy_reconcile(void){return 0;}
+int wireless_zone_network(const char *z,char *g,size_t n,unsigned *p){(void)z;(void)g;(void)n;(void)p;return -1;}
 int main(int argc,char **argv) {
  if(argc!=4 || strlen(argv[1])>=sizeof(mgmt_prefix))return 2;
  strcpy(mgmt_prefix,argv[1]);mgmt_test=true;
@@ -61,7 +62,25 @@ int main(int argc,char **argv) {
     test(1600000,turbo=True,action='boot',ok=False)
     test(1500000,turbo=True,ok=False)
     test(1650000,turbo=True,ok=False)
+    test(1600000,gov='performance',turbo=True,ok=False)
+    test(1600000,gov='performance',checked=True,ok=False)
+    test(1600000,gov='performance',turbo=True,checked=True,action='boot',ok=False)
+    test(1600000,gov='schedutil',turbo=True,checked=True,ok=False)
+    temp.write_text('67000\n')
     test(1600000,gov='performance',turbo=True,checked=True,ok=False)
+    temp.write_text('58000\n')
+    test(gov='performance',checked=True)
+    test(1600000,gov='performance',turbo=True,checked=True)
+    state=test(action='read')
+    assert state['governor']=='performance' and state['boost']
+    assert state['frequencyKhz']==state['maxKhz']==int(cur.read_text())==1600000
+    test(1400000,gov='performance',turbo=True,checked=True)
+    assert int(cur.read_text())==1400000
+    test(action='revert')
+    assert test(action='read')['governor']=='performance' and int(cur.read_text())==1600000
+    test(gov='performance',checked=True)
+    assert int(boost.read_text())==0 and test(action='read')['maxKhz']==1200000
+    test(900000)
     test(1400000,ok=False)
     test(1400000,turbo=True,action='boot',ok=False)
     test(1400000,turbo=True)
