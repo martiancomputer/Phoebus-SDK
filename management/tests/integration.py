@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Isolated host trial. Never contacts the router or programs hardware."""
 import concurrent.futures
+import gzip
+import sys
 import hashlib
 import http.client
 import json
@@ -34,8 +36,8 @@ with tempfile.TemporaryDirectory(prefix='mgmt-') as tmp:
     root = Path(tmp)
     (root/'run').mkdir()
     (root/'usr/share/router-mgmt').mkdir(parents=True)
-    for file in (SOURCE/'ui').iterdir():
-        shutil.copyfile(file, root/'usr/share/router-mgmt'/file.name)
+    subprocess.run([sys.executable, str(SOURCE/'prepare-ui.py'), str(SOURCE/'ui'),
+                    str(root/'usr/share/router-mgmt')], check=True)
     (root/'proc').symlink_to('/proc')
     (root/'sys').symlink_to('/sys')
     (root/'etc/router-mgmt').mkdir(parents=True)
@@ -100,6 +102,16 @@ with tempfile.TemporaryDirectory(prefix='mgmt-') as tmp:
             status, headers, body = call('/'+asset)
             assert status == 200 and body == (SOURCE/'ui'/asset).read_bytes(), asset
             assert int(headers['Content-Length']) == len(body)
+        packed_headers = {'Accept-Encoding':'deflate, GZip, br'}
+        for asset in ('index.html','app.js','monitor.js','admin.js','style.css','login.css'):
+            status, headers, data = call('/' if asset=='index.html' else '/'+asset,extra=packed_headers)
+            assert status == 200 and headers['Vary'] == 'Accept-Encoding'
+            assert headers['Content-Encoding'] == 'gzip' and headers['Cache-Control'] == 'no-store'
+            assert len(data) == int(headers['Content-Length'])
+            assert gzip.decompress(data) == (SOURCE/'ui'/asset).read_bytes()
+        for value in ('gzip;q=0, br', 'xgzip', 'br, gzip ;q=0', 'gzip, gzip;q=0', '*'):
+            status, headers, data = call('/app.js',extra={'Accept-Encoding':value})
+            assert 'Content-Encoding' not in headers and data == (SOURCE/'ui/app.js').read_bytes()
         # Only complete, immutable UI bundles replace the base presentation.
         package = root/'run/rpk/store'/('a'*64)/'usr/local/share/router-mgmt'
         package.mkdir(parents=True)
@@ -114,7 +126,15 @@ with tempfile.TemporaryDirectory(prefix='mgmt-') as tmp:
         (root/'run/xpkg').mkdir()
         (root/'run/xpkg/ui-generation').write_text('generations/'+('b'*64)+'\n')
         assert call('/style.css')[2].endswith(b'/* packaged UI */')
+        assert call('/style.css',extra=packed_headers)[2] == (package/'style.css').read_bytes()
+        variant = package/'style.css.gz'
+        variant.symlink_to(root/'usr/share/router-mgmt/style.css.gz')
+        assert call('/style.css',extra=packed_headers)[2] == (package/'style.css').read_bytes()
+        variant.unlink()
+        variant.write_bytes(gzip.compress((package/'style.css').read_bytes()))
+        assert gzip.decompress(call('/style.css',extra=packed_headers)[2]) == (package/'style.css').read_bytes()
         (projection/'login.css').unlink()
+        assert gzip.decompress(call('/style.css',extra=packed_headers)[2]) == (SOURCE/'ui/style.css').read_bytes()
         assert call('/style.css')[2] == (SOURCE/'ui/style.css').read_bytes()
         (projection/'login.css').symlink_to(package/'login.css')
         (projection/'app.js').unlink()
@@ -122,6 +142,8 @@ with tempfile.TemporaryDirectory(prefix='mgmt-') as tmp:
         assert call('/style.css')[2] == (SOURCE/'ui/style.css').read_bytes()
         for asset in names:
             (projection/asset).unlink()
+        # Separate the asset matrix from auth tests under the real one-second admission limit.
+        time.sleep(1.05)
         stale_cookie = 'sid=' + 'stale-cookie-' * 8
         status, headers, page = call('/', cookie=stale_cookie)
         assert status == 200 and b'<title>Phoebus Management</title>' in page

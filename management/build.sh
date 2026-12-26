@@ -19,7 +19,7 @@ fi
 [ -z "$(git -C "$SRC" status --porcelain)" ] || { echo 'Argon2 source tree is modified' >&2; exit 1; }
 BSP_REV=${BSP_REVISION:-unknown}
 SDK_REV=$(git -C "$HERE/.." rev-parse --short HEAD)
-SOURCE_DIGEST=$(cd "$HERE" && sha256sum ./*.c ./*.h ./ui/* | sha256sum | cut -d' ' -f1)
+SOURCE_DIGEST=$(cd "$HERE" && sha256sum ./*.c ./*.h ./prepare-ui.py ./ui/* | sha256sum | cut -d' ' -f1)
 case "$BSP_REV:$SDK_REV:$SOURCE_DIGEST" in *[!a-z0-9:]*) echo 'Invalid build metadata' >&2; exit 1 ;; esac
 printf '#define MGMT_BSP_REV "%s"\n#define MGMT_SDK_REV "%s"\n#define MGMT_SOURCE_DIGEST "%s"\n' \
 	"$BSP_REV" "$SDK_REV" "$SOURCE_DIGEST" > "$WORK/buildmeta.h"
@@ -45,9 +45,7 @@ for band,name in [('2','hostapd-2g.conf'),('5','hostapd.conf')]:
     path.write_text('\n'.join(lines)+'\n'); path.chmod(0o644)
     source.chmod(0o600)
 PY
-for asset in index.html app.js monitor.js admin.js style.css login.css; do
-	cp "$HERE/ui/$asset" "$OUT/usr/share/router-mgmt/"
-done
+python3 "$HERE/prepare-ui.py" "$HERE/ui" "$OUT/usr/share/router-mgmt"
 chmod 0755 "$OUT/etc/s6/sv/mgmtd/run"
 if [ -f "$OUT/etc/s6/sv/tailscaled/run" ]; then
 	chmod 0755 "$OUT/etc/s6/sv/tailscaled/run"

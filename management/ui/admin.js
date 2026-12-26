@@ -2,13 +2,9 @@
 (()=>{'use strict';
 const $=id=>document.getElementById(id);
 const esc=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-const clone=v=>JSON.parse(JSON.stringify(v));
 const fmtTime=s=>String(Math.floor(s/60)).padStart(2,'0')+':'+String(s%60).padStart(2,'0');
-const now=()=>new Date().toLocaleTimeString('en-GB',{hour12:false});
-const sampleNote='Server observation';
 const persistentMode=()=>window.management.state?.persistent_storage===true;
 const ZONE_ORDER=['home','iot','guest'];
-const ZONE_COLOR={home:'teal',iot:'yellow',guest:'cyan'};
 const model={zones:Object.fromEntries(ZONE_ORDER.map((k,i)=>[k,{name:['Home','IoT','Guest'][i],...{"vlan":"n/a","subnet":"n/a","gateway":"","dhcpStart":"","dhcpEnd":"","enabled":false,"ssid2":"unavailable","ssid5":"unavailable","band2":false,"band5":false,"security":"unknown","passConfigured":false,"clientIsolation":false,"internet":"unavailable","defaultOutbound":"unavailable"}}])),radios:Object.fromEntries(['r24','r5'].map(k=>[k,{"enabled":false,"channel":"unknown","width":"unknown","power":"unknown","bssid":"unavailable","clients":"n/a"}])),"clients":[],"rules":[],"forwards":[],"routes":[],"network":{"wanMode":"dhcp","wanVlan":"","wanAddress":"","wanGateway":"","wanMtu":1500,"dns1":"","dns2":"","forceIoTDns":false,"forceGuestDns":false,"ipv6":false,"ipv6Mode":"unknown","ra":false},"wireguard":{"enabled":false,"port":51820,"address":"","peers":[],"profiles":[]},"deviceRoutes":{},"tailscale":{"enabled":false,"connected":false,"node":"unavailable","tailnet":"unavailable","advertiseHome":false,"acceptRoutes":false,"exitNode":"","allowLanAccess":false,"peers":[]},"sqm":{"enabled":false,"algorithm":"cake","interface":"eth0.8","down":"","up":"","natAware":false},"administration":{"hostname":"","sshMode":"unmanaged","webshellEnabled":false,"ledMode":"normal","buttonMode":"disabled","ntp":false,"ntpHost":"","timezone":"unknown","managementLanOnly":true},"services":[],"sshLeases":[]};
 let page='dashboard';
 let inlineDirty=false;
@@ -16,7 +12,7 @@ let sub={network:'zones',administration:'access',diagnostics:'tools'};
 let currentDevice='camera', deviceSearch='',deviceZone='all', policyDevice='camera';
 let tsSelected='relay',tsSearch='',tsFilter='all';
 let sessionValid=false,shellOpen=false,shellHistory=[];
-let nextId=600,pending=null,confirming=null,globalModal=false;
+let pending=null,confirming=null,globalModal=false;
 let diagnosticOutput='Select a tool and target. Output appears here after the bounded diagnostic completes.';
 const tabs=[['dashboard','d','Dashboard','System monitor'],['wifi','w','Wi-Fi','Wi-Fi zones'],['devices','c','Devices','Clients and rules'],['network','n','Network','Advanced network'],['administration','a','Administration','SSH, WebShell, services'],['diagnostics','x','Diagnostics','Tools and logs']];
 const subtabs={
@@ -836,12 +832,17 @@ function pageConfigs() {
     return selected ? ['deviceblock','reserve','device-route','rules'].map(component => [component,selected.mac]) : [];
   }
   if (page === 'network') {
+    if (sub.network === 'policies') return model.clients.map(client => ['rules',client.mac]);
+    if (sub.network === 'wireguard') return [
+      ...['server','wg-ui0','wg-ui1','wg-ui2','wg-ui3'].map(target=>['wireguard',target]),
+      ...model.clients.map(client => ['device-route',client.mac])
+    ];
     const sections = {
       zones:ZONE_ORDER.flatMap(zone => [['zone',zone],['wifi',zone]]), wan:[['wan','router'],...ZONE_ORDER.map(zone=>['zone',zone])],
       adguard:[['adguard','router']],dns:[['dns','router'],...ZONE_ORDER.map(zone => ['zone',zone])],
-      firewall:[['forward','router']], policies:model.clients.map(client => ['rules',client.mac]),
-      wireless:[['radio','r24'],['radio','r5'],...ZONE_ORDER.flatMap(zone=>[['wifi',zone],['zone',zone]])], routing:[['routes','router'],['ipv6','router'],['wireguard','all']],
-      ipsec:[['ipsec','router']],wireguard:[...['server','wg-ui0','wg-ui1','wg-ui2','wg-ui3'].map(target=>['wireguard',target]),...model.clients.map(client => ['device-route',client.mac])],
+      firewall:[['forward','router']],
+      wireless:[['radio','r24'],['radio','r5'],...ZONE_ORDER.map(zone=>['wifi',zone])], routing:[['routes','router'],['ipv6','router'],['wireguard','all']],
+      ipsec:[['ipsec','router']],
       tailscale:[['tailscale','router'],], sqm:[['sqm','router']], performance:[['performance','router']], hardware:[['accelerator','router']]
     };
     return sections[sub.network] || [];
@@ -865,17 +866,19 @@ async function loadConfigs() {
   const revision = navigationRevision;
   try {
     const requests = pageConfigs();
-    // Bound concurrent requests so the supervisor can still serve auth and telemetry.
-    for (let offset = 0; offset < requests.length; offset += 2) {
-      if (revision !== navigationRevision) break;
-      await Promise.all(requests.slice(offset, offset + 2).map(async ([component,target]) => {
+    // Refill either slot as it opens. Reserve capacity for auth and telemetry.
+    let next = 0;
+    async function worker() {
+      while (next < requests.length && revision === navigationRevision && isAuthed()) {
+        const [component,target] = requests[next++];
         try { await readConfig(component,target,revision); }
         catch (error) {
-          if (revision === navigationRevision)
+          if (revision === navigationRevision && isAuthed())
             configurationErrors.set(configKey(component,target),error.message);
         }
-      }));
+      }
     }
+    await Promise.all([worker(), worker()]);
     if (revision === navigationRevision && page === 'network' && sub.network === 'tailscale') {
       try { await refreshTailscale(); } catch(error){toast(error.message);}
     }
@@ -1346,7 +1349,8 @@ window.addEventListener('router:state',event=>{
      Object.assign(model.radios[band],{enabled:r.carrier===true,channel:r.channel??'unknown',width:r.width_mhz??'unknown'});
  }
  if(!configurations.has(configKey('wifi','home')))home.enabled=home.band2||home.band5;
- model.clients=(v.devices?.items||[]).map(c=>({...c,medium:c.medium||'link unknown',rx:'n/a',tx:'n/a',signal:null,blocked:model.clients.find(old=>old.mac===c.mac)?.blocked??false,reserved:configurations.get(configKey('reserve',c.mac))?.config.reserved,reservedIp:configurations.get(configKey('reserve',c.mac))?.config.ip}));
+ const blockedByMac=new Map(model.clients.map(c=>[c.mac,c.blocked]));
+ model.clients=(v.devices?.items||[]).map(c=>({...c,medium:c.medium||'link unknown',rx:'n/a',tx:'n/a',signal:null,blocked:blockedByMac.get(c.mac)??false,reserved:configurations.get(configKey('reserve',c.mac))?.config.reserved,reservedIp:configurations.get(configKey('reserve',c.mac))?.config.ip}));
  model.services=model.services.filter(service=>!service.protected).concat((v.services||[]).map(x=>({...x,purpose:{mgmtd:'Supervisor',authd:'Argon2id and sessions',webd:'HTTPS and API',statsd:'Read-only sampler',configd:'Configuration gate'}[x.name]||'Service',pss:x.pss_kib==null?'n/a':(x.pss_kib/1024).toFixed(2),protected:true})));
  if(onAccess()&&!inlineDirty&&!globalModal&&!configLoading)loadAccess();
  if(current==='Topology')topology.sync();
@@ -1361,8 +1365,17 @@ window.addEventListener('router:state',event=>{
  if(page==='devices' && pageConfigs().some(([c,t])=>!configurations.has(configKey(c,t))))loadConfigs();
  $('managementStatus').textContent=v.persistent_storage?'PERSISTENT / CONFIGURATION':'RAM / CONFIGURATION';refreshAdmin();
 });
-window.addEventListener('router:snapshot',event=>{const v=event.detail,lan=v.interfaces?.find(x=>x.id==='lan'),wan=v.interfaces?.find(x=>x.id==='wan');if(lan?.ipv4_address)model.zones.home.gateway=lan.ipv4_address;if(wan&&!configurations.has(configKey('wan'))){model.network.wanAddress=wan.ipv4_address||'';model.network.wanMtu=wan.mtu??1500;}if(page==='network'&&['hardware','wan'].includes(sub.network))refreshAdmin();});
-window.addEventListener('router:logout',()=>{topology.reset();restoreFile=null;sessions=[];guardState=adguardData=null;sshInventory={keys:[],sessions:[]};historyFilters={account:'',type:'',source:'',when:''};clearTimeout(configTimer);clearTimeout(tailscaleTimer);clearTimeout(terminalTimer);configTransaction=null;configurations.clear();configurationErrors.clear();sessionValid=false;shellOpen=false;closeModal();journal.events={};journal.journal={};supervision=[];serviceNote='';logQuery='';logLevel='all';tsSelected=tsSearch='';tsFilter='all';model.tailscale={peers:[]};model.deviceRoutes={};model.wireguard.profiles=[];model.clients=[];model.services=[];model.tailscale.peers=[];model.wireguard.peers=[];model.sshLeases=[];setPage('dashboard');});
+let linkView;
+window.addEventListener('router:snapshot',({detail})=>{
+ const i=detail.interfaces||[],lan=i.find(x=>x.id==='lan'),wan=i.find(x=>x.id==='wan');
+ if(lan?.ipv4_address)model.zones.home.gateway=lan.ipv4_address;if(wan&&!configurations.has(configKey('wan'))){model.network.wanAddress=wan.ipv4_address||'';model.network.wanMtu=wan.mtu??1500;}
+ if(page==='network'&&['hardware','wan'].includes(sub.network)){
+  const key=JSON.stringify(i.map(x=>[x.id,x.name,x.carrier,x.ipv4_address,x.mtu]));
+  if(key!==linkView)refreshAdmin();
+  linkView=key;
+ }else linkView=null;
+});
+window.addEventListener('router:logout',()=>{linkView=null;topology.reset();restoreFile=null;sessions=[];guardState=adguardData=null;sshInventory={keys:[],sessions:[]};historyFilters={account:'',type:'',source:'',when:''};clearTimeout(configTimer);clearTimeout(tailscaleTimer);clearTimeout(terminalTimer);configTransaction=null;configurations.clear();configurationErrors.clear();sessionValid=false;shellOpen=false;closeModal();journal.events={};journal.journal={};supervision=[];serviceNote='';logQuery='';logLevel='all';tsSelected=tsSearch='';tsFilter='all';model.tailscale={peers:[]};model.deviceRoutes={};model.wireguard.profiles=[];model.clients=[];model.services=[];model.tailscale.peers=[];model.wireguard.peers=[];model.sshLeases=[];setPage('dashboard');});
 // The diagram is a view of native routes and rules. Gestures change only a
 // draft. reviewConfig re-reads the revision before accepting any mutation.
 const topology=(()=>{

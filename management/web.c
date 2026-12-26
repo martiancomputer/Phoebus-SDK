@@ -88,7 +88,7 @@ struct http_client {
   char *input;
   size_t input_capacity;
   size_t received, body_offset, body_length;
-  bool cross_site, remote, admitted;
+  bool cross_site, remote, admitted, accepts_gzip;
   char authority[96];
   const char *parse_error;
   char method[12], path[192], host[96], origin[96], sid[65], csrf[65],
@@ -366,6 +366,25 @@ static void session_cookie(struct http_client *client, char *cookies) {
   explicit_bzero(scoped, sizeof(scoped));
 }
 
+/* Use the prebuilt variant only on explicit, unambiguous gzip opt-in.
+ * Weighted gzip, duplicate values and wildcards keep the identity fallback. */
+static bool accepts_gzip(const char *value) {
+  bool found = false;
+  while (*value) {
+    value += strspn(value, " \t");
+    size_t len = strcspn(value, ",; \t");
+    const char *end = value + len;
+    end += strspn(end, " \t");
+    if (len == 4 && !strncasecmp(value, "gzip", 4)) {
+      if (found || (*end && *end != ',')) return false;
+      found = true;
+    }
+    value = strchr(end, ',');
+    if (!value) break;
+    value++;
+  }
+  return found;
+}
 static int parse_headers(struct http_client *c, size_t end) {
   c->parse_error = "invalid_request_line";
   char *first = strstr(c->input, "\r\n");
@@ -379,7 +398,7 @@ static int parse_headers(struct http_client *c, size_t end) {
       strcmp(version, "HTTP/1.1") || c->path[0] != '/')
     return -1;
   bool host = false, length = false, type = false, origin = false,
-       cookie = false, csrf = false, match = false, idem = false;
+       cookie = false, csrf = false, match = false, idem = false, encoding = false;
   char *p = first + 2, *limit = c->input + end - 2;
   while (p < limit && *p) {
     c->parse_error = "invalid_header_line";
@@ -407,6 +426,9 @@ static int parse_headers(struct http_client *c, size_t end) {
       if (host || !header_value(c->host, sizeof(c->host), v))
         return -1;
       host = true;
+    } else if (!strcasecmp(p, "Accept-Encoding")) {
+      c->accepts_gzip = !encoding && accepts_gzip(v);
+      encoding = true;
     } else if (!strcasecmp(p, "Content-Length")) {
       c->parse_error = "invalid_content_length";
       if (length || !*v)
@@ -556,7 +578,7 @@ static bool auth_payload(struct http_client *c, char *out, size_t cap,
 /* Signed XPKG UI assets must form a complete bundle in one immutable package.
  * Resolve only the fixed asset names and reject symlinks outside that store.
  */
-static int package_ui_asset(const char *name) {
+static int package_ui_asset(const char *name, char selected[1280]) {
   char generation[128], verified[128], current[768];
   path_name(current, sizeof(current), "/run/rpk/current");
   ssize_t length = readlink(current, generation, sizeof(generation)-1);
@@ -574,7 +596,7 @@ static int package_ui_asset(const char *name) {
   static const char *const assets[] = {
     "index.html", "app.js", "monitor.js", "admin.js", "style.css", "login.css"
   };
-  char projected[768], prefix[768], directory[1024] = "", selected[1280] = "";
+  char projected[768], prefix[768], directory[1024] = "";
   path_name(prefix, sizeof(prefix), "/run/rpk/store/");
   size_t prefix_size = strlen(prefix);
   for (unsigned i = 0; i < sizeof(assets) / sizeof(assets[0]); i++) {
@@ -599,7 +621,7 @@ static int package_ui_asset(const char *name) {
     char expected[1280];
     snprintf(expected, sizeof(expected), "%s%s", directory, assets[i]);
     valid = valid && !strcmp(resolved, expected);
-    if (valid && !strcmp(name, assets[i])) snprintf(selected, sizeof(selected), "%s", resolved);
+    if (valid && !strcmp(name, assets[i])) snprintf(selected, 1280, "%s", resolved);
     free(resolved);
     if (!valid) return -1;
   }
@@ -612,10 +634,14 @@ static void static_response(struct web *w, unsigned i) {
                      : c->endpoint == MONITOR_JS ? "monitor.js"
                      : c->endpoint == ADMIN_JS ? "admin.js"
                      : c->endpoint == LOGIN_CSS ? "login.css" : "style.css";
-  char path[96];
-  snprintf(path, sizeof(path), "/usr/share/router-mgmt/%s", name);
-  c->asset = package_ui_asset(name);
-  if (c->asset < 0) c->asset = fixed_open(path, O_RDONLY | O_NOFOLLOW, 0);
+  char selected[1280] = "";
+  c->asset = package_ui_asset(name, selected);
+  if (c->asset < 0) {
+    char path[96];
+    snprintf(path, sizeof(path), "/usr/share/router-mgmt/%s", name);
+    path_name(selected, sizeof(selected), path);
+    c->asset = open(selected, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+  }
   struct stat st;
   if (c->asset < 0 || fstat(c->asset, &st) || !S_ISREG(st.st_mode) ||
       st.st_size < 1 || st.st_size > 300*1024) {
@@ -623,15 +649,34 @@ static void static_response(struct web *w, unsigned i) {
     error_response(w, i, 503, "assets_unavailable", NULL);
     return;
   }
+  /* Never mix an older signed package with a built-in compressed asset. */
+  bool gzip = false;
+  if (c->accepts_gzip) {
+    char variant[sizeof(selected) + 3];
+    snprintf(variant, sizeof(variant), "%s.gz", selected);
+    int fd = open(variant, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    struct stat packed;
+    if (fd >= 0 && !fstat(fd, &packed) && S_ISREG(packed.st_mode) &&
+        packed.st_uid == (mgmt_test ? geteuid() : 0) && !(packed.st_mode & 0022) &&
+        packed.st_size > 0 && packed.st_size < st.st_size) {
+      close_fd(&c->asset);
+      c->asset = fd;
+      st = packed;
+      gzip = true;
+    } else {
+      close_fd(&fd);
+    }
+  }
   char header[1024];
   const char *type = c->endpoint == PAGE ? "text/html" :
     (c->endpoint == CSS || c->endpoint == LOGIN_CSS) ? "text/css" : "text/javascript";
   int n = snprintf(header,sizeof(header),
     "HTTP/1.1 200 OK\r\nContent-Type: %s; charset=utf-8\r\nContent-Length: %zu\r\n"
-    "Connection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n"
+    "Vary: Accept-Encoding\r\n%sConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n"
     "Referrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'self'; "
     "script-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; object-src 'none'; "
-    "base-uri 'none'; frame-ancestors 'none'\r\n\r\n",type,(size_t)st.st_size);
+    "base-uri 'none'; frame-ancestors 'none'\r\n\r\n",type,(size_t)st.st_size,
+    gzip ? "Content-Encoding: gzip\r\n" : "");
   if (n < 0 || (size_t)n >= sizeof(header) || !enqueue(c,header,(size_t)n)) {
     http_close(w,i); return;
   }
