@@ -234,7 +234,7 @@ static int status_json(char *out, size_t cap) {
       confirmation_seconds());
   return b.failed ? -1 : (int)b.used;
 }
-static void publish(void) {
+void wifi_publish_status(void) {
   char output[1024];
   int n = status_json(output, sizeof(output));
   if (n > 0)
@@ -408,7 +408,7 @@ static int launch(bool revert) {
   terminating = false;
   tx.phase = revert ? REVERTING : APPLYING;
   tx.deadline = boottime_ms() + MGMT_APPLY_SECONDS * 1000u;
-  publish();
+  wifi_publish_status();
   return 0;
 }
 static void rollback(void) {
@@ -419,7 +419,7 @@ static void rollback(void) {
     usable = false;
     tx.deadline = 0;
     (void)save();
-    publish();
+    wifi_publish_status();
   }
 }
 static int wifi_setup(void) {
@@ -471,14 +471,14 @@ static int wifi_setup(void) {
     return -1;
   else
     usable = true;
-  publish();
+  wifi_publish_status();
   return 0;
 }
 int wifi_init(void) {
   int result = wifi_setup();
   if (result) {
     usable = false;
-    publish();
+    wifi_publish_status();
   }
   return result;
 }
@@ -513,7 +513,7 @@ static const char *commit_applied_wifi(void) {
   } else {
     tx.phase = COMMITTED;
     (void)save();
-    publish();
+    wifi_publish_status();
   }
   return NULL;
 }
@@ -535,7 +535,7 @@ bool wifi_reaped(pid_t pid, int status) {
       if (save())
         rollback();
       else
-        publish();
+        wifi_publish_status();
     } else
       rollback();
   } else {
@@ -546,7 +546,7 @@ bool wifi_reaped(pid_t pid, int status) {
       usable = false;
     if (save())
       usable = false;
-    publish();
+    wifi_publish_status();
   }
   return true;
 }
@@ -578,7 +578,7 @@ void wifi_shutdown(void) {
     tx.phase = ok ? REVERTED : FAILED;
     tx.deadline = 0;
     (void)save();
-    publish();
+    wifi_publish_status();
   }
 }
 static unsigned authorize(const struct request *r, char owner[65],
@@ -808,7 +808,7 @@ void wifi_request(int fd, enum role role, const struct request *r) {
           tx.phase = COMMITTED;
           usable = true;
           (void)save();
-          publish();
+          wifi_publish_status();
         } else {
           if (!matched) rollback();
           code = 503;

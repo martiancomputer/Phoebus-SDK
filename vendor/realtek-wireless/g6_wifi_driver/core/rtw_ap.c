@@ -2016,6 +2016,35 @@ u8 associated_sta_rssi_checked(_adapter *padapter, int *low_rssi_sta_list)
 #define RTW_BCC_MONITOR 1
 #define RTW_BCC_CHECK   2
 #endif
+/* auth_list_lock protects promotion and expiration. A slot can be
+ * reauthenticated, promoted or recycled after the timeout walk. A queued
+ * offset alone is never authority to disconnect an associated station. */
+static bool rtw_auth_timeout_claim(struct sta_priv *priv, struct sta_info *sta)
+{
+	bool expired = false;
+
+	_rtw_spinlock_bh(&priv->auth_list_lock);
+	if (rtw_is_list_empty(&sta->auth_list) || sta->padapter != priv->padapter ||
+	    !sta->phl_sta || (sta->state & WIFI_DELETE_STATE))
+		goto out;
+	if ((sta->state & WIFI_FW_ASSOC_SUCCESS) ||
+	    !rtw_is_list_empty(&sta->asoc_list)) {
+		rtw_list_delete(&sta->auth_list);
+		priv->auth_list_cnt--;
+		sta->expire_to = priv->expire_to;
+		goto out;
+	}
+	if (!sta->expire_to || sta->sae_status) {
+		sta->state |= WIFI_DELETE_STATE;
+		rtw_list_delete(&sta->auth_list);
+		priv->auth_list_cnt--;
+		expired = true;
+	}
+out:
+	_rtw_spinunlock_bh(&priv->auth_list_lock);
+	return expired;
+}
+
 void expire_timeout_chk(_adapter *padapter)
 {
 	_list	*phead, *plist;
@@ -2027,7 +2056,7 @@ void expire_timeout_chk(_adapter *padapter)
 	int i;
 	int stainfo_offset;
 	u8 flush_num = 0, low_rssi_sta_num = 0;
-	char flush_list[NUM_STA]={0};
+	struct sta_info *flush_list[NUM_STA];
 	int low_rssi_sta_list[NUM_STA]={0};
 #ifdef CONFIG_RTW_CROSSBAND_REPEATER_SUPPORT
 	_adapter *vxd_padapter = NULL, *tmp_padapter = NULL;
@@ -2127,21 +2156,25 @@ void expire_timeout_chk(_adapter *padapter)
 		if (psta->flag_atmel_rc)
 			continue;
 #endif
+		/* A linked station uses the association inactivity timer only. */
+		if ((psta->state & WIFI_FW_ASSOC_SUCCESS) ||
+		    !rtw_is_list_empty(&psta->asoc_list)) {
+			rtw_list_delete(&psta->auth_list);
+			pstapriv->auth_list_cnt--;
+			psta->expire_to = pstapriv->expire_to;
+			continue;
+		}
 		if (psta->sae_status != 0) {
-			stainfo_offset = rtw_stainfo_offset(pstapriv, psta);
-			if (stainfo_offset_valid(stainfo_offset))
-				flush_list[flush_num++] = stainfo_offset;
+			if (flush_num < NUM_STA)
+				flush_list[flush_num++] = psta;
 			continue;
 		}
 
 		if (psta->expire_to > 0) {
 			psta->expire_to--;
 			if (psta->expire_to == 0) {
-				stainfo_offset = rtw_stainfo_offset(pstapriv, psta);
-				if (stainfo_offset_valid(stainfo_offset))
-					flush_list[flush_num++] = stainfo_offset;
-				else
-					rtw_warn_on(1);
+				if (flush_num < NUM_STA)
+					flush_list[flush_num++] = psta;
 			}
 		}
 
@@ -2149,7 +2182,9 @@ void expire_timeout_chk(_adapter *padapter)
 
 	_rtw_spinunlock_bh(&pstapriv->auth_list_lock);
 	for (i = 0; i < flush_num; i++) {
-		psta = rtw_get_stainfo_by_offset(pstapriv, flush_list[i]);
+		psta = flush_list[i];
+		if (!rtw_auth_timeout_claim(pstapriv, psta))
+			continue;
 		RTW_INFO(FUNC_ADPT_FMT" auth expire "MAC_FMT"\n"
 			, FUNC_ADPT_ARG(padapter), MAC_ARG(psta->phl_sta->mac_addr));
 		updated |= ap_free_sta(padapter, psta, _FALSE, WLAN_REASON_DEAUTH_LEAVING, _TRUE, _FALSE);

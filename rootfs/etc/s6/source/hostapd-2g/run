@@ -9,4 +9,4 @@ fi
 read -r uptime _ < /proc/uptime
 printf '[boot %ss] wifi: opening wlan1\n' "$uptime"
 ip link set dev wlan1 up || exit 1
-exec hostapd /etc/hostapd-2g.conf
+exec /bin/sh /etc/s6/scripts/wifi-acs --start2 home

@@ -28,6 +28,11 @@ if [ -d /run/rpk ]; then
  exec 9<>/run/rpk/lock
  /bin/busybox flock -n 9 || { echo 'Package transaction active; shutdown cancelled' >&2; exit 1; }
 fi
+# A read-only system mapping pins the kernel volume. Release that reader
+# while the package lock is held and before stopping any services.
+if [ -x /rescue/system-map ]; then
+ /rescue/system-map pin || { echo 'System RAM handoff failed; shutdown cancelled' >&2; exit 1; }
+fi
 # Let management resolve an active transaction before stopping its dependencies.
 read -r now _ < /proc/uptime; deadline=$((${now%%.*} + 30))
 stop_service /run/service/mgmtd

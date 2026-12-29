@@ -36,9 +36,12 @@ function str( x,i,c,out) {
 function finish_bss() {
     if(!record) return
     if(!havefreq || !havesignal) fail()
+    if(band==2 && (scan_freq<2412 || scan_freq>2484))return
+    if(band==5 && (scan_freq<5000 || scan_freq>5900))return
     if(index("," own ",","," bssid ",")==0) {
         weight=int(120+signal); if(weight<1)weight=1; if(weight>120)weight=120
-        print scan_freq,weight
+        if(band==2) print scan_freq+10*side,weight,(side?40:20)
+        else print scan_freq,weight
     }
 }
 BEGIN { if(!band)band=5; if(!width)width=20; if(width!=20&&width!=40&&width!=80)fail() }
@@ -66,15 +69,40 @@ mode=="channels" {
     }
     next
 }
+# Rank legal channel geometries by MHz of overlap with nearby BSSs.
+# Inputs are numeric rows from scan and channels, never raw scan text.
+mode=="choose2" {
+    if(NR==FNR) {
+        if(NF!=3 || $1<2412 || $1>2484 || $2<1 || $2>120 || ($3!=20 && $3!=40)) fail()
+        f[++n]=$1; power[n]=$2; span[n]=$3
+        next
+    }
+    if(NF!=4 || $1<1 || $1>13 || $2!=2407+5*$1 || $3!=$2+10*$4 ||
+       (width==20 ? $4!=0 : width!=40 || ($4!=1 && $4!=-1))) fail()
+    score=0
+    for(i=1;i<=n;i++) {
+        lo=$3-width/2; hi=$3+width/2
+        if(f[i]-span[i]/2>lo)lo=f[i]-span[i]/2
+        if(f[i]+span[i]/2<hi)hi=f[i]+span[i]/2
+        if(hi>lo)score+=power[i]*(hi-lo)
+    }
+    tie=($1==cur?0:($1==1||$1==6||$1==11)?1:2)
+    if(!have || score<best || (score==best && tie<rank)) {
+        have=1;best=score;rank=tie;choice=$0
+    }
+    next
+}
 mode=="scan" {
     if($0 ~ /^BSS /) {
-        finish_bss(); record=1; havefreq=havesignal=0; records++
+        finish_bss(); record=1; side=0; havefreq=havesignal=0; records++
         if(records>4096)fail()
         bssid=tolower($2); sub(/\(.*/,"",bssid)
         if(bssid !~ /^[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]$/)fail()
     } else if($1=="freq:") {
-        if(!record||havefreq++||$2!~/^[0-9]+$/)fail(); scan_freq=$2+0
+        if(!record||havefreq++||$2!~/^[0-9]+([.]0+)?$/)fail(); scan_freq=$2+0
         if(scan_freq<2300||scan_freq>7200)fail()
+    } else if(/secondary channel offset: above/) {side=1
+    } else if(/secondary channel offset: below/) {side=-1
     } else if($1=="signal:") {
         if(!record||havesignal++||$2!~/^-?[0-9]+([.][0-9]+)?$/||$3!="dBm")fail()
         signal=$2+0; if(signal>0||signal< -150)fail()
@@ -122,5 +150,6 @@ END {
             }
         }
     } else if(mode=="scan") { finish_bss(); if(!records)exit 2 }
+    else if(mode=="choose2") {if(!have || !n)exit 2; print choice}
     else exit 2
 }

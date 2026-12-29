@@ -222,7 +222,9 @@ with tempfile.TemporaryDirectory(prefix='mgmt-') as tmp:
         assert inventory['offload']['safe_invalidation_verified'] is False
         assert 'wpa_passphrase' not in json.dumps(inventory)
         assert 'NEVER_PUBLIC_FIXTURE' not in json.dumps(inventory)
-        assert inventory['wifi']['home']['band2']['ssid'] == 'Public <script>'
+        assert inventory['wifi']['home']['band2']['ssid'] == 'Private source'
+        assert inventory['wifi']['home']['band5']['ssid'] == 'Private 5GHz'
+        assert 'Public <script>' not in json.dumps(inventory)
         assert inventory['devices']['items'][0]['name'] == '<img src=x>'
         assert inventory['devices']['items'][0]['ip'] == '192.0.2.20'
         assert call('/api/v1/ui/state','POST',{},cookie,csrf)[0] == 405

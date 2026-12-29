@@ -226,6 +226,22 @@ int rpk_firmware_download(const char *base,char *e,unsigned n) {
  out:if(rc){for(unsigned i=0;i<5;i++)unlinkat(dir,files[i],0);}
  close(dir);if(rc)rmdir(directory);return rc;
 }
+/* A mapped /system holds the kernel volume open. Move it back to sealed
+ * RAM before touching the rollback floor, journal or volume. Older images
+ * have neither the helper nor any mapping. */
+static int detach_system(void)
+{
+ struct stat st;
+ const char *helper="/rescue/system-map";
+ if(lstat(helper,&st))return errno==ENOENT ? 0 : -1;
+ if(!S_ISREG(st.st_mode)||st.st_uid||(st.st_mode&0022)||!(st.st_mode&0100))return -1;
+ pid_t child=fork();
+ if(child<0)return -1;
+ if(!child){execl(helper,helper,"pin",(char *)NULL);_exit(127);}
+ int status;
+ while(waitpid(child,&status,0)<0)if(errno!=EINTR)return -1;
+ return WIFEXITED(status)&&!WEXITSTATUS(status) ? 0 : -1;
+}
 int rpk_firmware_install(const char *path,int reboot_after,char *e,unsigned n) {
  int dir=-1,image=-1,volume=-1,package=-1,security_lock=-1,config_lock=-1,persistent_lock=-1,rc=-1,pending=0;
  struct rpk_security_paths security;struct rpk_firmware_manifest manifest;
@@ -252,6 +268,7 @@ int rpk_firmware_install(const char *path,int reboot_after,char *e,unsigned n) {
  if(length>=0&&(sscanf(old,"%llu %64s %c",&sequence,known,&extra)!=2||!sequence||strlen(known)!=64||strspn(known,"0123456789abcdef")!=64)){fail(e,n,"invalid firmware rollback state");goto out;}
  if(manifest.sequence<sequence||(manifest.sequence==sequence&&strcmp(known,manifest.sha256))){fail(e,n,"firmware rollback or sequence reuse rejected");goto out;}
  volume=kernel_volume(manifest.image_size,e,n);if(volume<0)goto out;
+ if(detach_system()){fail(e,n,"cannot verify RAM backing for /system; update cancelled before write");goto out;}
  char state[256];snprintf(state,sizeof state,"%llu %s\n",(unsigned long long)manifest.sequence,manifest.sha256);
  if(atomic_state(&security,"firmware.accepted",state)){fail(e,n,"cannot persist firmware rollback floor");goto out;}
  snprintf(state,sizeof state,"pending %llu %s\n",(unsigned long long)manifest.sequence,manifest.sha256);

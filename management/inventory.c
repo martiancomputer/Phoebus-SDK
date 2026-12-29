@@ -59,12 +59,13 @@ static int setting(const char *text, const char *key, char *out, size_t cap) {
   }
   return -1;
 }
-static void radio(struct buffer *b, const char *iface, const char *path) {
+static void radio(struct buffer *b, const char *iface, const char *path,
+                  const struct json *edit, const char *key) {
   char config[4096], ssid[33] = "", keymgmt[128] = "", channel[8] = "",
                      width[8] = "";
   bool readable = read_small(path, config, sizeof(config)) > 0;
   if (readable) {
-    (void)setting(config, "ssid", ssid, sizeof(ssid));
+
     (void)setting(config, "wpa_key_mgmt", keymgmt, sizeof(keymgmt));
     (void)setting(config, "channel", channel, sizeof(channel));
     (void)setting(config, "vht_oper_chwidth", width, sizeof(width));
@@ -84,7 +85,8 @@ static void radio(struct buffer *b, const char *iface, const char *path) {
   else
     buffer_printf(b, "%s", carrier ? "true" : "false");
   buffer_printf(b, ",\"ssid\":");
-  if (*ssid)
+  /* The public boot metadata can predate persisted hostapd settings. */
+  if (edit && json_string(edit, json_get(edit, 0, key), ssid, sizeof(ssid)) > 0)
     buffer_string(b, ssid);
   else
     buffer_printf(b, "null");
@@ -389,9 +391,9 @@ int inventory_json(char *out, size_t cap) {
           "\"reason\":\"Explicit confirmation required.\",\"wifi\":{\"home\":{\"band2\":",
           persistent_configuration() ? "false" : "true",
           persistent_configuration() ? "true" : "false");
-  radio(&b, "wlan1", "/etc/router-mgmt/radio2.conf");
+  radio(&b, "wlan1", "/etc/router-mgmt/radio2.conf", editable ? &edit : NULL, "ssid2");
   buffer_printf(&b, ",\"band5\":");
-  radio(&b, "wlan0", "/etc/router-mgmt/radio5.conf");
+  radio(&b, "wlan0", "/etc/router-mgmt/radio5.conf", editable ? &edit : NULL, "ssid5");
   buffer_printf(&b, "},\"multi_bss_capacity\":null,\"isolated_zones_verified\":"
                     "false},\"devices\":");
   devices(&b);

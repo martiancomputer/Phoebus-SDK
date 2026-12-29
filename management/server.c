@@ -683,7 +683,12 @@ int mgmtd_main(void) {
         } else if (ok) lease_attempts = 0;
         continue;
       }
-      if (wifi_reaped(dead,status) || settings_reaped(dead,status) || terminal_reaped(dead,status)) continue;
+      if (wifi_reaped(dead,status)) continue;
+      if (settings_reaped(dead,status)) {
+        wifi_publish_status();
+        continue;
+      }
+      if (terminal_reaped(dead,status)) continue;
       for (unsigned r = 1; r < ROLES; r++)
         if (services[r].pid == dead) {
           services[r] = (struct service_state){0};

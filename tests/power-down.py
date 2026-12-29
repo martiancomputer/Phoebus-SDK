@@ -5,13 +5,15 @@ No host process is signalled, no real mounts/devices are touched.
 from pathlib import Path
 import json,os,subprocess,tempfile
 sdk=Path(__file__).resolve().parents[1]
-for failure in ('','package','wait','engine-busy','unmount','detach'):
+for failure in ('','package','handoff','wait','engine-busy','unmount','detach'):
  with tempfile.TemporaryDirectory() as d:
   root=Path(d); log=root/'events'; stub=root/'stub'
   stub.write_text('''#!/usr/bin/env python3
 import os,pathlib,sys,json
 root=pathlib.Path(os.environ['FIXTURE']);mode=os.environ['FAIL_POINT'];op=sys.argv[1];a=sys.argv[2:]
 with (root/'events').open('a') as f:f.write(json.dumps([op]+a)+'\\n')
+if op=='mapper':
+ assert a==['pin'];sys.exit(1 if mode=='handoff' else 0)
 if op=='busybox':
  if a[0]=='flock':sys.exit(1 if mode=='package' else 0)
  if a[0]=='fuser':sys.exit(1)
@@ -35,6 +37,7 @@ if op=='ubidetach':
   if failure=='engine-busy':
    with (root/'proc/mounts').open('a') as f:f.write(f'/dev/loop1 {root}/run/adguard-engine squashfs ro 0 0\n')
   s=(sdk/'rootfs/usr/libexec/power-down').read_text()
+  s=s.replace('[ -x /rescue/system-map ]','[ -x '+str(stub)+' ]').replace('/rescue/system-map pin',str(stub)+' mapper pin')
   # Replace only operations whose side effects must stay inside the fixture.
   s=s.replace('/usr/libexec/boot-mark',str(stub)+' mark').replace('/bin/s6-svc',str(stub)+' s6-svc').replace('/bin/s6-svwait',str(stub)+' s6-svwait').replace('/bin/busybox',str(stub)+' busybox')
   s=s.replace('umount "',str(stub)+' umount "').replace('umount /data',str(stub)+' umount /data').replace(' ubidetach ', ' '+str(stub)+' ubidetach ')
@@ -48,8 +51,10 @@ if op=='ubidetach':
   detach=any(e[0]=='ubidetach' for e in events)
   assert (r.returncode==0)==(failure==''),(failure,r.stderr,events)
   assert reset==(failure==''),(failure,events)
-  if failure in ('package','wait','engine-busy','unmount'):assert not detach,(failure,events)
+  if failure in ('package','handoff','wait','engine-busy','unmount'):assert not detach,(failure,events)
+  if failure=='handoff':assert not any(e[0]=='s6-svc' for e in events)
   if not failure:
+   assert events.index(['mapper','pin']) < next(i for i,e in enumerate(events) if e[0]=='s6-svc')
    unmounts=[e[1] for e in events if e[0]=='umount'];assert unmounts[-1]==str(root/'data');assert unmounts.index(str(root/'etc/dropbear'))<unmounts.index(str(root/'etc'))
   assert not (root/'run/power/active').exists()
 print('PASS clean shutdown: nonzero UBI ID, bind ordering, package/wait/unmount/detach failures never reset unsafely')

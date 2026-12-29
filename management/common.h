@@ -131,6 +131,7 @@ int persist_confirmed_settings(void);
 int commit_confirmed_settings(const char *marker, const char *id);
 int confirmed_settings_match(const char *marker, const char *id);
 int wifi_init(void);
+void wifi_publish_status(void);
 uint64_t wifi_tick(void);
 bool wifi_reaped(pid_t, int);
 void wifi_shutdown(void);

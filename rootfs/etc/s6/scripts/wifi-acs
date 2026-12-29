@@ -1,5 +1,5 @@
 #!/bin/sh
-# Passive, guarded 5 GHz ACS. Desired radio policy and all /etc files stay intact.
+# Passive 5 GHz CSA and 2.4 GHz start-time channel selection. Desired radio policy and all /etc files stay intact.
 # No AP mode changes, forced scans, hostapd restarts, DFS or persistent writes.
 set -u
 umask 077
@@ -9,7 +9,7 @@ POLICY=/run/router-mgmt/mgmtd/wireless/radio-r5.json
 CONFIG=/etc/wifi-acs.conf
 IF=wlan0
 log() { printf 'wifi-acs: %s\n' "$*"; }
-parse() { /bin/busybox awk -v mode="$1" -v width="${WIDTH:-20}" -v own="${OWN:-}" -f "$PARSER"; }
+parse() { /bin/busybox awk -v mode="$1" -v band="${BAND:-5}" -v width="${WIDTH:-20}" -v own="${OWN:-}" -f "$PARSER"; }
 run() { /bin/busybox timeout -k 1 20 "$@"; }
 
 config() {
@@ -114,7 +114,7 @@ candidates() {
  run "$IW" phy "phy$PHY" info > "$WORK/phy" || return 1
  parse channels < "$WORK/phy" > "$WORK/permitted" || return 1
  [ -s "$WORK/permitted" ] || return 1
- if [ -n "$ACS_CANDIDATES" ]; then
+ if [ "$IF" = wlan0 ] && [ -n "$ACS_CANDIDATES" ]; then
   /bin/busybox awk -v list="$ACS_CANDIDATES" 'BEGIN{n=split(list,a," ");for(i=1;i<=n;i++){split(a[i],b,":");wanted[b[1]]=1}} wanted[$1]' "$WORK/permitted" > "$WORK/candidates"
  else cp "$WORK/permitted" "$WORK/candidates" || return 1; fi
  [ -s "$WORK/candidates" ]
@@ -186,6 +186,73 @@ cycle() (
  flock -n 8 || exit 1
  cycle_locked
 )
+
+# The RTL8192F channel_switch operation is a stub. Select before hostapd
+# starts, then pass hostapd a private runtime configuration. No periodic
+# scan, service restart, or modification of the administrator's config.
+choose2() {
+ interfaces && candidates || return 1
+ # Never move an active sibling BSS. Include all permitted 20 MHz
+ # frequencies in the survey even when selecting a 40 MHz pair.
+ [ "$(wc -l < "$WORK/interfaces")" -eq 1 ] || return 1
+ WIDTH=20 parse channels < "$WORK/phy" > "$WORK/survey" || return 1
+ frequencies=$(/bin/busybox awk '{print $2}' "$WORK/survey" | sort -nu | tr '\n' ' ')
+ [ -n "$frequencies" ] || return 1
+ (ulimit -f 2048; /bin/busybox timeout -k 1 6 "$IW" dev wlan1 scan freq $frequencies passive) > "$WORK/scan" 2>"$WORK/scan-error" || return 1
+ [ "$(wc -c < "$WORK/scan")" -le 1048576 ] || return 1
+ parse scan < "$WORK/scan" > "$WORK/observations" || return 1
+ [ -s "$WORK/observations" ] || return 1
+ cur=$(/bin/busybox awk -F= '$1=="channel" && $2~/^[0-9]+$/{print $2}' "$SOURCE")
+ /bin/busybox awk -v mode=choose2 -v width="$WIDTH" -v cur="$cur" -f "$PARSER" "$WORK/observations" "$WORK/candidates" > "$WORK/choice" || return 1
+ read -r channel frequency centre secondary < "$WORK/choice" || return 1
+ old_phy=$PHY old_own=$OWN
+ interfaces && [ "$old_phy" = "$PHY" ] && [ "$old_own" = "$OWN" ] || return 1
+ run "$IW" phy "phy$PHY" info > "$WORK/final" && parse channels < "$WORK/final" > "$WORK/legal" || return 1
+ grep -Fxq "$channel $frequency $centre $secondary" "$WORK/legal" || return 1
+ cmp -s "$POLICY" "$WORK/policy" || return 1
+ printf '%s %s %s\n' "$WIDTH" "$channel" "$secondary" > "$WORK/selected" &&
+  mv "$WORK/selected" "$BASE/selected"
+}
+
+start2() {
+ case "$1" in
+  home) SOURCE=/etc/hostapd-2g.conf;;
+  iot|guest) SOURCE=/etc/hostapd-$1'2.conf';;
+  *) exit 2;;
+ esac
+ IF=wlan1 BAND=2
+ POLICY=/run/router-mgmt/mgmtd/wireless/radio-r24.json
+ BASE=/run/router-mgmt/acs2
+ [ -f "$POLICY" ] || exec /sbin/hostapd "$SOURCE"
+ mkdir -p "$BASE" || exit 1
+ exec 7>"$BASE/lock" || exit 1
+ flock -x 7 || exit 1
+ WORK=$(mktemp -d "$BASE/temp.XXXXXX") || exit 1
+ use="$SOURCE"
+ if config && [ "$ACS_ENABLE" = 1 ] && snapshot_policy; then
+  if [ "$1" = home ]; then
+   rm -f "$BASE/selected"
+   choose2 || log '2.4 GHz survey unavailable or busy, keeping configured channel'
+  fi
+  if [ -f "$BASE/selected" ] && read -r width channel secondary < "$BASE/selected" &&
+     [ "$WIDTH" = "$width" ] && cmp -s "$POLICY" "$WORK/policy" &&
+     /bin/busybox awk -v ch="$channel" -v sec="$secondary" '
+       BEGIN { if(ch!~/^([1-9]|1[0-3])$/ || sec!~/^(-1|0|1)$/) exit 1 }
+       /^channel=/{print "channel=" ch; n++; next}
+       /^ht_capab=/ && sec!=0 {sub(/\[HT40[+-]\]/,sec==1?"[HT40+]":"[HT40-]"); ht++}
+       {print}
+       END {if(n!=1 || (sec!=0 && ht!=1))exit 1}' "$SOURCE" > "$WORK/ap" &&
+     mv "$WORK/ap" "$BASE/$1.conf"; then
+    use="$BASE/$1.conf"
+    log "2.4 GHz selected channel $channel, requested width $WIDTH MHz"
+  fi
+ fi
+ rm -rf "$WORK"
+ exec 7>&-
+ exec /sbin/hostapd "$use"
+}
+
+if [ "$#" = 2 ] && [ "$1" = --start2 ]; then start2 "$2"; exit 1; fi
 
 # Internal one-shot runs in a private process group, so service shutdown can
 # terminate the scan/timeout descendants as well as the waiting shell.

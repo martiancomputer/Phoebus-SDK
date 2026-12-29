@@ -1151,7 +1151,7 @@ static int radio_read(const char *target, char *output, size_t capacity) {
   buffer_printf(&b, "%.*s,\"operatingChannel\":%u,\"channelSource\":\"%s\",\"autoAvailable\":%s,\"channelOptions\":[",
                 n - 1, state, value.operating_channel,
                 caps.live ? "driver-regulatory" : "current-config-only",
-                caps.live && band ? "true" : "false");
+                caps.live ? "true" : "false");
   for (unsigned i = 0; i < caps.count; i++) {
     buffer_printf(&b, "%s{\"channel\":%u,\"widths\":[", i ? "," : "", caps.option[i].channel);
     bool comma = false;
@@ -1253,7 +1253,7 @@ static int radio_prepare(const struct json *j, int params, const char *target,
   unsigned channel = 0, slot = value.width == 80 ? 2 : value.width == 40 ? 1 : 0;
   bool automatic = !strcmp(value.channel, "auto");
   if ((!automatic && channel_number(value.channel, &channel)) ||
-      (automatic && (!band || (!live && strcmp(old.channel, "auto"))))) return -1;
+      (automatic && !live && strcmp(old.channel, "auto"))) return -1;
   if (!live) {
     /* An unavailable probe permits preserving the current geometry only. */
     if ((strcmp(value.channel, old.channel) && channel != old.operating_channel) ||

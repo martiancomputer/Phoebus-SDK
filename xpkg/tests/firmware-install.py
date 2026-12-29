@@ -34,7 +34,7 @@ with tempfile.TemporaryDirectory() as tmp:
   return root,put
  def run(root,mode='',args=()):return subprocess.run([str(exe),*args],env={**os.environ,'FIXTURE':str(root),'FAIL_POINT':mode},capture_output=True,text=True)
  protected=('data/config/confirmed.bin','data/config-v2/etc/shadow','data/config-v2/home/key','data/rootdata-volume','data/xpkg/packages','data/config-v2/etc/dropbear/host_key')
- cases=['good','mutate','ioctl','write','fsync','readback','interrupt','bad-sig','bad-sha','bad-crc','board','device','calibration','libc','loader','os_abi','offset','size','volume','mount','schema','pending','symlink','writable','rollback','reuse','lease','recovery','dynamic','capacity','device-node','package-lock','security-lock','config-lock','persistent-lock','hardlink','bad-driver']
+ cases=['good','bad-mapper','mutate','ioctl','write','fsync','readback','interrupt','bad-sig','bad-sha','bad-crc','board','device','calibration','libc','loader','os_abi','offset','size','volume','mount','schema','pending','symlink','writable','rollback','reuse','lease','recovery','dynamic','capacity','device-node','package-lock','security-lock','config-lock','persistent-lock','hardlink','bad-driver']
  for case in cases:
   root,put=fixture(case);before={p:(root/p).read_bytes() for p in protected}
   body=None
@@ -50,6 +50,7 @@ with tempfile.TemporaryDirectory() as tmp:
   if case=='schema':put('data/config-v2/schema','1\n')
   if case=='recovery':put('run/service-recovery-mode','recovery\n')
   if case=='dynamic':put('sys/class/ubi/ubi3_0/type','dynamic\n')
+  if case=='bad-mapper':put('rescue/system-map','invalid')
   if case=='capacity':put('sys/class/ubi/ubi3_0/reserved_ebs','1\n')
   if case=='pending':put('data/config/pending','pending\n')
   if case=='symlink':
@@ -70,6 +71,9 @@ with tempfile.TemporaryDirectory() as tmp:
   assert (result.returncode==0)==(case=='good'),(case,result.returncode,result.stdout,result.stderr)
   assert {p:(root/p).read_bytes() for p in protected}==before,case
   journal=root/'data/rpk/security/firmware.journal'
+  if case=='bad-mapper':
+   assert 'RAM backing' in result.stderr and not journal.exists()
+   assert not (root/'data/rpk/security/firmware.accepted').exists()
   if case=='good':assert (root/'dev/ubi3_0').read_bytes()==image;assert journal.read_text().startswith('verified ')
   elif case in ('ioctl','write','fsync','readback','interrupt','mutate'):
    assert journal.read_text().startswith('pending ' if case in ('interrupt','mutate') else 'failed-recovery-required '),(case,journal.read_text())

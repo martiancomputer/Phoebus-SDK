@@ -102,7 +102,12 @@ static bool in_zone(const char *ip, const char *zone) {
 }
 /* One bounded read per zone per refresh. Reuse the same validated
  * snapshot for every device. Never infer a DHCP binding from ARP. */
-struct lease_binding { unsigned char mac[6]; char ip[16], zone[6]; };
+struct lease_binding {
+  unsigned char mac[6];
+  char ip[16], zone[6];
+  struct in_addr prior;
+  bool reassigned;
+};
 static int collect_bindings(struct lease_binding *bindings, unsigned count,
                             const struct device_policy *claim) {
   struct in_addr address;
@@ -140,9 +145,24 @@ static int collect_bindings(struct lease_binding *bindings, unsigned count,
         for (unsigned i = 0; i < 6; i++)
           if (bytes[at + 8 + i] != owner[i]) return 1;
       }
+      /* BusyBox also records address probes with no client MAC. These
+       * may veto reservations above but cannot supersede a device. */
+      if ((bytes[at + 8] & 1) || !memcmp(bytes + at + 8, (unsigned char[6]){0}, 6))
+        continue;
       for (unsigned i = 0; i < count; i++) {
         struct lease_binding *binding = &bindings[i];
-        if (*binding->ip || memcmp(binding->mac, bytes + at + 8, 6)) continue;
+        if (memcmp(binding->mac, bytes + at + 8, 6)) {
+          if (binding->prior.s_addr && !memcmp(bytes + at + 4, &binding->prior, 4))
+            binding->reassigned = true;
+          continue;
+        }
+        if (*binding->ip) {
+          struct in_addr bound;
+          if (strcmp(binding->zone, zone_names[z]) ||
+              inet_pton(AF_INET, binding->ip, &bound) != 1 ||
+              memcmp(&bound.s_addr, bytes + at + 4, 4)) return -1;
+          continue;
+        }
         if (!inet_ntop(AF_INET, bytes + at + 4, binding->ip, sizeof(binding->ip)) ||
             !in_zone(binding->ip, zone_names[z])) return -1;
         strcpy(binding->zone, zone_names[z]);
@@ -465,17 +485,18 @@ static int load_model(struct policy_model *model) {
     struct device_policy *d = &model->devices[model->count];
     if (settings_string(j, at, "mac", d->mac, sizeof(d->mac), true) < 0 ||
         !mac_address(d->mac) ||
-        settings_string(j, at, "ip", d->ip, sizeof(d->ip), true) < 0 ||
+        json_get(j, at, "ip") < 0 ||
+        settings_string(j, at, "ip", d->ip, sizeof(d->ip), false) < 0 ||
         settings_string(j, at, "zone", d->zone, sizeof(d->zone), true) < 0 ||
-        !settings_enum(d->zone, zone_names, 3) || !in_zone(d->ip, d->zone) ||
+        !settings_enum(d->zone, zone_names, 3) || (*d->ip && !in_zone(d->ip, d->zone)) ||
         settings_boolean(j, at, "blocked", &d->blocked) ||
-        settings_boolean(j, at, "reserved", &d->reserved) ||
+        settings_boolean(j, at, "reserved", &d->reserved) || (d->reserved && !*d->ip) ||
         parse_route(j, at, d) || parse_rules(j, json_get(j, at, "rules"), d))
       goto done;
     lower_mac(d->mac);
     for (unsigned i = 0; i < model->count; i++)
       if (!strcmp(model->devices[i].mac, d->mac) ||
-          !strcmp(model->devices[i].ip, d->ip))
+          (*d->ip && !strcmp(model->devices[i].ip, d->ip)))
         goto done;
     total += d->count;
     if (total > RULES_TOTAL)
@@ -494,7 +515,7 @@ static struct device_policy *find_device(struct policy_model *model,
     if (!strcasecmp(model->devices[i].mac, mac)) {
       struct device_policy *device = &model->devices[i];
       char current_ip[16], current_zone[6];
-      if (!device->reserved && !lease_identity(mac, current_ip, current_zone, false) &&
+      if (!device->reserved && !lease_identity(mac, current_ip, current_zone, !*device->ip) &&
           !strcmp(device->zone, current_zone))
         strcpy(device->ip, current_ip);
       return device;
@@ -730,7 +751,7 @@ static int policy_prepare_component(const char *component, const struct json *j,
         if (!strcasecmp(target, model->devices[i].mac))
           d = &model->devices[i];
     }
-    if (refreshed < 0 || !d) {
+    if (refreshed < 0 || !d || !*d->ip) {
       const char *reason = refreshed == -1 ? "lease_snapshot_unavailable"
                                            : "device_address_conflict";
       settings_put(directory, "adapter-failure", reason, strlen(reason), 0600);
@@ -774,7 +795,7 @@ static int policy_prepare_component(const char *component, const struct json *j,
   for (unsigned i = 0; i < model->count; i++) {
     total += model->devices[i].count;
     for (unsigned k = 0; k < i; k++)
-      if (!strcmp(model->devices[i].ip, model->devices[k].ip)) {
+      if (*model->devices[i].ip && !strcmp(model->devices[i].ip, model->devices[k].ip)) {
         if (!strcmp(component, "reserve")) goto conflict;
         goto done;
       }
@@ -939,6 +960,7 @@ static void endpoint_match(struct buffer *b, const struct device_rule *r,
 static int client_exceptions(struct buffer *filter, const struct policy_model *model) {
   for (unsigned i = 0; i < model->count; ++i) {
     const struct device_policy *src = model->devices + i;
+    if (!*src->ip) continue;
     bool denies_written = false;
     for (unsigned j = 0; j < src->count; ++j) {
       const struct device_rule *rule = src->rules + j;
@@ -1104,7 +1126,7 @@ static int policy_routes(const struct policy_model *model, const char *wan,
     }
     if (routes_use_table(routes, table) &&
         route_line(&batch, "route flush table %u", table)) return -1;
-    if (i >= model->count) continue;
+    if (i >= model->count || !*model->devices[i].ip) continue;
     for (unsigned z = 0; z < 3; z++)
       if (*networks[z] && route_line(&batch,
           "route replace throw %s table %u metric 1", networks[z], table))
@@ -1436,6 +1458,14 @@ static int reconcile_locked(const struct policy_model *model, bool boot, bool re
                     bridge, device->mac);
       if (!strcmp(device->zone, "home"))
         buffer_printf(&x, "-A UI_MGMT_F -o br0 -j DROP\n");
+    }
+    /* A prior lease moved. Keep this MAC isolated until it gets a new
+     * verified address, without matching traffic for the new owner. */
+    if (!*device->ip) {
+      buffer_printf(&f, "-A UI_MGMT_F -m mac --mac-source %s -j DROP\n", device->mac);
+      if (device->blocked)
+        buffer_printf(&f, "-A UI_MGMT_I -m mac --mac-source %s -j DROP\n", device->mac);
+      continue;
     }
     if (device->blocked) {
       buffer_printf(
@@ -1913,6 +1943,9 @@ static int refresh_lease_addresses(struct policy_model *model) {
   struct lease_binding bindings[DEVICES_MAX] = {0};
   for (unsigned i = 0; i < model->count; i++) {
     unsigned char *mac = bindings[i].mac;
+    if (*model->devices[i].ip &&
+        inet_pton(AF_INET, model->devices[i].ip, &bindings[i].prior) != 1)
+      return -1;
     if (sscanf(model->devices[i].mac, "%hhx:%hhx:%hhx:%hhx:%hhx:%hhx",
                mac, mac+1, mac+2, mac+3, mac+4, mac+5) != 6) return -1;
   }
@@ -1920,30 +1953,32 @@ static int refresh_lease_addresses(struct policy_model *model) {
   for (unsigned i = 0; i < model->count; i++) {
     struct device_policy *d = &model->devices[i];
     const char *ip = bindings[i].ip, *zone = bindings[i].zone;
+    if (bindings[i].reassigned && (d->reserved || (*ip && !strcmp(ip, d->ip))))
+      return -2;
     if (d->reserved || !*ip) continue;
     if (strcmp(ip, d->ip) || strcmp(zone, d->zone)) {
       strcpy(d->ip, ip); strcpy(d->zone, zone); changed = true;
     }
   }
-  /* Only a current DHCP binding can displace an expired, unrestricted
-   * Home entry. Never resolve competing live leases, reservations, blocks
-   * or VPN rules by deleting the policy. No ARP-based eviction. */
+  /* Never transfer a policy to a different MAC. An authoritative DHCP
+   * reassignment can detach a stale dynamic address even when the new
+   * owner has no policy row yet. Preserve restrictions for the old MAC. */
   bool stale[DEVICES_MAX] = {false};
   for (unsigned i = 0; i < model->count; i++) {
-    for (unsigned j = 0; j < i; j++) {
-      if (strcmp(model->devices[i].ip, model->devices[j].ip)) continue;
-      if (!!*bindings[i].ip == !!*bindings[j].ip) return -2;
-      unsigned winner = *bindings[i].ip ? i : j;
-      if (strcmp(bindings[winner].ip, model->devices[winner].ip) ||
-          strcmp(bindings[winner].zone, model->devices[winner].zone)) return -2;
-      unsigned loser = winner == i ? j : i;
-      const struct device_policy *old = &model->devices[loser];
-      if (old->reserved || old->blocked || old->count || old->fail_closed ||
-          *old->exit_node || strcmp(old->zone,"home") || strcmp(old->via,"direct") ||
-          strcmp(old->mode,"all") || strcmp(model->devices[i].zone, model->devices[j].zone))
-        return -2;
-      stale[loser] = true;
-    }
+    struct device_policy *d = &model->devices[i];
+    if (!bindings[i].reassigned || *bindings[i].ip) continue;
+    if (d->reserved || !settings_enum(d->zone, zone_names, 3)) return -2;
+    if (!d->blocked && !d->count && !d->fail_closed && !*d->exit_node &&
+        !strcmp(d->zone,"home") && !strcmp(d->via,"direct") && !strcmp(d->mode,"all"))
+      stale[i] = true;
+    else
+      d->ip[0] = 0;
+    changed = true;
+  }
+  for (unsigned i = 0; i < model->count; i++) {
+    if (stale[i] || !*model->devices[i].ip) continue;
+    for (unsigned j = 0; j < i; j++)
+      if (!stale[j] && !strcmp(model->devices[i].ip, model->devices[j].ip)) return -2;
   }
   unsigned kept = 0;
   for (unsigned i = 0; i < model->count; i++) {
